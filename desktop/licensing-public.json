@@ -1,0 +1,6 @@
+{
+  "issuer": "Dominal Technology (dominal.in)",
+  "publicKeySpkiBase64": "MCowBQYDK2VwAyEAezdez/uRlyfkT0UCQVzEa20407l3xflFzWSD1rnWgXA=",
+  "masterSalt": "DOMINAL_MASTER_SALT_V1:",
+  "masterHashSha256": "2aa2e137d5c9dc68c3ad0511ab52f4252534d37332ff5f2c031bd7be5ce37e4d"
+}

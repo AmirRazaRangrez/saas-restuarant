@@ -1,0 +1,64 @@
+{
+  "name": "dominal-cloud-pos",
+  "productName": "Dominal Cloud POS",
+  "version": "1.0.0",
+  "description": "Dominal Technology Windows POS Terminal with Admin Binding & 6:00 AM Subscription Lock",
+  "main": "main.js",
+  "author": "Dominal Technology (dominal.in)",
+  "license": "PROPRIETARY",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable",
+    "build:all": "node build-installers.mjs"
+  },
+  "build": {
+    "appId": "com.dominal.cloudpos",
+    "productName": "Dominal Cloud POS",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "launcher.html",
+      "expired.html",
+      "config.json",
+      "licensing-public.json",
+      "assets/**/*"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Dominal Cloud POS",
+      "artifactName": "Dominal-POS-Setup-${version}.exe"
+    },
+    "portable": {
+      "artifactName": "Dominal-POS-Portable-${version}.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

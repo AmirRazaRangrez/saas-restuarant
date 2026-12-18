@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dominal Cloud POS — Subscription Lock</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --card: #ffffff;
+        --muted: #64748b;
+        --ink: #0f172a;
+        --accent: #e11d48;
+        --accent-dark: #be123c;
+        --border: #e2e8f0;
+        --amber-bg: #fffbeb;
+        --amber-fg: #b45309;
+        --amber-bd: #fde68a;
+        --emerald-bg: #ecfdf5;
+        --emerald-fg: #047857;
+        --emerald-bd: #a7f3d0;
+        --rose-bg: #fff1f2;
+        --rose-fg: #be123c;
+        --rose-bd: #fecdd3;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: radial-gradient(circle at top left, #2d0a1a 0%, #0f172a 58%, #020617 100%);
+        color: var(--ink);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+
+      .shell {
+        width: 100%;
+        max-width: 900px;
+        background: var(--card);
+        border-radius: 26px;
+        overflow: hidden;
+        box-shadow: 0 32px 80px rgba(0, 0, 0, 0.5);
+        display: grid;
+        grid-template-columns: 340px 1fr;
+      }
+
+      @media (max-width: 820px) {
+        .shell {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      .brand-panel {
+        background: linear-gradient(155deg, #be123c 0%, #9f1239 55%, #4c0519 100%);
+        color: #ffffff;
+        padding: 28px 26px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 18px;
+      }
+
+      .badge-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .brand-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(255, 255, 255, 0.16);
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 999px;
+        padding: 5px 12px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+      }
+
+      .net-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        border-radius: 999px;
+        padding: 5px 10px;
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .net-pill.offline {
+        background: #fef3c7;
+        color: #92400e;
+      }
+
+      .net-pill.online {
+        background: #d1fae5;
+        color: #065f46;
+      }
+
+      .net-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+      }
+
+      h1 {
+        margin: 12px 0 8px;
+        font-size: 24px;
+        line-height: 1.2;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+
+      .lead {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.55;
+        color: rgba(255, 255, 255, 0.9);
+      }
+
+      .meta-card {
+        margin-top: 16px;
+        background: rgba(15, 23, 42, 0.26);
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 16px;
+        padding: 14px;
+        font-size: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .meta-label {
+        color: rgba(255, 255, 255, 0.7);
+      }
+
+      .meta-value {
+        font-weight: 700;
+        text-align: right;
+        word-break: break-all;
+      }
+
+      .copy-btn {
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        background: rgba(255, 255, 255, 0.14);
+        color: #fff;
+        border-radius: 8px;
+        padding: 4px 8px;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      .copy-btn:hover {
+        background: rgba(255, 255, 255, 0.24);
+      }
+
+      .support-box {
+        background: rgba(255, 255, 255, 0.12);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 14px;
+        padding: 12px 14px;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .form-panel {
+        padding: 28px 30px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .alert-banner {
+        border-radius: 14px;
+        padding: 12px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.45;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+      }
+
+      .alert-banner.error {
+        background: var(--rose-bg);
+        color: var(--rose-fg);
+        border: 1px solid var(--rose-bd);
+      }
+
+      .alert-banner.success {
+        background: var(--emerald-bg);
+        color: var(--emerald-fg);
+        border: 1px solid var(--emerald-bd);
+      }
+
+      .alert-banner.info {
+        background: var(--amber-bg);
+        color: var(--amber-fg);
+        border: 1px solid var(--amber-bd);
+      }
+
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        background: #f1f5f9;
+        padding: 5px;
+        border-radius: 14px;
+      }
+
+      .tab-btn {
+        border: 0;
+        background: transparent;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #475569;
+        cursor: pointer;
+        transition: all 0.15s ease;
+      }
+
+      .tab-btn.active {
+        background: #ffffff;
+        color: var(--ink);
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .field label {
+        font-size: 12px;
+        font-weight: 700;
+        color: #334155;
+      }
+
+      .input-wrap {
+        position: relative;
+        display: flex;
+        align-items: center;
+      }
+
+      input,
+      textarea,
+      select {
+        width: 100%;
+        border: 1.5px solid var(--border);
+        border-radius: 12px;
+        padding: 11px 13px;
+        font-size: 13px;
+        font-family: inherit;
+        color: var(--ink);
+        outline: none;
+        transition: border-color 0.15s ease;
+      }
+
+      textarea {
+        min-height: 82px;
+        resize: vertical;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+      }
+
+      input:focus,
+      textarea:focus,
+      select:focus {
+        border-color: var(--accent);
+      }
+
+      .eye-btn {
+        position: absolute;
+        right: 10px;
+        border: 0;
+        background: #f1f5f9;
+        color: #475569;
+        border-radius: 8px;
+        padding: 4px 8px;
+        font-size: 11px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      .primary-btn {
+        width: 100%;
+        border: 0;
+        border-radius: 13px;
+        background: var(--accent);
+        color: #ffffff;
+        font-size: 14px;
+        font-weight: 800;
+        padding: 13px 16px;
+        cursor: pointer;
+        transition: background 0.15s ease;
+      }
+
+      .primary-btn:hover {
+        background: var(--accent-dark);
+      }
+
+      .primary-btn:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+
+      .secondary-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        padding-top: 8px;
+        border-top: 1px solid #f1f5f9;
+      }
+
+      .ghost-btn {
+        border: 1px solid var(--border);
+        background: #ffffff;
+        color: #334155;
+        border-radius: 10px;
+        padding: 8px 12px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      .ghost-btn:hover {
+        background: #f8fafc;
+      }
+
+      .hint {
+        margin: 0;
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="brand-panel">
+        <div>
+          <div class="badge-row">
+            <span class="brand-pill">Dominal Technology · dominal.in</span>
+            <span id="netPill" class="net-pill offline">
+              <span class="net-dot"></span>
+              <span id="netLabel">Checking...</span>
+            </span>
+          </div>
+
+          <h1 id="lockTitle">Subscription Window Closed (6:00 AM)</h1>
+          <p class="lead" id="lockLead">
+            This POS terminal subscription has ended at 06:00 AM. Call Dominal Technology to get an
+            Admin Unlock Code or Developer Password.
+          </p>
+
+          <div class="meta-card">
+            <div class="meta-row">
+              <span class="meta-label">Restaurant</span>
+              <span class="meta-value" id="metaRestaurant">—</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Code</span>
+              <span class="meta-value" id="metaCode">—</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">6:00 AM Expiry</span>
+              <span class="meta-value" id="metaExpiry">—</span>
+            </div>
+            <div class="meta-row">
+              <span class="meta-label">Device ID</span>
+              <span class="meta-value">
+                <span id="metaDevice">—</span>
+                <button type="button" class="copy-btn" id="copyDeviceBtn">Copy</button>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="support-box">
+          <strong>Need Help Unlocking?</strong><br />
+          Share the <strong>Restaurant Code</strong> and <strong>Device ID</strong> above with
+          <strong>Dominal Technology (dominal.in)</strong> support to receive a signed unlock code or
+          direct online extension.
+        </div>
+      </aside>
+
+      <main class="form-panel">
+        <div id="statusBanner" class="alert-banner info">
+          POS billing is paused until an authorized Dominal Admin unlock is entered.
+        </div>
+
+        <div class="tabs">
+          <button type="button" class="tab-btn active" id="tabOfflineBtn">
+            Unlock Code / Master Key (Offline OK)
+          </button>
+          <button type="button" class="tab-btn" id="tabOnlineBtn">
+            Online Admin Unlock
+          </button>
+        </div>
+
+        <!-- TAB 1: Offline Code / Developer Master Key -->
+        <form id="offlineForm">
+          <div class="field" style="margin-bottom: 12px">
+            <label for="unlockTokenInput">
+              Dominal Signed Unlock Code (DOM1-...) OR Developer Master Password
+            </label>
+            <div class="input-wrap">
+              <input
+                id="unlockTokenInput"
+                type="password"
+                autocomplete="off"
+                placeholder="Paste DOM1-... code or enter Master Password"
+                required
+              />
+              <button type="button" class="eye-btn" id="toggleOfflineVisBtn">Show</button>
+            </div>
+            <p class="hint">
+              Works even with zero internet connection. Signed codes (`DOM1-...`) set exact 6:00 AM
+              expiry dates generated from Dominal SaaS Control; Developer Master Password unlocks
+              immediately for 30 days.
+            </p>
+          </div>
+          <button type="submit" class="primary-btn" id="offlineSubmitBtn">
+            Verify Code &amp; Unlock POS
+          </button>
+        </form>
+
+        <!-- TAB 2: Online Admin Credentials -->
+        <form id="onlineForm" class="hidden">
+          <div class="field" style="margin-bottom: 12px">
+            <label for="adminEmailInput">Dominal Super Admin Email</label>
+            <input
+              id="adminEmailInput"
+              type="email"
+              placeholder="admin@dominal.in"
+              required
+            />
+          </div>
+          <div class="field" style="margin-bottom: 12px">
+            <label for="adminPasswordInput">Super Admin Password</label>
+            <div class="input-wrap">
+              <input
+                id="adminPasswordInput"
+                type="password"
+                placeholder="Enter SaaS Super Admin password"
+                required
+              />
+              <button type="button" class="eye-btn" id="toggleOnlineVisBtn">Show</button>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom: 14px">
+            <label for="extendDaysSelect">Renew Validity (6:00 AM IST Cutoff)</label>
+            <select id="extendDaysSelect">
+              <option value="30">Extend +30 Days (1 Month)</option>
+              <option value="90">Extend +90 Days (Quarterly)</option>
+              <option value="365">Extend +365 Days (1 Year)</option>
+              <option value="7">Grace Trial +7 Days</option>
+            </select>
+          </div>
+          <button type="submit" class="primary-btn" id="onlineSubmitBtn">
+            Verify Admin Online &amp; Renew Subscription
+          </button>
+        </form>
+
+        <div class="secondary-actions">
+          <button type="button" class="ghost-btn" id="retryOnlineBtn">
+            Check Internet / Re-verify Server
+          </button>
+          <button type="button" class="ghost-btn" id="adminResetBtn">
+            Admin: Reset / Unbind Terminal
+          </button>
+        </div>
+      </main>
+    </div>
+
+    <script>
+      const api = window.petpoojaDesktop;
+      const netPill = document.getElementById('netPill');
+      const netLabel = document.getElementById('netLabel');
+      const statusBanner = document.getElementById('statusBanner');
+      const metaRestaurant = document.getElementById('metaRestaurant');
+      const metaCode = document.getElementById('metaCode');
+      const metaExpiry = document.getElementById('metaExpiry');
+      const metaDevice = document.getElementById('metaDevice');
+      const lockTitle = document.getElementById('lockTitle');
+      const lockLead = document.getElementById('lockLead');
+      const tabOfflineBtn = document.getElementById('tabOfflineBtn');
+      const tabOnlineBtn = document.getElementById('tabOnlineBtn');
+      const offlineForm = document.getElementById('offlineForm');
+      const onlineForm = document.getElementById('onlineForm');
+      const unlockTokenInput = document.getElementById('unlockTokenInput');
+      const adminEmailInput = document.getElementById('adminEmailInput');
+      const adminPasswordInput = document.getElementById('adminPasswordInput');
+      const extendDaysSelect = document.getElementById('extendDaysSelect');
+      const offlineSubmitBtn = document.getElementById('offlineSubmitBtn');
+      const onlineSubmitBtn = document.getElementById('onlineSubmitBtn');
+
+      let currentContext = null;
+
+      function setBanner(kind, message) {
+        statusBanner.className = `alert-banner ${kind}`;
+        statusBanner.textContent = message;
+      }
+
+      function updateNetworkBadge(online) {
+        if (online) {
+          netPill.className = 'net-pill online';
+          netLabel.textContent = 'ONLINE';
+        } else {
+          netPill.className = 'net-pill offline';
+          netLabel.textContent = 'OFFLINE';
+        }
+      }
+
+      function formatIst(iso) {
+        if (!iso) return 'Not set';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return iso;
+        return d.toLocaleString('en-IN', {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+          timeZone: 'Asia/Kolkata',
+        }) + ' IST';
+      }
+
+      async function loadContext() {
+        try {
+          const ctx = await api.getLockContext();
+          currentContext = ctx;
+          metaRestaurant.textContent = ctx.restaurantName || 'Bound Terminal';
+          metaCode.textContent = ctx.restaurantCode || '—';
+          metaExpiry.textContent = formatIst(ctx.planExpiresAt);
+          metaDevice.textContent = ctx.deviceId || '—';
+          updateNetworkBadge(Boolean(ctx.online));
+
+          if (ctx.reason === 'clock_tamper') {
+            lockTitle.textContent = 'System Clock Rollback Detected';
+            lockLead.textContent =
+              'Device date/time was moved backward while offline. Contact Dominal Technology (dominal.in) or reconnect internet to re-verify subscription.';
+            setBanner(
+              'error',
+              'Anti-tamper lock active: system clock is earlier than the last verified POS session.'
+            );
+          } else if (ctx.reason === 'suspended') {
+            lockTitle.textContent = 'Service Paused by Dominal Admin';
+            lockLead.textContent =
+              'This restaurant service is currently paused or suspended by Dominal Technology (dominal.in).';
+            setBanner(
+              'error',
+              ctx.message || 'Subscription paused by SaaS Super Admin.'
+            );
+          } else if (ctx.reason === 'offline_unverified') {
+            lockTitle.textContent = 'Offline License Check Required';
+            lockLead.textContent =
+              'Offline startup integrity check failed. Enter a Dominal Unlock Code or connect to the internet.';
+            setBanner(
+              'error',
+              ctx.message || 'Offline license data needs re-verification.'
+            );
+          } else {
+            lockTitle.textContent = 'Subscription Window Closed (6:00 AM)';
+            lockLead.textContent =
+              'Your subscription validity ended at 6:00 AM. Call Dominal Technology (dominal.in) and enter an Admin Unlock Code or Master Password to continue.';
+            setBanner(
+              'info',
+              ctx.message ||
+                'POS billing locked at 6:00 AM expiry cutoff. Ready for Dominal Admin unlock.'
+            );
+          }
+        } catch (err) {
+          setBanner('error', err?.message || 'Unable to load terminal lock state.');
+        }
+      }
+
+      tabOfflineBtn.addEventListener('click', () => {
+        tabOfflineBtn.classList.add('active');
+        tabOnlineBtn.classList.remove('active');
+        offlineForm.classList.remove('hidden');
+        onlineForm.classList.add('hidden');
+      });
+
+      tabOnlineBtn.addEventListener('click', () => {
+        tabOnlineBtn.classList.add('active');
+        tabOfflineBtn.classList.remove('active');
+        onlineForm.classList.remove('hidden');
+        offlineForm.classList.add('hidden');
+      });
+
+      document.getElementById('toggleOfflineVisBtn').addEventListener('click', (e) => {
+        const show = unlockTokenInput.type === 'password';
+        unlockTokenInput.type = show ? 'text' : 'password';
+        e.target.textContent = show ? 'Hide' : 'Show';
+      });
+
+      document.getElementById('toggleOnlineVisBtn').addEventListener('click', (e) => {
+        const show = adminPasswordInput.type === 'password';
+        adminPasswordInput.type = show ? 'text' : 'password';
+        e.target.textContent = show ? 'Hide' : 'Show';
+      });
+
+      document.getElementById('copyDeviceBtn').addEventListener('click', async (e) => {
+        if (!currentContext?.deviceId) return;
+        try {
+          await navigator.clipboard.writeText(currentContext.deviceId);
+          e.target.textContent = 'Copied!';
+          setTimeout(() => {
+            e.target.textContent = 'Copy';
+          }, 1500);
+        } catch {
+          // ignore
+        }
+      });
+
+      offlineForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const secretOrCode = unlockTokenInput.value.trim();
+        if (!secretOrCode) return;
+        offlineSubmitBtn.disabled = true;
+        offlineSubmitBtn.textContent = 'Verifying Unlock Code...';
+        try {
+          const res = await api.unlockOffline({ codeOrPassword: secretOrCode });
+          metaExpiry.textContent = formatIst(res.planExpiresAt);
+          if (res.serverSynced) {
+            setBanner(
+              'success',
+              `Unlocked until ${formatIst(res.planExpiresAt)}! Launching POS terminal...`
+            );
+          } else {
+            setBanner(
+              'success',
+              `Unlocked locally until ${formatIst(res.planExpiresAt)}! Server is offline — restore connection and click "Check Internet / Re-verify Server".`
+            );
+            offlineSubmitBtn.disabled = false;
+            offlineSubmitBtn.textContent = 'Verify Code & Unlock POS';
+          }
+        } catch (err) {
+          setBanner('error', err?.message || 'Invalid unlock code or Master Password.');
+          offlineSubmitBtn.disabled = false;
+          offlineSubmitBtn.textContent = 'Verify Code & Unlock POS';
+        }
+      });
+
+      onlineForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        onlineSubmitBtn.disabled = true;
+        onlineSubmitBtn.textContent = 'Contacting Dominal Cloud...';
+        try {
+          const res = await api.unlockOnline({
+            adminEmail: adminEmailInput.value.trim(),
+            adminPassword: adminPasswordInput.value,
+            extendDays: Number(extendDaysSelect.value || 30),
+          });
+          setBanner(
+            'success',
+            `Renewed online until ${formatIst(res.planExpiresAt)}! Launching POS terminal...`
+          );
+        } catch (err) {
+          setBanner('error', err?.message || 'Online Admin unlock failed.');
+          onlineSubmitBtn.disabled = false;
+          onlineSubmitBtn.textContent = 'Verify Admin Online & Renew Subscription';
+        }
+      });
+
+      document.getElementById('retryOnlineBtn').addEventListener('click', async () => {
+        setBanner('info', 'Checking connection to Dominal SaaS server...');
+        try {
+          const status = await api.checkOnlineStatus();
+          updateNetworkBadge(Boolean(status.online));
+          await api.retryBoot();
+        } catch (err) {
+          setBanner('error', err?.message || 'Still offline or subscription expired.');
+        }
+      });
+
+      document.getElementById('adminResetBtn').addEventListener('click', () => {
+        window.location.href = 'launcher.html?mode=reset';
+      });
+
+      window.addEventListener('online', () => updateNetworkBadge(true));
+      window.addEventListener('offline', () => updateNetworkBadge(false));
+
+      loadContext();
+    </script>
+  </body>
+</html>
