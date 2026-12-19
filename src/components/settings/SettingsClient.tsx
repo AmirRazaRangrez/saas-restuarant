@@ -96,7 +96,7 @@ export function SettingsClient({
           pinCode,
         }),
       });
-      const json = await res.json();
+      const json = (await res.json()) as { error?: string; staff?: RestaurantStaff };
       if (!res.ok) {
         setNotice(json.error ?? 'Failed to add staff');
       } else {

@@ -32,6 +32,7 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+.dev.vars*
 !.env.example
 
 # vercel
@@ -47,3 +48,6 @@ next-env.d.ts
 
 # supabase CLI temp state
 /supabase/.temp
+/dist/
+.vinext/
+.cloudflare/

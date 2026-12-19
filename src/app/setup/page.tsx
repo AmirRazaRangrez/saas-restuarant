@@ -36,8 +36,8 @@ export default function SetupPage() {
 
   useEffect(() => {
     fetch('/api/admin/bootstrap')
-      .then((res) => res.json())
-      .then((data: BootstrapStatus) => setStatus(data))
+      .then((res) => res.json() as Promise<BootstrapStatus>)
+      .then((data) => setStatus(data))
       .catch(() => setError('Failed to check SaaS setup status'));
   }, []);
 
@@ -51,7 +51,7 @@ export default function SetupPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password, fullName, bootstrapSecret }),
       });
-      const json = await res.json();
+      const json = (await res.json()) as { error?: string };
       if (!res.ok) {
         setError(json.error ?? 'Failed to initialize admin');
         setLoading(false);

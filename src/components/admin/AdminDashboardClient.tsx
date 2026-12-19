@@ -30,6 +30,21 @@ import {
   type SubscriptionStatus,
 } from '@/types/pos';
 
+interface AdminTenantsPayload {
+  restaurants?: Restaurant[];
+  outlets?: Outlet[];
+  staff?: StaffSummary[];
+  auditLogs?: ServiceAuditLog[];
+  terminals?: PosTerminal[];
+  terminalsSchemaReady?: boolean;
+}
+
+async function readJson<T = Record<string, unknown>>(
+  res: Response
+): Promise<T & { error?: string }> {
+  return (await res.json()) as T & { error?: string };
+}
+
 interface StaffSummary {
   id: number;
   restaurant_id: number;
@@ -115,7 +130,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
     setError(null);
     try {
       const res = await fetch('/api/admin/restaurants');
-      const data = await res.json();
+      const data = await readJson<AdminTenantsPayload>(res);
       if (!res.ok) {
         setError(data.error ?? 'Failed to load SaaS tenants');
       } else {
@@ -138,7 +153,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
     let active = true;
     fetch('/api/admin/restaurants')
       .then(async (res) => {
-        const data = await res.json();
+        const data = await readJson<AdminTenantsPayload>(res);
         if (!active) return;
         if (!res.ok) {
           setError(data.error ?? 'Failed to load SaaS tenants');
@@ -230,7 +245,10 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           seedDemoData,
         }),
       });
-      const json = await res.json();
+      const json = await readJson<{
+        restaurant: Restaurant;
+        credentials: { email: string; password: string; pinCode: string };
+      }>(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to create restaurant');
         setCreating(false);
@@ -278,7 +296,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           serviceStoppedReason: nextStatus === 'suspended' ? reason : null,
         }),
       });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to update status');
       } else {
@@ -300,7 +318,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ planTier: nextPlan }),
       });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to change plan');
       } else {
@@ -325,7 +343,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         method: 'DELETE',
       });
       if (!res.ok) {
-        const json = await res.json();
+        const json = await readJson(res);
         setError(json.error ?? 'Delete failed');
       } else {
         await loadData();
@@ -347,7 +365,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           revokedReason: nextActive ? null : 'Revoked remotely from SaaS Admin Console.',
         }),
       });
-      const json = await res.json();
+      const json = await readJson(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to update terminal');
       } else {
@@ -366,7 +384,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
     try {
       const res = await fetch(`/api/admin/terminals/${term.id}`, { method: 'DELETE' });
       if (!res.ok) {
-        const json = await res.json();
+        const json = await readJson(res);
         setError(json.error ?? 'Failed to delete terminal');
       } else {
         await loadData();
@@ -394,7 +412,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           updateOnlineExpiry,
         }),
       });
-      const json = await res.json();
+      const json = await readJson<{ unlockCode: string; expiresAtIso: string }>(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to generate Dominal Unlock Code');
       } else {

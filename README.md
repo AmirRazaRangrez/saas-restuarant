@@ -33,9 +33,11 @@ All database migrations are maintained in `supabase/migrations/`:
 7. `20261211045259_perf_composite_fk_indexes_and_policy_split.sql`
 8. `20261218114147_desktop_pos_terminals.sql`
 
-## Deployment (`https://resto.dominal.in`) & Desktop Packaging
+## Deployment (`https://resto.dominal.in` on Cloudflare Workers)
 
-1. Configure all environment variables from `.env.example` in your hosting provider (e.g., Vercel Environment Variables for `resto.dominal.in`):
+This app is configured for **Cloudflare Workers** via **`vinext`** ([`cloudflare.config.ts`](cloudflare.config.ts), [`vite.config.ts`](vite.config.ts), [`postcss.config.mjs`](postcss.config.mjs)) while keeping standard Next.js scripts intact:
+
+1. Configure all 7 environment variables/secrets from `.env.example` in Cloudflare Worker **Variables and Secrets** (or locally in `.dev.vars` / `.env.local` for testing):
    - `NEXT_PUBLIC_SUPABASE_URL`
    - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
    - `SUPABASE_SECRET_KEY`
@@ -43,15 +45,21 @@ All database migrations are maintained in `supabase/migrations/`:
    - `DOMINAL_LICENSE_PRIVATE_KEY`
    - `DOMINAL_LICENSE_PUBLIC_KEY`
    - `DOMINAL_OFFLINE_MASTER_KEY`
-2. In Supabase Dashboard (**Authentication -> URL Configuration**), set **Site URL** to `https://resto.dominal.in` and add `https://resto.dominal.in/**` to Redirect URLs.
-3. Build Windows installers pointing to `https://resto.dominal.in`:
+2. Build or preview the Cloudflare Worker locally:
+   ```powershell
+   npm install
+   npm run build:vinext
+   npm run start:vinext -- --port 3002
+   ```
+3. Deploy to Cloudflare Workers (binds **`resto.dominal.in`** & `VINEXT_KV_CACHE` via `cloudflare.config.ts`):
+   ```powershell
+   npx cf auth login
+   npm run deploy:vinext
+   ```
+4. In Supabase Dashboard (**Authentication -> URL Configuration**), set **Site URL** to `https://resto.dominal.in` and add `https://resto.dominal.in/**` to Redirect URLs.
+5. Build Windows installers pointing to `https://resto.dominal.in`:
    ```powershell
    cd desktop
    npm install
    node build-installers.mjs --server=https://resto.dominal.in
-   ```
-4. Local run:
-   ```powershell
-   npm install
-   npm run dev -- -p 3001
    ```
