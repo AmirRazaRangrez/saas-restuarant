@@ -6,11 +6,11 @@ export default function manifest(): MetadataRoute.Manifest {
     short_name: 'Dominal POS',
     description:
       'Waiter Captain Ordering & Live Kitchen Display System (KDS) by Dominal Technology (app.dominal.in).',
-    start_url: '/',
+    start_url: '/waiter',
     display: 'standalone',
     orientation: 'any',
-    background_color: '#0B1120',
-    theme_color: '#E11D48',
+    background_color: '#faf9f6',
+    theme_color: '#b87c14',
     icons: [
       {
         src: '/icons/icon-192x192.png',

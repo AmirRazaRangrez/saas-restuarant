@@ -25,7 +25,8 @@
       "expired.html",
       "config.json",
       "licensing-public.json",
-      "assets/**/*"
+      "assets/**/*",
+      "pos-dist/**/*"
     ],
     "win": {
       "icon": "assets/icon.ico",

@@ -83,7 +83,7 @@ export async function POST(req: Request) {
 
     const { data: restaurant } = await admin
       .from('restaurants')
-      .select('id, code, name, plan_tier, subscription_status, service_stopped_reason, plan_expires_at')
+      .select('id, code, name, owner_name, owner_phone, plan_tier, subscription_status, service_stopped_reason, plan_expires_at')
       .eq('id', terminal.restaurant_id)
       .maybeSingle();
 
@@ -119,7 +119,7 @@ export async function POST(req: Request) {
 
     const { data: outlet } = await admin
       .from('outlets')
-      .select('id, name')
+      .select('id, name, address, city, state, phone, gstin, fssai_no, default_tax_rate, tax_inclusive, receipt_footer')
       .eq('id', terminal.outlet_id)
       .maybeSingle();
 

@@ -1,0 +1,9460 @@
+import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMemo } from 'react';
+import { supabase } from './supabaseClient';
+import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync } from './localSupabase';
+import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
+import logoImg from './assets/logo.png';
+import {
+  ShoppingBag, FolderMinus, CreditCard, BarChart2, History, Settings as SettingsIcon,
+  Search, Plus, Minus, Trash2, ShieldAlert, Check, X, Printer, Filter, Calendar,
+  ArrowRight, Download, Upload, FileSpreadsheet, RefreshCw, KeyRound, AlertTriangle, Layers, Carrot,
+  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive
+} from 'lucide-react';
+import { jsPDF } from 'jspdf';
+import autoTable from 'jspdf-autotable';
+import PasswordModal, { hasSqlInjectionRisk } from './PasswordModal';
+
+const matchSearchQuery = (product, query) => {
+  if (!query) return true;
+  const cleanQuery = query.trim().toLowerCase();
+  const name = product.name.toLowerCase();
+  const serial = product.serial_number.toLowerCase();
+
+  // 1. Substring matches
+  if (name.includes(cleanQuery) || serial.includes(cleanQuery)) return true;
+
+  // 2. Acronym/Initials match, e.g., "c t m" or "ctm" for "Chicken Tikka Malai"
+  const words = name.split(/\s+/).filter(Boolean);
+  const queryLetters = cleanQuery.replace(/\s+/g, '');
+  if (words.length >= queryLetters.length && queryLetters.length > 0) {
+    const initials = words.map(w => w[0]).join('');
+    if (initials.includes(queryLetters)) return true;
+
+    let queryIdx = 0;
+    for (let i = 0; i < words.length; i++) {
+      if (words[i][0] === queryLetters[queryIdx]) {
+        queryIdx++;
+        if (queryIdx === queryLetters.length) return true;
+      }
+    }
+  }
+  return false;
+};
+
+const isParcel = (section) => {
+  if (!section) return false;
+  const clean = section.trim().toLowerCase();
+  return clean === 'par' || clean === 'parcel' || clean === 'parcle' || clean.startsWith('par');
+};
+
+// Stable print function — call after DOM has painted the print template
+const doPrint = () => {
+  if (window.electronAPI && typeof window.electronAPI.printSilent === 'function') {
+    window.electronAPI.printSilent();
+  } else {
+    window.print();
+  }
+};
+
+export default function AdminPanel({ onLogout }) {
+  const posContext = getPosContext();
+  const isPlan2 = posContext?.planTier === 'pos_waiter_kds';
+  const isDemoMode = false;
+  // 100% local PC disk storage: always available offline & online
+  const isAvailable = useCallback(() => true, []);
+
+  const [restaurantProfile, setRestaurantProfile] = useState({
+    restaurant_name: posContext?.restaurantName || 'Dominal Restaurant',
+    restaurant_phone: posContext?.outletPhone || posContext?.ownerPhone || '',
+    restaurant_address: [posContext?.outletAddress, posContext?.outletCity].filter(Boolean).join(', '),
+    restaurant_gstin: posContext?.outletGstin || '',
+    receipt_footer: posContext?.outletFooter || 'Thank you, Visit Again!'
+  });
+  const [newWaiterForm, setNewWaiterForm] = useState({ name: '', mobile: '', passkey: '1234' });
+  const excelInputRef = useRef(null);
+
+  // Transparent print logo cache
+  const [logoDataUrl, setLogoDataUrl] = useState(null);
+
+  useEffect(() => {
+    const img = new Image();
+    img.src = logoImg;
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const data = imgData.data;
+
+        // Loop through all pixels and make black pixels transparent
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+
+          // Match black background pixels (color values below 45 threshold)
+          if (r < 45 && g < 45 && b < 45) {
+            data[i + 3] = 0; // set alpha to transparent
+          }
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+        setLogoDataUrl(canvas.toDataURL());
+      } catch (err) {
+        console.error("Error processing logo image:", err);
+      }
+    };
+  }, []);
+
+  // Collapsible sidebar
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Active Navigation Tab
+  const [activeTab, setActiveTab] = useState('billing'); // 'billing', 'grocery', 'expenses', 'revenue', 'history', 'settings'
+
+  // Security Locks for Expenses, Revenue, History
+  const [unlockedTabs, setUnlockedTabs] = useState({
+    expenses: false,
+    revenue: false,
+    history: false
+  });
+  const [securityModalTab, setSecurityModalTab] = useState(null); // which tab is trying to open
+  const [passwordInput, setPasswordInput] = useState('');
+  const [securityError, setSecurityError] = useState(false);
+  const [isOwnerModalOpen, setIsOwnerModalOpen] = useState(false);
+  const [pendingTabName, setPendingTabName] = useState(null);
+
+  // Settings state
+  const [tables, setTables] = useState([]);
+  const [sections, setSections] = useState([]);
+  const [adminPassword, setAdminPassword] = useState('1234');
+  const [newTableInput, setNewTableInput] = useState('');
+  const [newSectionInput, setNewSectionInput] = useState('');
+
+  // Products CRUD State
+  const [products, setProducts] = useState([]);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [productForm, setProductForm] = useState({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+  const [pricingMode, setPricingMode] = useState('single'); // 'single' or 'double'
+
+  // POS / Cart State
+  const [selectedTable, setSelectedTable] = useState('');
+  const [tableSuffix, setTableSuffix] = useState(''); // Split table suffix (A, B, C, D)
+  const [selectedSection, setSelectedSection] = useState('FAM');
+  const [posSearch, setPosSearch] = useState('');
+  const [posCart, setPosCart] = useState([]);
+  const [showShortcutHelp, setShowShortcutHelp] = useState(false);
+  const [selectedProductIndex, setSelectedProductIndex] = useState(0);
+
+  useEffect(() => {
+    setSelectedProductIndex(0);
+  }, [posSearch]);
+
+  const [paymentMethod, setPaymentMethod] = useState('Cash'); // 'Cash', 'Online', 'Split'
+  const [splitCashAmount, setSplitCashAmount] = useState('');
+  const [splitOnlineAmount, setSplitOnlineAmount] = useState('');
+  const [waiterList, setWaiterList] = useState([]);
+  const [selectedWaiterId, setSelectedWaiterId] = useState('');
+  const [clickedFeedback, setClickedFeedback] = useState(null); // { id, variant }
+  const triggerClickFeedback = (productId, variant) => {
+    setClickedFeedback({ id: productId, variant });
+    setTimeout(() => {
+      setClickedFeedback(null);
+    }, 150);
+  };
+
+  // Waiter Order Request Approvals State
+  const [pendingOrders, setPendingOrders] = useState([]);
+  const [incomingOrderModal, setIncomingOrderModal] = useState(null); // order object being reviewed
+
+  // Thermal Printing States
+  const [printBillData, setPrintBillData] = useState(null);
+  const [printKOTData, setPrintKOTData] = useState(null);
+  // Ref to track which print is queued: 'bill' | 'kot' | null
+  const pendingPrintRef = useRef(null);
+  // Ref to prevent double-print
+  const isPrintingRef = useRef(false);
+
+  // Grocery Inventory State
+  const [groceryItems, setGroceryItems] = useState([]);
+  const [editingGrocery, setEditingGrocery] = useState(null);
+  const [groceryForm, setGroceryForm] = useState({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+  const [groceryGroups, setGroceryGroups] = useState(['Bakery', 'Dairy', 'Vegetables', 'Grocery']);
+  const [newGroceryGroupInput, setNewGroceryGroupInput] = useState('');
+  const [selectedGroceryGroupTab, setSelectedGroceryGroupTab] = useState('All');
+  const [addedStockInputs, setAddedStockInputs] = useState({}); // { [itemId]: string }
+  const [showGroceryModal, setShowGroceryModal] = useState(false);
+  const [pdfFilterRed, setPdfFilterRed] = useState(true);
+  const [pdfFilterYellow, setPdfFilterYellow] = useState(true);
+  const [printGroceryData, setPrintGroceryData] = useState(null);
+
+  // Expenses State
+  const [expenses, setExpenses] = useState([]);
+  const [expenseForm, setExpenseForm] = useState({ expense_name: '', amount: '', payment_type: 'Cash' });
+
+  // Revenue & Analytics State
+  const [revenueOrders, setRevenueOrders] = useState([]);
+  const [revenueExpenses, setRevenueExpenses] = useState([]);
+  const [dishFilter, setDishFilter] = useState('');
+  const [revenueSectionFilter, setRevenueSectionFilter] = useState('all');
+  const [revenuePaymentFilter, setRevenuePaymentFilter] = useState('all');
+  const [revenueTokenFilter, setRevenueTokenFilter] = useState('');
+
+  // History State
+  const [historyRange, setHistoryRange] = useState({
+    start: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    end: new Date().toISOString().split('T')[0]
+  });
+  const [historyDays, setHistoryDays] = useState([]);
+  const [selectedHistoryDay, setSelectedHistoryDay] = useState(null); // inspect a day
+  const [deleteRange, setDeleteRange] = useState({ start: '', end: '' });
+
+  // Ongoing Tables States
+  const [ongoingOrders, setOngoingOrders] = useState([]);
+  const [selectedOngoingOrder, setSelectedOngoingOrder] = useState(null);
+  const [ongoingOrderItems, setOngoingOrderItems] = useState([]);
+  const [originalOrderItems, setOriginalOrderItems] = useState([]);
+  const [ownerPassword, setOwnerPassword] = useState('1234');
+  const [showAdminPass, setShowAdminPass] = useState(false);
+  const [showOwnerPass, setShowOwnerPass] = useState(false);
+  const [isOwnerUnlocked, setIsOwnerUnlocked] = useState(false);
+
+  // Custom visual table layout states
+  const [tableSections, setTableSections] = useState([]);
+  const [showLayoutManager, setShowLayoutManager] = useState(false);
+  const [editingSectionName, setEditingSectionName] = useState(null);
+  const [renameSectionInput, setRenameSectionInput] = useState('');
+  const [addingTableSection, setAddingTableSection] = useState(null);
+  const [newTableNameInput, setNewTableNameInput] = useState('');
+  const [editingTableObj, setEditingTableObj] = useState(null);
+  const [isAddingSectionInline, setIsAddingSectionInline] = useState(false);
+  const [newSectionNameInput, setNewSectionNameInput] = useState('');
+  const [activeOrderTable, setActiveOrderTable] = useState(null);
+  const [activeOrderSection, setActiveOrderSection] = useState('');
+  const [eyePreviewOrder, setEyePreviewOrder] = useState(null);
+
+  // Parcel states
+  const [parcelActiveTab, setParcelActiveTab] = useState('active');
+  const [activeParcelId, setActiveParcelId] = useState(null);
+  const [eyePreviewParcel, setEyePreviewParcel] = useState(null);
+  const [directCheckoutOrder, setDirectCheckoutOrder] = useState(null);
+  const [showAddSection, setShowAddSection] = useState(false);
+  const [ongoingProductSearch, setOngoingProductSearch] = useState('');
+  // In-app cancel order confirm modal (replaces window.confirm to avoid focus loss)
+  const [cancelConfirmOrder, setCancelConfirmOrder] = useState(null); // holds single order to cancel
+  // Multi-order selection & bulk cancellation states
+  const [selectedOrderIds, setSelectedOrderIds] = useState([]);
+  const [bulkCancelConfirmList, setBulkCancelConfirmList] = useState(null);
+  const [isBatchCancelMode, setIsBatchCancelMode] = useState(false);
+  // In-app bulk-delete confirm modal (replaces browser confirm())
+  const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  // Auto-reset previous day orders state
+  const [autoResetOrders, setAutoResetOrders] = useState(true);
+  const [isAutoResetting, setIsAutoResetting] = useState(false);
+
+  // Admin Move Table Functionality
+  const [isAdminMoveMode, setIsAdminMoveMode] = useState(false);
+  const [adminDraggedTable, setAdminDraggedTable] = useState(null);
+  const [adminDragOverTarget, setAdminDragOverTarget] = useState(null);
+  const [adminTapSourceTable, setAdminTapSourceTable] = useState(null); // { table, section }
+  const [adminMoveModalData, setAdminMoveModalData] = useState(null); // { sourceTable, destTable, sourceSection, destSection, isDestOccupied }
+  const [isExecutingAdminMove, setIsExecutingAdminMove] = useState(false);
+
+  const [syncCount, setSyncCount] = useState(0);
+  // Stable ref — replaces unreliable window.isSyncingAdminQueue global
+  const isSyncingRef = useRef(false);
+  // Ref for debounced refreshAll timer
+  const refreshTimerRef = useRef(null);
+  // Stable ref to always point to latest fetch callbacks (avoids stale closure in debouncer)
+  const refreshFnsRef = useRef(null);
+
+  // Debounced batch-refresh: consolidates multiple fetch calls fired after a single action.
+  // Uses a ref to always call the latest version of each fetch function.
+  const refreshAll = () => {
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(() => {
+      if (refreshFnsRef.current) {
+        refreshFnsRef.current.fetchOngoingOrders();
+        refreshFnsRef.current.fetchRevenueData();
+        refreshFnsRef.current.fetchHistoryData();
+      }
+    }, 350);
+  };
+
+  function queueOfflineAction(action) {
+    if (isDemoMode) return; // In demo mode, changes are already saved immediately in local mockSupabase!
+    try {
+      const queue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
+      queue.push(action);
+      localStorage.setItem('chowpati_admin_sync_queue', JSON.stringify(queue));
+      setSyncCount(queue.length);
+      setTimeout(() => {
+        runAdminSyncQueue();
+      }, 500);
+    } catch (e) {
+      console.error("Failed to queue offline action:", e);
+    }
+  }
+
+  async function runAdminSyncQueue() {
+    if (isDemoMode) return; // In demo mode, live client queue is completely bypassed
+    if (isSyncingRef.current) return;
+    if (!navigator.onLine) {
+      try {
+        const q = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
+        setSyncCount(q.length);
+      } catch (e) { }
+      return;
+    }
+
+    let queue = [];
+    try {
+      queue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
+    } catch (e) {
+      console.error("Error reading sync queue:", e);
+      return;
+    }
+
+    if (queue.length === 0) {
+      setSyncCount(0);
+      return;
+    }
+
+    isSyncingRef.current = true;
+    setSyncCount(queue.length);
+
+    const localIdMap = JSON.parse(localStorage.getItem('chowpati_local_id_map') || '{}');
+    const remainingQueue = [...queue];
+
+    try {
+      while (remainingQueue.length > 0) {
+        const task = remainingQueue[0];
+        console.log("Syncing offline task:", task.type, task);
+
+        if (!navigator.onLine) {
+          throw new Error("Went offline during sync");
+        }
+
+        if (task.type === 'CREATE_ORDER') {
+          let parentId = task.order.parent_order_id;
+          if (parentId && parentId.startsWith('local_')) {
+            parentId = localIdMap[parentId] || null;
+          }
+
+          const { data: newOrder, error: orderErr } = await supabase
+            .from('orders')
+            .insert({
+              ...task.order,
+              parent_order_id: parentId
+            })
+            .select()
+            .single();
+
+          if (orderErr) throw orderErr;
+
+          localIdMap[task.localId] = newOrder.id;
+
+          const itemsToInsert = task.items.map(item => ({
+            order_id: newOrder.id,
+            product_id: item.product_id,
+            product_name: item.product_name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          }));
+
+          const { error: itemsErr } = await supabase
+            .from('order_items')
+            .insert(itemsToInsert);
+
+          if (itemsErr) throw itemsErr;
+
+        } else if (task.type === 'UPDATE_ORDER') {
+          let orderId = task.orderId;
+          if (orderId && orderId.startsWith('local_')) {
+            orderId = localIdMap[orderId];
+          }
+
+          if (orderId) {
+            const { error: deleteErr } = await supabase
+              .from('order_items')
+              .delete()
+              .eq('order_id', orderId);
+
+            if (deleteErr) throw deleteErr;
+
+            const itemsToInsert = task.items.map(item => ({
+              order_id: orderId,
+              product_id: item.product_id,
+              product_name: item.product_name,
+              variant: item.variant,
+              quantity: item.quantity,
+              rate: item.rate,
+              subtotal: item.subtotal
+            }));
+
+            const { error: insertErr } = await supabase
+              .from('order_items')
+              .insert(itemsToInsert);
+
+            if (insertErr) throw insertErr;
+
+            const { error: updateErr } = await supabase
+              .from('orders')
+              .update({ total_amount: task.total_amount })
+              .eq('id', orderId);
+
+            if (updateErr) throw updateErr;
+          }
+
+        } else if (task.type === 'COMPLETE_ORDER') {
+          let orderId = task.orderId;
+          if (orderId && orderId.startsWith('local_')) {
+            orderId = localIdMap[orderId];
+          }
+
+          if (orderId) {
+            const { error: completeErr } = await supabase
+              .from('orders')
+              .update({
+                status: 'completed',
+                payment_method: task.payment_method,
+                order_date: task.order_date
+              })
+              .eq('id', orderId);
+
+            if (completeErr) throw completeErr;
+          }
+
+        } else if (task.type === 'CREATE_EXPENSE') {
+          const { data: newExpense, error: expenseErr } = await supabase
+            .from('expenses')
+            .insert(task.expense)
+            .select()
+            .single();
+
+          if (expenseErr) throw expenseErr;
+
+          localIdMap[task.localId] = newExpense.id;
+
+        } else if (task.type === 'DELETE_EXPENSE') {
+          let id = task.id;
+          if (id && id.startsWith('local_')) {
+            id = localIdMap[id];
+          }
+
+          if (id) {
+            const { error: deleteErr } = await supabase
+              .from('expenses')
+              .delete()
+              .eq('id', id);
+
+            if (deleteErr) throw deleteErr;
+          }
+
+        } else if (task.type === 'CREATE_GROCERY') {
+          const { data: newGrocery, error: groceryErr } = await supabase
+            .from('grocery_inventory')
+            .insert(task.payload)
+            .select()
+            .single();
+
+          if (groceryErr) throw groceryErr;
+
+          localIdMap[task.localId] = newGrocery.id;
+
+        } else if (task.type === 'UPDATE_GROCERY') {
+          let id = task.id;
+          if (id && id.startsWith('local_')) {
+            id = localIdMap[id];
+          }
+
+          if (id) {
+            const { error: updateErr } = await supabase
+              .from('grocery_inventory')
+              .update(task.payload)
+              .eq('id', id);
+
+            if (updateErr) throw updateErr;
+          }
+
+        } else if (task.type === 'DELETE_GROCERY') {
+          let id = task.id;
+          if (id && id.startsWith('local_')) {
+            id = localIdMap[id];
+          }
+
+          if (id) {
+            const { error: deleteErr } = await supabase
+              .from('grocery_inventory')
+              .delete()
+              .eq('id', id);
+
+            if (deleteErr) throw deleteErr;
+          }
+        } else if (task.type === 'CANCEL_ORDER') {
+          let orderId = task.orderId;
+          if (orderId && orderId.startsWith('local_')) {
+            orderId = localIdMap[orderId];
+          }
+
+          if (orderId) {
+            const { error: cancelErr } = await supabase
+              .from('orders')
+              .update({ status: 'rejected' })
+              .eq('id', orderId);
+
+            if (cancelErr) throw cancelErr;
+          }
+        }
+
+        remainingQueue.shift();
+        localStorage.setItem('chowpati_admin_sync_queue', JSON.stringify(remainingQueue));
+        localStorage.setItem('chowpati_local_id_map', JSON.stringify(localIdMap));
+        setSyncCount(remainingQueue.length);
+      }
+
+      fetchOngoingOrders();
+      fetchGrocery();
+      fetchExpenses();
+      fetchRevenueData();
+      fetchHistoryData();
+
+    } catch (error) {
+      console.error("Queue synchronization paused/failed:", error);
+    } finally {
+      isSyncingRef.current = false;
+    }
+  }
+
+  // Clock stored in a ref to avoid 1-sec re-renders of the whole AdminPanel
+  const clockRef = useRef(new Date().toLocaleTimeString());
+  const [clockTick, setClockTick] = useState(0); // increments only to update clock display
+  const [netStatus, setNetStatus] = useState({ online: true, speed: '4G', downlink: 10, color: 'green' });
+  const [networkAlert, setNetworkAlert] = useState(null); // { type: 'error' | 'success', message: '...' }
+  const alertTimeoutRef = useRef(null);
+  const prevNetStatusRef = useRef({ online: true, slow: false });
+
+  const triggerNetworkAlert = (type, message) => {
+    if (alertTimeoutRef.current) clearTimeout(alertTimeoutRef.current);
+    setNetworkAlert({ type, message });
+    alertTimeoutRef.current = setTimeout(() => {
+      setNetworkAlert(null);
+    }, 6000);
+  };
+
+  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem('sound_enabled') !== 'false');
+
+  const toggleSound = () => {
+    setSoundEnabled(prev => {
+      const newVal = !prev;
+      localStorage.setItem('sound_enabled', String(newVal));
+      if (!newVal) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (e) {
+          console.error("Speech cancellation error:", e);
+        }
+      }
+      return newVal;
+    });
+  };
+
+  useEffect(() => {
+    if (!selectedOngoingOrder) {
+      setShowAddSection(false);
+    }
+  }, [selectedOngoingOrder]);
+
+  useEffect(() => {
+    const clockTimer = setInterval(() => {
+      clockRef.current = new Date().toLocaleTimeString();
+      setClockTick(t => t + 1);
+    }, 1000);
+
+    const updateNetStatus = () => {
+      const isOnline = navigator.onLine;
+      const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+      let isSlow = false;
+
+      if (isOnline && conn) {
+        const downlink = conn.downlink || 0;
+        const effectiveType = conn.effectiveType || '4g';
+        if (effectiveType.includes('2g') || effectiveType.includes('3g') || downlink < 2) {
+          isSlow = true;
+        }
+      }
+
+      const prev = prevNetStatusRef.current;
+      if (isOnline && !prev.online && isPlan2) {
+        triggerNetworkAlert('success', 'Internet connected — Waiter Relay synced.');
+        void triggerImmediateWaiterCatalogSync();
+      }
+      prevNetStatusRef.current = { online: isOnline, slow: isSlow };
+
+      if (!isOnline) {
+        setNetStatus({ online: false, speed: 'Local PC', downlink: 0, color: isPlan2 ? 'yellow' : 'green' });
+        return;
+      }
+
+      if (conn) {
+        const downlink = conn.downlink || 0;
+        const effectiveType = conn.effectiveType || '4g';
+        setNetStatus({
+          online: true,
+          speed: effectiveType.toUpperCase(),
+          downlink: downlink,
+          color: isSlow ? 'yellow' : 'green'
+        });
+      } else {
+        setNetStatus({ online: true, speed: 'Online', downlink: null, color: 'green' });
+      }
+    };
+
+    updateNetStatus();
+
+    window.addEventListener('online', updateNetStatus);
+    window.addEventListener('offline', updateNetStatus);
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn) {
+      conn.addEventListener('change', updateNetStatus);
+    }
+
+    // Run sync queue on mount
+    runAdminSyncQueue();
+
+    // Regular sync check fallback
+    const syncInterval = setInterval(() => {
+      runAdminSyncQueue();
+    }, 15000);
+
+    return () => {
+      clearInterval(clockTimer);
+      clearInterval(syncInterval);
+      window.removeEventListener('online', updateNetStatus);
+      window.removeEventListener('offline', updateNetStatus);
+      if (conn) {
+        conn.removeEventListener('change', updateNetStatus);
+      }
+      if (alertTimeoutRef.current) clearTimeout(alertTimeoutRef.current);
+    };
+  }, []);
+
+  // Refs for POS
+  const posSearchInputRef = useRef(null);
+
+  // ─── Reliable Print System ────────────────────────────────────────────
+  // useLayoutEffect fires after DOM paint, ensuring the thermal template is
+  // fully rendered before we open the print dialog (fixes blank/lag issue).
+  useLayoutEffect(() => {
+    if (!printBillData && !printKOTData) return;
+    if (isPrintingRef.current) return;
+    isPrintingRef.current = true;
+
+    const clearPrintData = () => {
+      if (pendingPrintRef.current === 'bill') setPrintBillData(null);
+      if (pendingPrintRef.current === 'kot') setPrintKOTData(null);
+      pendingPrintRef.current = null;
+      isPrintingRef.current = false;
+      // Clean up Electron listener if it was registered
+      if (window.electronAPI && typeof window.electronAPI.removePrintDoneListener === 'function') {
+        window.electronAPI.removePrintDoneListener();
+      }
+    };
+
+    const isElectron = window.electronAPI && typeof window.electronAPI.printSilent === 'function';
+
+    if (isElectron) {
+      // Electron: listen for the 'print-done' IPC reply before clearing
+      if (typeof window.electronAPI.onPrintDone === 'function') {
+        window.electronAPI.onPrintDone(() => {
+          clearPrintData();
+        });
+      }
+      // For Electron silent print — no visible dialog, call immediately (no RAF needed)
+      doPrint();
+    } else {
+      // Browser: standard afterprint event fires when dialog closes
+      const handleAfterPrint = () => {
+        window.removeEventListener('afterprint', handleAfterPrint);
+        clearPrintData();
+      };
+      window.addEventListener('afterprint', handleAfterPrint);
+      // Give the browser one extra frame to flush layout then print
+      const raf = requestAnimationFrame(() => {
+        doPrint();
+      });
+      return () => {
+        cancelAnimationFrame(raf);
+      };
+    }
+  }, [printBillData, printKOTData]);
+  // ─────────────────────────────────────────────────────────────────────
+
+
+  // Load Settings and Initial Data
+  useEffect(() => {
+    fetchSettings();
+    fetchProducts();
+    fetchWaiters();
+    fetchGrocery();
+    fetchExpenses();
+    fetchRevenueData();
+    fetchHistoryData();
+    fetchOngoingOrders();
+  }, []);
+
+  // Overnight 4:00 AM Auto-Reset on App Mount and Next-Day Rollover
+  useEffect(() => {
+    if (autoResetOrders) {
+      checkAndAutoResetPreviousDayOrders();
+    }
+
+    let lastDate = getLocalDateString();
+    const dateInterval = setInterval(() => {
+      const currentDate = getLocalDateString();
+      const istNow = new Date(Date.now() + 330 * 60 * 1000);
+      const istHour = istNow.getUTCHours();
+      if (currentDate !== lastDate && istHour >= 4) {
+        lastDate = currentDate;
+        if (autoResetOrders) {
+          checkAndAutoResetPreviousDayOrders();
+        }
+      }
+    }, 60000);
+
+    return () => clearInterval(dateInterval);
+  }, [autoResetOrders]);
+
+  // Listen to Local Disk Realtime Events (including Plan 2 incoming Waiter Relay orders)
+  useEffect(() => {
+    fetchPendingOrders();
+    fetchOngoingOrders();
+
+    const ordersChannel = supabase
+      .channel('admin_orders_listener')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'orders' },
+        (payload) => {
+          if (payload.new.status === 'pending') {
+            playAudioNotification();
+            fetchPendingOrders();
+            // Fetch order items to populate popup modal
+            const fetchItems = async () => {
+              const { data: items } = await supabase
+                .from('order_items')
+                .select('*')
+                .eq('order_id', payload.new.id);
+
+              setIncomingOrderModal({
+                ...payload.new,
+                order_items: items || []
+              });
+            };
+            fetchItems();
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'orders' },
+        (payload) => {
+          fetchPendingOrders();
+          fetchOngoingOrders();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(ordersChannel);
+    };
+  }, [netStatus.online, isDemoMode]);
+
+
+
+  // Professional message tune notification (dual-tone chime)
+  const playAudioNotification = () => {
+    if (!soundEnabled) return;
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+
+      const playNote = (freq, startTime, duration) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, startTime);
+        gain.gain.setValueAtTime(0.15, startTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, startTime + duration);
+        osc.start(startTime);
+        osc.stop(startTime + duration);
+      };
+
+      const now = ctx.currentTime;
+      // Professional ring/ping tune: 523.25 Hz (C5) followed quickly by 783.99 Hz (G5)
+      playNote(523.25, now, 0.2); // C5
+      playNote(783.99, now + 0.12, 0.4); // G5
+    } catch (e) {
+      console.error("Audio error:", e);
+    }
+  };
+
+  // Switch tabs (direct switch, already authenticated)
+  const handleTabSwitchProtected = (tabName) => {
+    const ownerTabs = ['expenses', 'revenue', 'history', 'settings'];
+    if (ownerTabs.includes(tabName) && !isOwnerUnlocked) {
+      setPendingTabName(tabName);
+      setIsOwnerModalOpen(true);
+    } else {
+      setActiveTab(tabName);
+      if (tabName === 'ongoing') {
+        fetchOngoingOrders();
+      } else if (tabName === 'grocery') {
+        fetchGrocery();
+      } else if (tabName === 'history') {
+        fetchHistoryData();
+      } else if (tabName === 'revenue') {
+        fetchRevenueData();
+      } else if (tabName === 'expenses') {
+        fetchExpenses();
+      } else if (tabName === 'settings') {
+        fetchSettings();
+      }
+    }
+  };
+
+  // Log out admin session and clear local storage credentials
+  const handleAdminLogout = () => {
+    localStorage.removeItem('chowpati_admin_session');
+    if (onLogout) onLogout();
+  };
+
+  // Dynamic status color calculation
+  const getStatusColor = (item) => {
+    const stock = Number(item.current_stock);
+    if (stock <= Number(item.threshold_red)) return 'red';
+    if (stock <= Number(item.threshold_yellow)) return 'yellow';
+    return 'normal';
+  };
+
+  // Helper: Format to local date string (YYYY-MM-DD)
+  const getLocalDateString = () => {
+    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  };
+
+  // Fetch functions
+  const fetchSettings = async () => {
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase.from('settings').select('*').eq('id', 1).single();
+        if (data) {
+          setTables(data.tables || []);
+          setSections(data.sections || []);
+          setTableSections(data.table_sections || []);
+          setAdminPassword(data.admin_password || '1234');
+          setOwnerPassword(data.owner_password || '1234');
+          setGroceryGroups(data.grocery_groups || ['Bakery', 'Dairy', 'Vegetables', 'Grocery']);
+          setRestaurantProfile({
+            restaurant_name: data.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant',
+            restaurant_phone: data.restaurant_phone || posContext?.outletPhone || posContext?.ownerPhone || '',
+            restaurant_address: data.restaurant_address || [posContext?.outletAddress, posContext?.outletCity].filter(Boolean).join(', '),
+            restaurant_gstin: data.restaurant_gstin || posContext?.outletGstin || '',
+            receipt_footer: data.receipt_footer || posContext?.outletFooter || 'Thank you, Visit Again!'
+          });
+          if (data.auto_reset_orders !== undefined && data.auto_reset_orders !== null) {
+            setAutoResetOrders(data.auto_reset_orders);
+          }
+          if (data.tables.length > 0) setSelectedTable(data.tables[0]);
+          localStorage.setItem('chowpati_cache_settings', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching settings, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_settings');
+    if (cached) {
+      const data = JSON.parse(cached);
+      setTables(data.tables || []);
+      setSections(data.sections || []);
+      setTableSections(data.table_sections || []);
+      setAdminPassword(data.admin_password || '1234');
+      setOwnerPassword(data.owner_password || '1234');
+      setGroceryGroups(data.grocery_groups || ['Bakery', 'Dairy', 'Vegetables', 'Grocery']);
+      if (data.auto_reset_orders !== undefined && data.auto_reset_orders !== null) {
+        setAutoResetOrders(data.auto_reset_orders);
+      }
+      if (data.tables.length > 0) setSelectedTable(data.tables[0]);
+    }
+  };
+
+  const getSectionsList = () => {
+    if (sections.length > 0) return sections;
+    return ['Ground Floor', 'BASEMENT', 'Party Hall'];
+  };
+
+  const getTableSectionMap = () => {
+    const map = {};
+    const defaultSections = getSectionsList();
+    tables.forEach(t => {
+      const num = parseInt(t);
+      if (!isNaN(num)) {
+        if (num >= 1 && num <= 10) {
+          map[t] = defaultSections[0] || 'Ground Floor';
+        } else if (num >= 11 && num <= 20) {
+          map[t] = defaultSections[1] || 'BASEMENT';
+        } else {
+          map[t] = defaultSections[0] || 'Ground Floor';
+        }
+      } else {
+        map[t] = defaultSections[0] || 'Ground Floor';
+      }
+    });
+
+    if (Array.isArray(tableSections)) {
+      tableSections.forEach(item => {
+        if (typeof item === 'string') {
+          const parts = item.split(':');
+          if (parts.length >= 2) {
+            map[parts[0]] = parts.slice(1).join(':');
+          }
+        }
+      });
+    } else if (tableSections && typeof tableSections === 'object') {
+      Object.entries(tableSections).forEach(([tbl, sec]) => {
+        map[tbl] = sec;
+      });
+    }
+    return map;
+  };
+
+  const getKOTDiff = (currentItems, originalItems) => {
+    const diff = [];
+    currentItems.forEach(item => {
+      const original = originalItems.find(o =>
+        (o.product_id === item.product.id || o.product_id === item.product_id) &&
+        o.variant === item.variant
+      );
+      if (!original) {
+        diff.push({
+          product_name: item.product?.name || item.product_name,
+          variant: item.variant,
+          quantity: item.quantity
+        });
+      } else if (item.quantity > original.quantity) {
+        diff.push({
+          product_name: item.product?.name || item.product_name,
+          variant: item.variant,
+          quantity: item.quantity - original.quantity
+        });
+      }
+    });
+    return diff.filter(d => d.quantity > 0);
+  };
+
+  const handleAddNewSection = async (customName) => {
+    const clean = (customName || newSectionNameInput).trim();
+    if (!clean) return;
+    const currentSections = getSectionsList();
+    if (currentSections.some(s => s.toLowerCase() === clean.toLowerCase())) {
+      alert("A section with this name already exists!");
+      return;
+    }
+    const updated = [...currentSections, clean];
+    await supabase.from('settings').update({ sections: updated }).eq('id', 1);
+    setNewSectionNameInput('');
+    setIsAddingSectionInline(false);
+    fetchSettings();
+  };
+
+  const handleDeleteSection = async (secName) => {
+    const map = getTableSectionMap();
+    const tablesInSec = tables.filter(t => map[t] === secName);
+    
+    // Check if any ongoing orders exist in this section
+    const activeInSec = ongoingOrders.filter(o => o.status === 'accepted' && (o.section === secName || tablesInSec.includes(o.table_number)));
+    if (activeInSec.length > 0) {
+      alert(`Cannot delete section "${secName}" because Table ${activeInSec[0].table_number} has an ongoing order! Please complete or cancel the order first.`);
+      return;
+    }
+
+    const confirmMsg = tablesInSec.length > 0 
+      ? `Delete section "${secName}" and its ${tablesInSec.length} table(s) (${tablesInSec.join(', ')})?`
+      : `Delete section "${secName}"?`;
+    
+    if (!window.confirm(confirmMsg)) return;
+
+    const currentSections = getSectionsList();
+    const updatedSections = currentSections.filter(s => s !== secName);
+    const updatedTables = tables.filter(t => map[t] !== secName);
+    const currentTableSec = Array.isArray(tableSections) ? tableSections : [];
+    const updatedTableSections = currentTableSec.filter(item => {
+      if (typeof item !== 'string') return true;
+      const parts = item.split(':');
+      return parts.length >= 2 && parts[1] !== secName;
+    });
+
+    await supabase.from('settings').update({
+      sections: updatedSections,
+      tables: updatedTables,
+      table_sections: updatedTableSections
+    }).eq('id', 1);
+
+    fetchSettings();
+  };
+
+  const handleSaveRenameSection = async (oldName, newName) => {
+    const cleanNew = (newName || '').trim();
+    if (!cleanNew || cleanNew === oldName) {
+      setEditingSectionName(null);
+      return;
+    }
+    const currentSections = getSectionsList();
+    if (currentSections.some(s => s.toLowerCase() === cleanNew.toLowerCase() && s.toLowerCase() !== oldName.toLowerCase())) {
+      alert("Another section with this name already exists!");
+      return;
+    }
+
+    const updatedSections = currentSections.map(s => s === oldName ? cleanNew : s);
+    const currentTableSec = Array.isArray(tableSections) ? tableSections : [];
+    const updatedTableSections = currentTableSec.map(item => {
+      if (typeof item !== 'string') return item;
+      const parts = item.split(':');
+      if (parts.length >= 2 && parts[1] === oldName) {
+        return `${parts[0]}:${cleanNew}`;
+      }
+      return item;
+    });
+
+    await supabase.from('settings').update({
+      sections: updatedSections,
+      table_sections: updatedTableSections
+    }).eq('id', 1);
+
+    setEditingSectionName(null);
+    fetchSettings();
+  };
+
+  const handleAddTableDirect = async (secName, tableName) => {
+    const clean = (tableName || newTableNameInput).trim();
+    if (!clean) return;
+    if (tables.map(t => t.toLowerCase()).includes(clean.toLowerCase())) {
+      alert(`Table "${clean}" already exists! Please choose a unique name.`);
+      return;
+    }
+
+    const updatedTables = [...tables, clean];
+    const currentTableSec = Array.isArray(tableSections) ? tableSections : [];
+    const updatedTableSections = [...currentTableSec, `${clean}:${secName}`];
+
+    await supabase.from('settings').update({
+      tables: updatedTables,
+      table_sections: updatedTableSections
+    }).eq('id', 1);
+
+    setNewTableNameInput('');
+    setAddingTableSection(null);
+    fetchSettings();
+  };
+
+  const handleSaveEditTable = async (oldName, newName, targetSec) => {
+    const cleanNew = (newName || oldName).trim();
+    if (!cleanNew) return;
+
+    if (cleanNew.toLowerCase() !== oldName.toLowerCase() && tables.map(t => t.toLowerCase()).includes(cleanNew.toLowerCase())) {
+      alert(`A table named "${cleanNew}" already exists!`);
+      return;
+    }
+
+    const updatedTables = tables.map(t => t === oldName ? cleanNew : t);
+    const currentTableSec = Array.isArray(tableSections) ? tableSections : [];
+    let found = false;
+    const updatedTableSections = currentTableSec.map(item => {
+      if (typeof item !== 'string') return item;
+      const parts = item.split(':');
+      if (parts.length >= 2 && parts[0] === oldName) {
+        found = true;
+        return `${cleanNew}:${targetSec}`;
+      }
+      return item;
+    });
+
+    if (!found) {
+      updatedTableSections.push(`${cleanNew}:${targetSec}`);
+    }
+
+    await supabase.from('settings').update({
+      tables: updatedTables,
+      table_sections: updatedTableSections
+    }).eq('id', 1);
+
+    setEditingTableObj(null);
+    fetchSettings();
+  };
+
+  const handleDeleteTableDirect = async (tName) => {
+    // Check if table has active ongoing order
+    const active = ongoingOrders.find(o => o.status === 'accepted' && o.table_number === tName);
+    if (active) {
+      alert(`Cannot delete Table ${tName} because it currently has an active ongoing order! Please complete or cancel the order first.`);
+      return;
+    }
+
+    if (!window.confirm(`Are you sure you want to delete Table "${tName}"?`)) return;
+
+    const updatedTables = tables.filter(t => t !== tName);
+    const currentTableSec = Array.isArray(tableSections) ? tableSections : [];
+    const updatedTableSections = currentTableSec.filter(item => {
+      if (typeof item !== 'string') return true;
+      const parts = item.split(':');
+      return parts.length >= 1 && parts[0] !== tName;
+    });
+
+    await supabase.from('settings').update({
+      tables: updatedTables,
+      table_sections: updatedTableSections
+    }).eq('id', 1);
+
+    fetchSettings();
+  };
+
+  const fetchProducts = async () => {
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase.from('products').select('*').order('is_best_selling', { ascending: false }).order('name', { ascending: true });
+        if (data) {
+          setProducts(data);
+          localStorage.setItem('chowpati_cache_products', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching products, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_products');
+    if (cached) {
+      setProducts(JSON.parse(cached));
+    }
+  };
+
+  const fetchWaiters = async () => {
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase.from('waiters').select('*').order('name', { ascending: true });
+        if (data) {
+          setWaiterList(data);
+          localStorage.setItem('chowpati_cache_waiters', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching waiters, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_waiters');
+    if (cached) {
+      setWaiterList(JSON.parse(cached));
+    }
+  };
+
+  const fetchPendingOrders = async () => {
+    const today = getLocalDateString();
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase
+          .from('orders')
+          .select(`*, order_items(*)`)
+          .eq('status', 'pending')
+          .eq('order_date', today)
+          .order('created_at', { ascending: true });
+        if (data) {
+          setPendingOrders(data);
+          localStorage.setItem('chowpati_cache_pending_orders', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching pending orders, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_pending_orders');
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      const todayCached = Array.isArray(parsed) ? parsed.filter(o => o.order_date === today) : [];
+      setPendingOrders(todayCached);
+    }
+  };
+
+  const checkAndAutoResetPreviousDayOrders = async (isManual = false) => {
+    if (!isAvailable()) {
+      if (isManual) triggerNetworkAlert('error', 'Cannot reset orders while offline.');
+      return;
+    }
+    const today = getLocalDateString();
+    setIsAutoResetting(true);
+
+    try {
+      // Find lingering uncompleted orders (pending or accepted) from dates earlier than today
+      const { data: staleOrders, error: fetchErr } = await supabase
+        .from('orders')
+        .select('id, token_number, table_number, section, total_amount, order_date')
+        .in('status', ['pending', 'accepted'])
+        .lt('order_date', today);
+
+      if (fetchErr) {
+        console.error("Error checking stale orders for auto-reset:", fetchErr);
+        if (isManual) triggerNetworkAlert('error', 'Could not check old orders: ' + fetchErr.message);
+        return;
+      }
+
+      if (staleOrders && staleOrders.length > 0) {
+        const staleIds = staleOrders.map(o => o.id);
+        const { error: updateErr } = await supabase
+          .from('orders')
+          .update({ status: 'rejected' })
+          .in('id', staleIds);
+
+        if (updateErr) {
+          console.error("Error updating stale orders:", updateErr);
+          if (isManual) triggerNetworkAlert('error', 'Failed to reset old orders: ' + updateErr.message);
+          return;
+        }
+
+        // Clean local caches of any stale orders
+        try {
+          const cachedOngoing = localStorage.getItem('chowpati_cache_ongoing_orders');
+          if (cachedOngoing) {
+            const parsed = JSON.parse(cachedOngoing);
+            const filtered = Array.isArray(parsed) ? parsed.filter(o => o.order_date === today && !staleIds.includes(o.id)) : [];
+            localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(filtered));
+          }
+          const cachedPending = localStorage.getItem('chowpati_cache_pending_orders');
+          if (cachedPending) {
+            const parsed = JSON.parse(cachedPending);
+            const filtered = Array.isArray(parsed) ? parsed.filter(o => o.order_date === today && !staleIds.includes(o.id)) : [];
+            localStorage.setItem('chowpati_cache_pending_orders', JSON.stringify(filtered));
+          }
+        } catch (cErr) {
+          console.error("Error clearing stale caches:", cErr);
+        }
+
+        // Also wipe any stale pre-today temporary Waiter Relay orders on Supabase (Plan 2)
+        void clearSettledRelayOnServer({ staleBeforeDate: today });
+
+        triggerNetworkAlert('success', `Auto-Reset: ${staleOrders.length} uncompleted order(s) from previous day(s) have been cancelled.`);
+
+        // Refresh state
+        fetchOngoingOrders();
+        fetchPendingOrders();
+      } else {
+        if (isManual) {
+          triggerNetworkAlert('success', 'All tables & parcels are clean! No lingering orders from previous days.');
+        }
+      }
+    } catch (err) {
+      console.error("Error in checkAndAutoResetPreviousDayOrders:", err);
+      if (isManual) triggerNetworkAlert('error', 'Error during order reset: ' + err.message);
+    } finally {
+      setIsAutoResetting(false);
+    }
+  };
+
+  const fetchOngoingOrders = async () => {
+    const today = getLocalDateString();
+    try {
+      if (isAvailable()) {
+        // Fetch accepted orders for TODAY only (prevents old lingering orders from previous days)
+        const { data: acceptedData, error: acceptedErr } = await supabase
+          .from('orders')
+          .select(`*, order_items(*)`)
+          .eq('status', 'accepted')
+          .eq('order_date', today)
+          .not('token_number', 'is', null)
+          .order('created_at', { ascending: false });
+        if (acceptedErr) throw acceptedErr;
+
+        // Fetch completed orders for today
+        const { data: completedData, error: completedErr } = await supabase
+          .from('orders')
+          .select(`*, order_items(*)`)
+          .eq('status', 'completed')
+          .eq('order_date', today)
+          .order('token_number', { ascending: false });
+        if (completedErr) throw completedErr;
+
+        const onlineOngoing = [...(acceptedData || []), ...(completedData || [])];
+        setOngoingOrders(onlineOngoing);
+        localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(onlineOngoing));
+        return;
+      }
+    } catch (err) {
+      console.error("Error fetching ongoing orders, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_ongoing_orders');
+    if (cached) {
+      setOngoingOrders(JSON.parse(cached));
+    }
+  };
+
+  const autoAcceptWaiterOrder = async (order) => {
+    try {
+      // 1. Play audio notification beep
+      playAudioNotification();
+
+      // 2. Fetch the items for this order
+      const { data: items, error: fetchErr } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('order_id', order.id);
+      if (fetchErr) throw fetchErr;
+
+      // 3. Update the status to accepted automatically
+      const { error: updateErr } = await supabase
+        .from('orders')
+        .update({
+          status: 'accepted',
+          order_date: getLocalDateString()
+        })
+        .eq('id', order.id);
+      if (updateErr) throw updateErr;
+
+      // 4. Print Chef KOT automatically without prices
+      if (items && items.length > 0) {
+        const kotFilteredItems = items.filter(i => {
+          const p = products.find(prod => prod.id === i.product_id);
+          return p ? (p.print_kot !== false) : true;
+        }).map(i => ({
+          product_name: i.product_name,
+          variant: i.variant,
+          quantity: i.quantity
+        }));
+
+        if (kotFilteredItems.length > 0) {
+          pendingPrintRef.current = 'kot';
+          setPrintKOTData({
+            token: order.token_number,
+            table: order.table_number,
+            section: order.section,
+            items: kotFilteredItems
+          });
+        }
+      }
+
+      fetchPendingOrders();
+      fetchOngoingOrders();
+    } catch (err) {
+      console.error("Auto accept error:", err);
+    }
+  };
+
+  const handlePOSSplitChange = (type, val, total) => {
+    const numVal = parseFloat(val) || 0;
+    if (type === 'Cash') {
+      setSplitCashAmount(val);
+      const remaining = Math.max(0, total - numVal);
+      setSplitOnlineAmount(remaining === 0 ? '' : remaining.toFixed(2));
+    } else {
+      setSplitOnlineAmount(val);
+      const remaining = Math.max(0, total - numVal);
+      setSplitCashAmount(remaining === 0 ? '' : remaining.toFixed(2));
+    }
+  };
+
+  const getElapsedMinutes = (createdAtStr) => {
+    if (!createdAtStr) return '0 min';
+    const diffMs = new Date() - new Date(createdAtStr);
+    const diffMins = Math.max(0, Math.floor(diffMs / 60000));
+    return `${diffMins} min`;
+  };
+
+  const getOngoingOrderForTable = (tName, sectionName) => {
+    return ongoingOrders.find(o => {
+      if (o.status !== 'accepted' || o.section !== sectionName) return false;
+      const regex = new RegExp('^' + tName + '[A-D]?$');
+      return regex.test(o.table_number);
+    });
+  };
+
+  const initiateAdminTableMove = (srcTable, srcSection, destTable, destSection) => {
+    if (!srcTable || !destTable || (srcTable === destTable && srcSection === destSection)) return;
+    
+    const srcActiveOrder = getOngoingOrderForTable(srcTable, srcSection);
+    if (!srcActiveOrder) {
+      triggerNetworkAlert('error', `No active ongoing order found on Table ${srcTable} (${srcSection})`);
+      return;
+    }
+
+    const destActiveOrder = getOngoingOrderForTable(destTable, destSection);
+
+    setAdminMoveModalData({
+      sourceTable: srcTable,
+      sourceSection: srcSection,
+      destTable: destTable,
+      destSection: destSection,
+      isDestOccupied: !!destActiveOrder,
+      sourceOrder: srcActiveOrder
+    });
+  };
+
+  const confirmAdminMoveTable = async () => {
+    if (!adminMoveModalData) return;
+    setIsExecutingAdminMove(true);
+    try {
+      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      const { sourceTable, sourceSection, destTable, destSection } = adminMoveModalData;
+
+      const { data: activeOrders, error: fetchErr } = await supabase
+        .from('orders')
+        .select('id, table_number, section')
+        .eq('order_date', today)
+        .eq('section', sourceSection)
+        .in('status', ['accepted', 'pending']);
+
+      if (fetchErr) throw fetchErr;
+
+      const matchingOrders = (activeOrders || []).filter(o => {
+        const cleanTable = o.table_number ? o.table_number.replace(/[A-D]$/, '') : '';
+        return o.table_number === sourceTable || cleanTable === sourceTable;
+      });
+
+      if (matchingOrders.length === 0) {
+        triggerNetworkAlert('error', `No active ongoing order found on Table ${sourceTable}`);
+        setAdminMoveModalData(null);
+        setIsExecutingAdminMove(false);
+        return;
+      }
+
+      const orderIds = matchingOrders.map(o => o.id);
+
+      const { error: updateErr } = await supabase
+        .from('orders')
+        .update({
+          table_number: destTable,
+          section: destSection
+        })
+        .in('id', orderIds);
+
+      if (updateErr) throw updateErr;
+
+      fetchOngoingOrders();
+      fetchRevenueData();
+
+      setAdminMoveModalData(null);
+      setAdminTapSourceTable(null);
+      setAdminDraggedTable(null);
+      setAdminDragOverTarget(null);
+      setIsAdminMoveMode(false);
+    } catch (err) {
+      console.error("Error moving table in admin:", err);
+      triggerNetworkAlert('error', `Failed to move table: ${err.message}`);
+    } finally {
+      setIsExecutingAdminMove(false);
+    }
+  };
+
+  const getNextTokenNumber = async (today) => {
+    let maxToken = 0;
+
+    ongoingOrders.forEach(o => {
+      if (o.order_date === today && o.token_number && Number(o.token_number) > maxToken) {
+        maxToken = Number(o.token_number);
+      }
+    });
+
+    try {
+      const syncQueue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
+      syncQueue.forEach(task => {
+        if (task.type === 'CREATE_ORDER' && task.order && task.order.order_date === today && task.order.token_number && Number(task.order.token_number) > maxToken) {
+          maxToken = Number(task.order.token_number);
+        }
+      });
+    } catch (e) {
+      console.error("Error parsing sync queue for token calculation:", e);
+    }
+
+    const cachedMaxToken = Number(localStorage.getItem(`max_token_${today}`) || '0');
+    if (cachedMaxToken > maxToken) {
+      maxToken = cachedMaxToken;
+    }
+
+    if (isAvailable()) {
+      try {
+        const { data: maxTokenData } = await supabase
+          .from('orders')
+          .select('token_number')
+          .eq('order_date', today)
+          .not('token_number', 'is', null)
+          .order('token_number', { ascending: false })
+          .limit(1);
+        if (maxTokenData && maxTokenData.length > 0) {
+          const dbMax = Number(maxTokenData[0].token_number || 0);
+          if (dbMax > maxToken) {
+            maxToken = dbMax;
+          }
+        }
+      } catch (err) {
+        console.error("Error fetching max token from db:", err);
+      }
+    }
+
+    const nextToken = maxToken + 1;
+    localStorage.setItem(`max_token_${today}`, String(nextToken));
+    return nextToken;
+  };
+
+  const saveOrderToTableActionOffline = async (printKOT, calculatedTotal, today, existingToken = null) => {
+    let finalOrder = null;
+
+    if (selectedOngoingOrder) {
+      const updatedOngoingOrders = ongoingOrders.map(o => {
+        if (o.id === selectedOngoingOrder.id) {
+          const updated = {
+            ...o,
+            total_amount: calculatedTotal,
+            order_items: posCart.map(item => ({
+              product_id: item.product.id,
+              product_name: item.product.name,
+              variant: item.variant,
+              quantity: item.quantity,
+              rate: item.rate,
+              subtotal: item.subtotal
+            }))
+          };
+          finalOrder = updated;
+          return updated;
+        }
+        return o;
+      });
+      setOngoingOrders(updatedOngoingOrders);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+      queueOfflineAction({
+        type: 'UPDATE_ORDER',
+        orderId: selectedOngoingOrder.id,
+        total_amount: calculatedTotal,
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+
+      if (printKOT) {
+        const newItems = getKOTDiff(posCart, originalOrderItems);
+        if (newItems.length > 0) {
+          pendingPrintRef.current = 'kot';
+          setPrintKOTData({
+            token: selectedOngoingOrder.token_number,
+            table: selectedOngoingOrder.table_number,
+            section: selectedOngoingOrder.section,
+            items: newItems
+          });
+        }
+      }
+    } else {
+      const localId = 'local_' + Date.now();
+      const nextToken = existingToken || await getNextTokenNumber(today);
+      const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
+      const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
+
+      const newLocalOrder = {
+        id: localId,
+        token_number: nextToken,
+        waiter_id: selectedWaiterId || null,
+        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+        table_number: tableNum,
+        section: sectionVal,
+        payment_method: paymentMethod,
+        total_amount: calculatedTotal,
+        status: 'accepted',
+        order_date: today,
+        created_at: new Date().toISOString(),
+        order_items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      };
+
+      finalOrder = newLocalOrder;
+      const newOngoing = [newLocalOrder, ...ongoingOrders];
+      setOngoingOrders(newOngoing);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
+
+      queueOfflineAction({
+        type: 'CREATE_ORDER',
+        localId: localId,
+        order: {
+          token_number: nextToken,
+          waiter_id: selectedWaiterId || null,
+          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+          table_number: tableNum,
+          section: sectionVal,
+          payment_method: paymentMethod,
+          total_amount: calculatedTotal,
+          status: 'accepted',
+          order_date: today
+        },
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+
+      if (printKOT) {
+        const kotFilteredItems = posCart.filter(i => i.product.print_kot !== false).map(i => ({
+          product_name: i.product.name,
+          variant: i.variant,
+          quantity: i.quantity
+        }));
+        if (kotFilteredItems.length > 0) {
+          pendingPrintRef.current = 'kot';
+          setPrintKOTData({
+            token: nextToken,
+            table: tableNum,
+            section: sectionVal,
+            items: kotFilteredItems
+          });
+        }
+      }
+    }
+
+    clearPOSCart();
+    setActiveOrderTable(null);
+    setActiveParcelId(null);
+    setSelectedOngoingOrder(null);
+  };
+
+  const saveOrderToTableAction = async (printKOT) => {
+    if (posCart.length === 0) return;
+    const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
+    const today = getLocalDateString();
+
+    if (!isAvailable()) {
+      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today);
+      return;
+    }
+
+    let nextToken = null;
+    try {
+      let finalOrder = null;
+
+      if (selectedOngoingOrder) {
+        // Delete existing items
+        const { error: deleteError } = await supabase
+          .from('order_items')
+          .delete()
+          .eq('order_id', selectedOngoingOrder.id);
+        if (deleteError) throw deleteError;
+
+        // Insert new items
+        const { error: insertError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: selectedOngoingOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (insertError) throw insertError;
+
+        // Update amount
+        const { data: updatedOrder, error: updateError } = await supabase
+          .from('orders')
+          .update({ total_amount: calculatedTotal })
+          .eq('id', selectedOngoingOrder.id)
+          .select()
+          .single();
+        if (updateError) throw updateError;
+
+        finalOrder = updatedOrder;
+
+        // Print KOT for newly added items only
+        if (printKOT) {
+          const newItems = getKOTDiff(posCart, originalOrderItems);
+          if (newItems.length > 0) {
+            pendingPrintRef.current = 'kot';
+            setPrintKOTData({
+              token: selectedOngoingOrder.token_number,
+              table: selectedOngoingOrder.table_number,
+              section: selectedOngoingOrder.section,
+              items: newItems
+            });
+          }
+        }
+      } else {
+        // Get next token number
+        nextToken = await getNextTokenNumber(today);
+
+        const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
+        const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
+
+        const { data: newOrder, error: orderError } = await supabase
+          .from('orders')
+          .insert({
+            token_number: nextToken,
+            waiter_id: selectedWaiterId || null,
+            waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+            table_number: tableNum,
+            section: sectionVal,
+            payment_method: paymentMethod,
+            total_amount: calculatedTotal,
+            status: 'accepted',
+            order_date: today
+          })
+          .select()
+          .single();
+        if (orderError) throw orderError;
+
+        finalOrder = newOrder;
+
+        // Insert items
+        const { error: itemsError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: newOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (itemsError) throw itemsError;
+
+        // Print KOT
+        if (printKOT) {
+          const kotFilteredItems = posCart.filter(i => i.product.print_kot !== false).map(i => ({
+            product_name: i.product.name,
+            variant: i.variant,
+            quantity: i.quantity
+          }));
+          if (kotFilteredItems.length > 0) {
+            pendingPrintRef.current = 'kot';
+            setPrintKOTData({
+              token: newOrder.token_number,
+              table: newOrder.table_number,
+              section: newOrder.section,
+              items: kotFilteredItems
+            });
+          }
+        }
+      }
+
+      clearPOSCart();
+      setActiveOrderTable(null);
+      setActiveParcelId(null);
+      setSelectedOngoingOrder(null);
+      fetchOngoingOrders();
+    } catch (err) {
+      console.error(err);
+      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, nextToken);
+    }
+  };
+
+  const handleParcelCheckoutActionOffline = async (calculatedTotal, today, existingToken = null) => {
+    let savedOrder = null;
+
+    if (selectedOngoingOrder) {
+      const updatedOngoingOrders = ongoingOrders.map(o => {
+        if (o.id === selectedOngoingOrder.id) {
+          const updated = {
+            ...o,
+            total_amount: calculatedTotal,
+            order_items: posCart.map(item => ({
+              product_id: item.product.id,
+              product_name: item.product.name,
+              variant: item.variant,
+              quantity: item.quantity,
+              rate: item.rate,
+              subtotal: item.subtotal
+            }))
+          };
+          savedOrder = updated;
+          return updated;
+        }
+        return o;
+      });
+      setOngoingOrders(updatedOngoingOrders);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+      queueOfflineAction({
+        type: 'UPDATE_ORDER',
+        orderId: selectedOngoingOrder.id,
+        total_amount: calculatedTotal,
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+    } else {
+      const localId = 'local_' + Date.now();
+      const nextToken = existingToken || await getNextTokenNumber(today);
+
+      const newLocalOrder = {
+        id: localId,
+        token_number: nextToken,
+        waiter_id: selectedWaiterId || null,
+        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+        table_number: 'Parcel',
+        section: 'Parcel',
+        payment_method: 'Cash',
+        total_amount: calculatedTotal,
+        status: 'accepted',
+        order_date: today,
+        created_at: new Date().toISOString(),
+        order_items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      };
+
+      savedOrder = newLocalOrder;
+      const newOngoing = [newLocalOrder, ...ongoingOrders];
+      setOngoingOrders(newOngoing);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
+
+      queueOfflineAction({
+        type: 'CREATE_ORDER',
+        localId: localId,
+        order: {
+          token_number: nextToken,
+          waiter_id: selectedWaiterId || null,
+          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+          table_number: 'Parcel',
+          section: 'Parcel',
+          payment_method: 'Cash',
+          total_amount: calculatedTotal,
+          status: 'accepted',
+          order_date: today
+        },
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+    }
+
+    setDirectCheckoutOrder(savedOrder);
+    clearPOSCart();
+    setActiveOrderTable(null);
+    setActiveParcelId(null);
+    setSelectedOngoingOrder(null);
+  };
+
+  const handleTableCheckoutActionOffline = async (calculatedTotal, today, existingToken = null) => {
+    let savedOrder = null;
+
+    if (selectedOngoingOrder) {
+      const updatedOngoingOrders = ongoingOrders.map(o => {
+        if (o.id === selectedOngoingOrder.id) {
+          const updated = {
+            ...o,
+            total_amount: calculatedTotal,
+            order_items: posCart.map(item => ({
+              product_id: item.product.id,
+              product_name: item.product.name,
+              variant: item.variant,
+              quantity: item.quantity,
+              rate: item.rate,
+              subtotal: item.subtotal
+            }))
+          };
+          savedOrder = updated;
+          return updated;
+        }
+        return o;
+      });
+      setOngoingOrders(updatedOngoingOrders);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+      queueOfflineAction({
+        type: 'UPDATE_ORDER',
+        orderId: selectedOngoingOrder.id,
+        total_amount: calculatedTotal,
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+    } else {
+      const localId = 'local_' + Date.now();
+      const nextToken = existingToken || await getNextTokenNumber(today);
+      const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
+      const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
+
+      const newLocalOrder = {
+        id: localId,
+        token_number: nextToken,
+        waiter_id: selectedWaiterId || null,
+        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+        table_number: tableNum,
+        section: sectionVal,
+        payment_method: paymentMethod,
+        total_amount: calculatedTotal,
+        status: 'accepted',
+        order_date: today,
+        created_at: new Date().toISOString(),
+        order_items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      };
+
+      savedOrder = newLocalOrder;
+      const newOngoing = [newLocalOrder, ...ongoingOrders];
+      setOngoingOrders(newOngoing);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
+
+      queueOfflineAction({
+        type: 'CREATE_ORDER',
+        localId: localId,
+        order: {
+          token_number: nextToken,
+          waiter_id: selectedWaiterId || null,
+          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+          table_number: tableNum,
+          section: sectionVal,
+          payment_method: paymentMethod,
+          total_amount: calculatedTotal,
+          status: 'accepted',
+          order_date: today
+        },
+        items: posCart.map(item => ({
+          product_id: item.product.id,
+          product_name: item.product.name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        }))
+      });
+    }
+
+    setDirectCheckoutOrder(savedOrder);
+    clearPOSCart();
+    setActiveOrderTable(null);
+    setActiveParcelId(null);
+    setSelectedOngoingOrder(null);
+  };
+
+  const handleTableCheckoutAction = async () => {
+    if (posCart.length === 0 && selectedOngoingOrder) {
+      setDirectCheckoutOrder(selectedOngoingOrder);
+      setActiveOrderTable(null);
+      return;
+    }
+    if (posCart.length === 0) return;
+
+    const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
+    const today = getLocalDateString();
+
+    if (!isAvailable()) {
+      await handleTableCheckoutActionOffline(calculatedTotal, today);
+      return;
+    }
+
+    let nextToken = null;
+    try {
+      let savedOrder = null;
+
+      if (selectedOngoingOrder) {
+        const { error: deleteError } = await supabase
+          .from('order_items')
+          .delete()
+          .eq('order_id', selectedOngoingOrder.id);
+        if (deleteError) throw deleteError;
+
+        const { error: insertError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: selectedOngoingOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (insertError) throw insertError;
+
+        const { data: updatedOrder, error: updateError } = await supabase
+          .from('orders')
+          .update({ total_amount: calculatedTotal })
+          .eq('id', selectedOngoingOrder.id)
+          .select()
+          .single();
+        if (updateError) throw updateError;
+
+        savedOrder = updatedOrder;
+      } else {
+        nextToken = await getNextTokenNumber(today);
+        const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
+        const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
+
+        const { data: newOrder, error: orderError } = await supabase
+          .from('orders')
+          .insert({
+            token_number: nextToken,
+            waiter_id: selectedWaiterId || null,
+            waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+            table_number: tableNum,
+            section: sectionVal,
+            payment_method: paymentMethod,
+            total_amount: calculatedTotal,
+            status: 'accepted',
+            order_date: today
+          })
+          .select()
+          .single();
+        if (orderError) throw orderError;
+
+        savedOrder = newOrder;
+
+        const { error: itemsError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: newOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (itemsError) throw itemsError;
+      }
+
+      const { data: itemsWithOrder } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('order_id', savedOrder.id);
+
+      savedOrder.order_items = itemsWithOrder || [];
+
+      setDirectCheckoutOrder(savedOrder);
+
+      clearPOSCart();
+      setActiveOrderTable(null);
+      setActiveParcelId(null);
+      setSelectedOngoingOrder(null);
+      fetchOngoingOrders();
+    } catch (err) {
+      console.error(err);
+      await handleTableCheckoutActionOffline(calculatedTotal, today, nextToken);
+    }
+  };
+
+  const handleParcelCheckoutAction = async () => {
+    if (posCart.length === 0 && selectedOngoingOrder) {
+      setDirectCheckoutOrder(selectedOngoingOrder);
+      setActiveOrderTable(null);
+      setActiveParcelId(null);
+      return;
+    }
+    if (posCart.length === 0) return;
+    const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
+    const today = getLocalDateString();
+
+    if (!isAvailable()) {
+      await handleParcelCheckoutActionOffline(calculatedTotal, today);
+      return;
+    }
+
+    let nextToken = null;
+    try {
+      let savedOrder = null;
+
+      if (selectedOngoingOrder) {
+        const { error: deleteError } = await supabase
+          .from('order_items')
+          .delete()
+          .eq('order_id', selectedOngoingOrder.id);
+        if (deleteError) throw deleteError;
+
+        const { error: insertError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: selectedOngoingOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (insertError) throw insertError;
+
+        const { data: updatedOrder, error: updateError } = await supabase
+          .from('orders')
+          .update({ total_amount: calculatedTotal })
+          .eq('id', selectedOngoingOrder.id)
+          .select()
+          .single();
+        if (updateError) throw updateError;
+
+        savedOrder = updatedOrder;
+      } else {
+        nextToken = await getNextTokenNumber(today);
+
+        const { data: newOrder, error: orderError } = await supabase
+          .from('orders')
+          .insert({
+            token_number: nextToken,
+            waiter_id: selectedWaiterId || null,
+            waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
+            table_number: 'Parcel',
+            section: 'Parcel',
+            payment_method: 'Cash',
+            total_amount: calculatedTotal,
+            status: 'accepted',
+            order_date: today
+          })
+          .select()
+          .single();
+        if (orderError) throw orderError;
+
+        savedOrder = newOrder;
+
+        const { error: itemsError } = await supabase
+          .from('order_items')
+          .insert(posCart.map(item => ({
+            order_id: newOrder.id,
+            product_id: item.product.id,
+            product_name: item.product.name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (itemsError) throw itemsError;
+      }
+
+      const { data: itemsWithOrder } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('order_id', savedOrder.id);
+
+      savedOrder.order_items = itemsWithOrder || [];
+
+      setDirectCheckoutOrder(savedOrder);
+
+      clearPOSCart();
+      setActiveOrderTable(null);
+      setActiveParcelId(null);
+      setSelectedOngoingOrder(null);
+      fetchOngoingOrders();
+    } catch (err) {
+      console.error(err);
+      await handleParcelCheckoutActionOffline(calculatedTotal, today, nextToken);
+    }
+  };
+
+  const submitDirectCheckoutOffline = (calculatedTotal, savePaymentMethod, noPrint = false) => {
+    const today = getLocalDateString();
+
+    // Remove from ongoing view (parcel/direct orders disappear on completion)
+    const updatedOngoingOrders = ongoingOrders.filter(o => o.id !== directCheckoutOrder.id);
+    setOngoingOrders(updatedOngoingOrders);
+    localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+    queueOfflineAction({
+      type: 'COMPLETE_ORDER',
+      orderId: directCheckoutOrder.id,
+      payment_method: savePaymentMethod,
+      order_date: today
+    });
+
+    if (!noPrint) {
+      const orderForPrint = {
+        ...directCheckoutOrder,
+        status: 'completed',
+        payment_method: savePaymentMethod,
+        order_date: today
+      };
+      triggerReceiptPrint(orderForPrint, directCheckoutOrder.order_items || []);
+    }
+
+    setDirectCheckoutOrder(null);
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+    fetchOngoingOrders();
+    fetchRevenueData();
+    fetchHistoryData();
+  };
+
+  // Helper: get current local time as human-readable string for "Time Completed"
+  const getNowTimeString = () => new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
+
+  // Helper: mark an order as completed in local state with actual completion timestamp
+  const markOrderCompletedLocal = (orderId, savePaymentMethod) => {
+    const nowTime = getNowTimeString();
+    setOngoingOrders(prev => prev.map(o =>
+      o.id === orderId
+        ? { ...o, status: 'completed', payment_method: savePaymentMethod, completed_time: nowTime }
+        : o
+    ));
+  };
+
+  // Save order to completed WITHOUT printing a bill receipt
+  const submitDirectCheckoutSaveOnly = async () => {
+    if (!directCheckoutOrder) return;
+    const calculatedTotal = Number(directCheckoutOrder.total_amount);
+
+    if (paymentMethod === 'Split') {
+      const cash = parseFloat(splitCashAmount) || 0;
+      const online = parseFloat(splitOnlineAmount) || 0;
+      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
+        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
+        return;
+      }
+    }
+
+    const savePaymentMethod = paymentMethod === 'Split'
+      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
+      : paymentMethod;
+
+    // Mark completed locally with correct time immediately
+    markOrderCompletedLocal(directCheckoutOrder.id, savePaymentMethod);
+    setDirectCheckoutOrder(null);
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+
+    if (!isAvailable()) {
+      queueOfflineAction({
+        type: 'COMPLETE_ORDER',
+        orderId: directCheckoutOrder.id,
+        payment_method: savePaymentMethod,
+        order_date: getLocalDateString()
+      });
+      triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
+      fetchRevenueData();
+      fetchHistoryData();
+      return;
+    }
+
+    try {
+      const { error: updateError } = await supabase
+        .from('orders')
+        .update({
+          status: 'completed',
+          payment_method: savePaymentMethod,
+          order_date: getLocalDateString()
+        })
+        .eq('id', directCheckoutOrder.id);
+      if (updateError) throw updateError;
+      fetchRevenueData();
+      fetchHistoryData();
+      triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
+    } catch (err) {
+      console.error(err);
+      queueOfflineAction({
+        type: 'COMPLETE_ORDER',
+        orderId: directCheckoutOrder.id,
+        payment_method: savePaymentMethod,
+        order_date: getLocalDateString()
+      });
+      triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
+    }
+  };
+
+  const submitDirectCheckout = async () => {
+    if (!directCheckoutOrder) return;
+    const calculatedTotal = Number(directCheckoutOrder.total_amount);
+
+    if (paymentMethod === 'Split') {
+      const cash = parseFloat(splitCashAmount) || 0;
+      const online = parseFloat(splitOnlineAmount) || 0;
+      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
+        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
+        return;
+      }
+    }
+
+    const savePaymentMethod = paymentMethod === 'Split'
+      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
+      : paymentMethod;
+
+    // Mark completed locally with correct time immediately
+    markOrderCompletedLocal(directCheckoutOrder.id, savePaymentMethod);
+    const orderForPrint = {
+      ...directCheckoutOrder,
+      status: 'completed',
+      payment_method: savePaymentMethod,
+      order_date: getLocalDateString()
+    };
+    triggerReceiptPrint(orderForPrint, directCheckoutOrder.order_items || []);
+    setDirectCheckoutOrder(null);
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+
+    if (!isAvailable()) {
+      queueOfflineAction({
+        type: 'COMPLETE_ORDER',
+        orderId: orderForPrint.id,
+        payment_method: savePaymentMethod,
+        order_date: getLocalDateString()
+      });
+      fetchRevenueData();
+      fetchHistoryData();
+      return;
+    }
+
+    try {
+      await supabase
+        .from('orders')
+        .update({
+          status: 'completed',
+          payment_method: savePaymentMethod,
+          order_date: getLocalDateString()
+        })
+        .eq('id', orderForPrint.id);
+      fetchRevenueData();
+      fetchHistoryData();
+    } catch (err) {
+      console.error(err);
+      queueOfflineAction({
+        type: 'COMPLETE_ORDER',
+        orderId: orderForPrint.id,
+        payment_method: savePaymentMethod,
+        order_date: getLocalDateString()
+      });
+    }
+  };
+
+  const [timeTicker, setTimeTicker] = useState(0);
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setTimeTicker(prev => prev + 1);
+    }, 30000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const adjustOngoingQty = (index, delta) => {
+    setOngoingOrderItems(prev => prev.map((item, idx) => {
+      if (idx === index) {
+        const newQty = Math.max(1, item.quantity + delta);
+        return {
+          ...item,
+          quantity: newQty,
+          subtotal: newQty * item.rate
+        };
+      }
+      return item;
+    }));
+  };
+
+  const removeOngoingItem = (index) => {
+    setOngoingOrderItems(prev => prev.filter((_, idx) => idx !== index));
+  };
+
+  const addProductToOngoing = (prod, variant = 'Full') => {
+    const actualVariant = prod.rate_half ? variant : '';
+    const rate = actualVariant === 'Half' ? prod.rate_half : prod.rate_full;
+
+    // Check if item already exists in ongoingOrderItems
+    const existingIdx = ongoingOrderItems.findIndex(i => i.product_id === prod.id && i.variant === actualVariant);
+    if (existingIdx > -1) {
+      adjustOngoingQty(existingIdx, 1);
+    } else {
+      setOngoingOrderItems(prev => [
+        ...prev,
+        {
+          product_id: prod.id,
+          product_name: prod.name,
+          variant: actualVariant,
+          quantity: 1,
+          rate: rate,
+          subtotal: rate
+        }
+      ]);
+    }
+  };
+
+  const addProductToPopupCart = (product, variant = 'Full') => {
+    const actualVariant = product.rate_half ? variant : '';
+    const rate = actualVariant === 'Half' ? product.rate_half : product.rate_full;
+    const existing = addItemsPopupCart.find(item => item.product_id === product.id && item.variant === actualVariant);
+
+    if (existing) {
+      setAddItemsPopupCart(addItemsPopupCart.map(item =>
+        (item.product_id === product.id && item.variant === actualVariant)
+          ? { ...item, quantity: item.quantity + 1, subtotal: (item.quantity + 1) * rate }
+          : item
+      ));
+    } else {
+      setAddItemsPopupCart([...addItemsPopupCart, {
+        product_id: product.id,
+        product_name: product.name,
+        variant: actualVariant,
+        quantity: 1,
+        rate,
+        subtotal: rate
+      }]);
+    }
+  };
+
+  const adjustPopupCartQty = (index, delta) => {
+    const item = addItemsPopupCart[index];
+    const newQty = item.quantity + delta;
+    if (newQty <= 0) {
+      setAddItemsPopupCart(addItemsPopupCart.filter((_, i) => i !== index));
+    } else {
+      setAddItemsPopupCart(addItemsPopupCart.map((c, i) =>
+        i === index
+          ? { ...c, quantity: newQty, subtotal: newQty * c.rate }
+          : c
+      ));
+    }
+  };
+
+  const removePopupCartItem = (index) => {
+    setAddItemsPopupCart(addItemsPopupCart.filter((_, i) => i !== index));
+  };
+
+  const submitAddItemsToOngoing = async () => {
+    if (!addItemsPopupOrder || addItemsPopupCart.length === 0) return;
+
+    try {
+      // 1. Fetch current items of this order from database
+      const { data: existingItems, error: fetchError } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('order_id', addItemsPopupOrder.id);
+
+      if (fetchError) throw fetchError;
+
+      // 2. Merge existing items with new popup items
+      const mergedItems = [...(existingItems || [])];
+
+      for (const popupItem of addItemsPopupCart) {
+        const existingIdx = mergedItems.findIndex(
+          item => item.product_id === popupItem.product_id && item.variant === popupItem.variant
+        );
+
+        if (existingIdx > -1) {
+          const existingItem = mergedItems[existingIdx];
+          const newQty = existingItem.quantity + popupItem.quantity;
+          mergedItems[existingIdx] = {
+            ...existingItem,
+            quantity: newQty,
+            subtotal: newQty * existingItem.rate
+          };
+        } else {
+          mergedItems.push({
+            order_id: addItemsPopupOrder.id,
+            product_id: popupItem.product_id,
+            product_name: popupItem.product_name,
+            variant: popupItem.variant,
+            quantity: popupItem.quantity,
+            rate: popupItem.rate,
+            subtotal: popupItem.subtotal
+          });
+        }
+      }
+
+      const newTotalAmount = mergedItems.reduce((sum, item) => sum + item.subtotal, 0);
+
+      // 3. Delete existing items
+      const { error: deleteError } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('order_id', addItemsPopupOrder.id);
+
+      if (deleteError) throw deleteError;
+
+      // 4. Insert merged items
+      const { error: insertError } = await supabase
+        .from('order_items')
+        .insert(mergedItems.map(item => ({
+          order_id: addItemsPopupOrder.id,
+          product_id: item.product_id,
+          product_name: item.product_name,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        })));
+
+      if (insertError) throw insertError;
+
+      // 5. Update order total in database
+      const { error: updateError } = await supabase
+        .from('orders')
+        .update({ total_amount: newTotalAmount })
+        .eq('id', addItemsPopupOrder.id);
+
+      if (updateError) throw updateError;
+
+      // 6. Print console for KOT containing ONLY the newly added items
+      const kotFilteredItems = addItemsPopupCart.filter(item => {
+        const p = products.find(prod => prod.id === item.product_id);
+        return p ? (p.print_kot !== false) : true;
+      }).map(item => ({
+        product_name: item.product_name,
+        variant: item.variant,
+        quantity: item.quantity
+      }));
+
+      if (kotFilteredItems.length > 0) {
+        pendingPrintRef.current = 'kot';
+        setPrintKOTData({
+          token: addItemsPopupOrder.token_number,
+          table: addItemsPopupOrder.table_number,
+          section: addItemsPopupOrder.section,
+          items: kotFilteredItems
+        });
+      }
+
+      // 7. Refresh ongoing tables, close popup and alert success
+      fetchOngoingOrders();
+      setAddItemsPopupOrder(null);
+      setAddItemsPopupCart([]);
+      triggerNetworkAlert('success', "Items added to table bill!");
+    } catch (err) {
+      console.error("Error adding items to ongoing table:", err);
+      triggerNetworkAlert('error', "Error adding items: " + err.message);
+    }
+  };
+
+  const saveOngoingOrderChanges = async () => {
+    if (!selectedOngoingOrder) return;
+    try {
+      const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
+
+      // Calculate added items / increased quantities for KOT print
+      const kotItemsToPrint = [];
+      for (const ongoingItem of ongoingOrderItems) {
+        const productObj = products.find(p => p.id === ongoingItem.product_id);
+        const shouldPrintKOT = productObj ? (productObj.print_kot !== false) : true;
+
+        if (shouldPrintKOT) {
+          const originalItem = originalOrderItems.find(
+            ori => ori.product_id === ongoingItem.product_id && ori.variant === ongoingItem.variant
+          );
+          const originalQty = originalItem ? originalItem.quantity : 0;
+          const addedQty = ongoingItem.quantity - originalQty;
+
+          if (addedQty > 0) {
+            kotItemsToPrint.push({
+              product_name: ongoingItem.product_name,
+              variant: ongoingItem.variant,
+              quantity: addedQty
+            });
+          }
+        }
+      }
+
+      // 1. Delete existing items
+      const { error: deleteError } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('order_id', selectedOngoingOrder.id);
+      if (deleteError) throw deleteError;
+
+      // 2. Insert new items
+      if (ongoingOrderItems.length > 0) {
+        const { error: insertError } = await supabase
+          .from('order_items')
+          .insert(ongoingOrderItems.map(item => ({
+            order_id: selectedOngoingOrder.id,
+            product_id: item.product_id,
+            product_name: item.product_name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (insertError) throw insertError;
+      }
+
+      // 3. Update order amount
+      const { error: updateError } = await supabase
+        .from('orders')
+        .update({ total_amount: calculatedTotal })
+        .eq('id', selectedOngoingOrder.id);
+      if (updateError) throw updateError;
+
+      // 4. Trigger KOT print if there are added items
+      if (kotItemsToPrint.length > 0) {
+        pendingPrintRef.current = 'kot';
+        setPrintKOTData({
+          token: selectedOngoingOrder.token_number,
+          table: selectedOngoingOrder.table_number,
+          section: selectedOngoingOrder.section,
+          items: kotItemsToPrint
+        });
+      }
+
+      triggerNetworkAlert('success', "Order updated!");
+      fetchOngoingOrders();
+      setSelectedOngoingOrder(null);
+    } catch (err) {
+      console.error("Error saving ongoing order changes:", err);
+      triggerNetworkAlert('error', "Error saving: " + err.message);
+    }
+  };
+
+
+  const printOngoingKOT = () => {
+    if (!selectedOngoingOrder || ongoingOrderItems.length === 0) return;
+
+    const kotFilteredItems = ongoingOrderItems.filter(i => {
+      const p = products.find(prod => prod.id === i.product_id);
+      return p ? (p.print_kot !== false) : true;
+    }).map(i => ({
+      product_name: i.product_name,
+      variant: i.variant,
+      quantity: i.quantity
+    }));
+
+    if (kotFilteredItems.length > 0) {
+      pendingPrintRef.current = 'kot';
+      setPrintKOTData({
+        token: selectedOngoingOrder.token_number,
+        table: selectedOngoingOrder.table_number,
+        section: selectedOngoingOrder.section,
+        items: kotFilteredItems
+      });
+    } else {
+      triggerNetworkAlert('error', "No KOT items in this order!");
+    }
+  };
+
+  const printKOTForOrder = (order) => {
+    if (!order) return;
+    const items = order.order_items || [];
+    const kotFilteredItems = items.filter(i => {
+      const p = products.find(prod => prod.id === i.product_id);
+      return p ? (p.print_kot !== false) : true;
+    }).map(i => ({
+      product_name: i.product_name,
+      variant: i.variant,
+      quantity: i.quantity
+    }));
+
+    if (kotFilteredItems.length > 0) {
+      pendingPrintRef.current = 'kot';
+      setPrintKOTData({
+        token: order.token_number,
+        table: order.table_number,
+        section: order.section,
+        items: kotFilteredItems
+      });
+    } else {
+      triggerNetworkAlert('error', "No KOT items in this order!");
+    }
+  };
+
+  const checkoutOngoingOrderOffline = () => {
+    if (!selectedOngoingOrder) return;
+    const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
+    const today = getLocalDateString();
+
+    const savePaymentMethod = paymentMethod === 'Split'
+      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
+      : paymentMethod;
+
+    const orderForPrint = {
+      ...selectedOngoingOrder,
+      status: 'completed',
+      total_amount: calculatedTotal,
+      payment_method: savePaymentMethod,
+      order_date: today
+    };
+
+    // Update local ongoing orders list: mark as completed
+    const updatedOngoingOrders = ongoingOrders.map(o => {
+      if (o.id === selectedOngoingOrder.id) {
+        return {
+          ...o,
+          status: 'completed',
+          total_amount: calculatedTotal,
+          payment_method: savePaymentMethod,
+          order_date: today,
+          order_items: ongoingOrderItems
+        };
+      }
+      return o;
+    });
+    setOngoingOrders(updatedOngoingOrders);
+    localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+    // Queue: UPDATE_ORDER items then COMPLETE_ORDER
+    queueOfflineAction({
+      type: 'UPDATE_ORDER',
+      orderId: selectedOngoingOrder.id,
+      total_amount: calculatedTotal,
+      items: ongoingOrderItems.map(item => ({
+        product_id: item.product_id,
+        product_name: item.product_name,
+        variant: item.variant,
+        quantity: item.quantity,
+        rate: item.rate,
+        subtotal: item.subtotal
+      }))
+    });
+    queueOfflineAction({
+      type: 'COMPLETE_ORDER',
+      orderId: selectedOngoingOrder.id,
+      payment_method: savePaymentMethod,
+      order_date: today
+    });
+
+    // Print bill
+    triggerReceiptPrint(orderForPrint, ongoingOrderItems);
+    triggerNetworkAlert('success', "Table checked out! (Offline — will sync when reconnected)");
+
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+    setSelectedOngoingOrder(null);
+    fetchOngoingOrders();
+    fetchRevenueData();
+    fetchHistoryData();
+  };
+
+  const checkoutOngoingOrder = async () => {
+    if (!selectedOngoingOrder) return;
+
+    const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
+
+    // Validate split payment
+    if (paymentMethod === 'Split') {
+      const cash = parseFloat(splitCashAmount) || 0;
+      const online = parseFloat(splitOnlineAmount) || 0;
+      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
+        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
+        return;
+      }
+    }
+
+    if (!isAvailable()) {
+      checkoutOngoingOrderOffline();
+      return;
+    }
+
+    try {
+      // 1. Delete existing items and insert new ones
+      const { error: deleteError } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('order_id', selectedOngoingOrder.id);
+      if (deleteError) throw deleteError;
+
+      if (ongoingOrderItems.length > 0) {
+        const { error: insertError } = await supabase
+          .from('order_items')
+          .insert(ongoingOrderItems.map(item => ({
+            order_id: selectedOngoingOrder.id,
+            product_id: item.product_id,
+            product_name: item.product_name,
+            variant: item.variant,
+            quantity: item.quantity,
+            rate: item.rate,
+            subtotal: item.subtotal
+          })));
+        if (insertError) throw insertError;
+      }
+
+      const savePaymentMethod = paymentMethod === 'Split'
+        ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
+        : paymentMethod;
+
+      // 2. Update order to completed state and total amount
+      const { data: updatedOrder, error: updateError } = await supabase
+        .from('orders')
+        .update({
+          status: 'completed',
+          total_amount: calculatedTotal,
+          payment_method: savePaymentMethod,
+          order_date: getLocalDateString()
+        })
+        .eq('id', selectedOngoingOrder.id)
+        .select()
+        .single();
+      if (updateError) throw updateError;
+
+      // 3. Print the final bill
+      triggerReceiptPrint(updatedOrder, ongoingOrderItems);
+
+      triggerNetworkAlert('success', "Table checked out!");
+      setPaymentMethod('Cash');
+      setSplitCashAmount('');
+      setSplitOnlineAmount('');
+      setSelectedOngoingOrder(null);
+      refreshAll();
+    } catch (err) {
+      console.error("Error checking out ongoing order:", err);
+      checkoutOngoingOrderOffline();
+    }
+  };
+
+  const cancelOngoingOrder = () => {
+    if (!selectedOngoingOrder) return;
+    // Use in-app confirm modal instead of window.confirm (which can break input focus in Electron)
+    setCancelConfirmOrder(selectedOngoingOrder);
+  };
+
+  const executeCancelOrder = async (orderToCancel) => {
+    setCancelConfirmOrder(null);
+    if (!orderToCancel) return;
+    try {
+      if (isAvailable()) {
+        const { error } = await supabase
+          .from('orders')
+          .update({ status: 'rejected' })
+          .eq('id', orderToCancel.id);
+        if (error) throw error;
+      } else {
+        queueOfflineAction({
+          type: 'CANCEL_ORDER',
+          orderId: orderToCancel.id
+        });
+      }
+
+      // Update local state and cache immediately
+      const updatedOngoingOrders = ongoingOrders.filter(o => o.id !== orderToCancel.id);
+      setOngoingOrders(updatedOngoingOrders);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+      // Remove from selected list if present
+      setSelectedOrderIds(prev => prev.filter(id => id !== orderToCancel.id));
+
+      triggerNetworkAlert('success', "Order cancelled — table is free.");
+      fetchOngoingOrders();
+      setSelectedOngoingOrder(null);
+      setActiveOrderTable(null);
+      setActiveParcelId(null);
+      clearPOSCart(); // also resets posSearch
+      refreshAll();
+    } catch (err) {
+      console.error("Error cancelling order:", err);
+      triggerNetworkAlert('error', "Error: " + err.message);
+    }
+  };
+
+  // Multi-Order Selection & Cancellation Helpers
+  const toggleSelectOrder = (orderId, e) => {
+    if (e && e.stopPropagation) e.stopPropagation();
+    setSelectedOrderIds(prev =>
+      prev.includes(orderId) ? prev.filter(id => id !== orderId) : [...prev, orderId]
+    );
+  };
+
+  const selectAllInList = (ordersList) => {
+    const listIds = ordersList.map(o => o.id);
+    const allSelected = listIds.length > 0 && listIds.every(id => selectedOrderIds.includes(id));
+    if (allSelected) {
+      setSelectedOrderIds(prev => prev.filter(id => !listIds.includes(id)));
+    } else {
+      setSelectedOrderIds(prev => Array.from(new Set([...prev, ...listIds])));
+    }
+  };
+
+  const clearOrderSelection = () => {
+    setSelectedOrderIds([]);
+  };
+
+  const promptBulkCancelForList = (candidateOrders) => {
+    const targetOrders = candidateOrders.filter(o => selectedOrderIds.includes(o.id));
+    if (targetOrders.length === 0) return;
+    setBulkCancelConfirmList(targetOrders);
+  };
+
+  const executeBulkCancelOrders = async (ordersToCancel) => {
+    setBulkCancelConfirmList(null);
+    if (!ordersToCancel || ordersToCancel.length === 0) return;
+
+    const ids = ordersToCancel.map(o => o.id);
+    const idSet = new Set(ids);
+
+    try {
+      if (isAvailable()) {
+        const { error } = await supabase
+          .from('orders')
+          .update({ status: 'rejected' })
+          .in('id', ids);
+        if (error) throw error;
+      } else {
+        ids.forEach(orderId => {
+          queueOfflineAction({
+            type: 'CANCEL_ORDER',
+            orderId: orderId
+          });
+        });
+      }
+
+      // Update local state and cache immediately
+      const updatedOngoingOrders = ongoingOrders.filter(o => !idSet.has(o.id));
+      setOngoingOrders(updatedOngoingOrders);
+      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
+
+      // If active order in POS was among cancelled orders, reset POS
+      if (selectedOngoingOrder && idSet.has(selectedOngoingOrder.id)) {
+        setSelectedOngoingOrder(null);
+        setActiveOrderTable(null);
+        setActiveParcelId(null);
+        clearPOSCart();
+      }
+
+      // Clear from selectedOrderIds
+      setSelectedOrderIds(prev => prev.filter(id => !idSet.has(id)));
+
+      triggerNetworkAlert('success', `${ids.length} order(s) cancelled successfully.`);
+      fetchOngoingOrders();
+      refreshAll();
+    } catch (err) {
+      console.error("Error cancelling multiple orders:", err);
+      triggerNetworkAlert('error', "Error cancelling orders: " + err.message);
+    }
+  };
+
+  const fetchGrocery = async () => {
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase.from('grocery_inventory').select('*').order('item_name', { ascending: true });
+        if (data) {
+          setGroceryItems(data);
+          localStorage.setItem('chowpati_cache_grocery', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching grocery, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_grocery');
+    if (cached) {
+      setGroceryItems(JSON.parse(cached));
+    }
+  };
+
+  const fetchExpenses = async () => {
+    try {
+      if (isAvailable()) {
+        const { data } = await supabase.from('expenses').select('*').order('created_at', { ascending: false });
+        if (data) {
+          setExpenses(data);
+          localStorage.setItem('chowpati_cache_expenses', JSON.stringify(data));
+          return;
+        }
+      }
+    } catch (err) {
+      console.error("Error fetching expenses, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem('chowpati_cache_expenses');
+    if (cached) {
+      setExpenses(JSON.parse(cached));
+    }
+  };
+
+  const fetchRevenueData = async () => {
+    const today = getLocalDateString();
+    try {
+      if (isAvailable()) {
+        const { data: oData } = await supabase
+          .from('orders')
+          .select(`*, order_items(*)`)
+          .eq('order_date', today)
+          .eq('status', 'completed');
+
+        const { data: eData } = await supabase
+          .from('expenses')
+          .select('*')
+          .eq('date', today);
+
+        const revData = { orders: oData || [], expenses: eData || [] };
+        if (oData) setRevenueOrders(oData);
+        if (eData) setRevenueExpenses(eData);
+        localStorage.setItem(`chowpati_cache_revenue_${today}`, JSON.stringify(revData));
+        return;
+      }
+    } catch (err) {
+      console.error("Error fetching revenue data, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem(`chowpati_cache_revenue_${today}`);
+    if (cached) {
+      const revData = JSON.parse(cached);
+      setRevenueOrders(revData.orders || []);
+      setRevenueExpenses(revData.expenses || []);
+    }
+  };
+
+  const fetchHistoryData = async () => {
+    const cacheKey = `chowpati_cache_history_${historyRange.start}_${historyRange.end}`;
+    try {
+      if (isAvailable()) {
+        const { data: orders } = await supabase
+          .from('orders')
+          .select('order_date, total_amount')
+          .in('status', ['accepted', 'completed'])
+          .gte('order_date', historyRange.start)
+          .lte('order_date', historyRange.end);
+
+        const { data: expenses } = await supabase
+          .from('expenses')
+          .select('date, amount')
+          .gte('date', historyRange.start)
+          .lte('date', historyRange.end);
+
+        const dateMap = {};
+        orders?.forEach(o => {
+          if (!dateMap[o.order_date]) dateMap[o.order_date] = { revenue: 0, expense: 0, ordersCount: 0 };
+          dateMap[o.order_date].revenue += Number(o.total_amount);
+          dateMap[o.order_date].ordersCount += 1;
+        });
+
+        expenses?.forEach(e => {
+          if (!dateMap[e.date]) dateMap[e.date] = { revenue: 0, expense: 0, ordersCount: 0 };
+          dateMap[e.date].expense += Number(e.amount);
+        });
+
+        const list = Object.keys(dateMap).map(d => ({
+          date: d,
+          revenue: dateMap[d].revenue,
+          expense: dateMap[d].expense,
+          ordersCount: dateMap[d].ordersCount,
+          profit: dateMap[d].revenue - dateMap[d].expense
+        })).sort((a, b) => b.date.localeCompare(a.date));
+
+        setHistoryDays(list);
+        localStorage.setItem(cacheKey, JSON.stringify(list));
+        return;
+      }
+    } catch (err) {
+      console.error("Error fetching history data, falling back to cache:", err);
+    }
+
+    const cached = localStorage.getItem(cacheKey);
+    if (cached) {
+      setHistoryDays(JSON.parse(cached));
+    }
+  };
+
+  // Register latest fetch functions into the ref so refreshAll always calls current versions
+  refreshFnsRef.current = { fetchOngoingOrders, fetchRevenueData, fetchHistoryData };
+
+  // Search items in POS text bar (no auto-add)
+  const handlePOSBarcodeSearch = (e) => {
+    setPosSearch(e.target.value);
+  };
+
+  const handlePOSInputKeyDown = (e) => {
+    const filtered = products.filter(p => matchSearchQuery(p, posSearch));
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedProductIndex(prev => Math.min(filtered.length - 1, prev + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedProductIndex(prev => Math.max(0, prev - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (filtered.length > 0) {
+        const productToAdd = filtered[selectedProductIndex] || filtered[0];
+        addToPOSCart(productToAdd, 'Full');
+        setPosSearch('');
+        setSelectedProductIndex(0);
+      }
+    } else if (e.key === 'Escape') {
+      e.target.blur();
+    }
+  };
+
+  // POS Cart functions
+  const addToPOSCart = (product, variant = 'Full') => {
+    const actualVariant = product.rate_half ? variant : '';
+    const rate = actualVariant === 'Half' ? product.rate_half : product.rate_full;
+    const existing = posCart.find(item => item.product.id === product.id && item.variant === actualVariant);
+
+    if (existing) {
+      setPosCart(posCart.map(item =>
+        (item.product.id === product.id && item.variant === actualVariant)
+          ? { ...item, quantity: item.quantity + 1, subtotal: (item.quantity + 1) * rate }
+          : item
+      ));
+    } else {
+      setPosCart([...posCart, {
+        product,
+        variant: actualVariant,
+        quantity: 1,
+        rate,
+        subtotal: rate
+      }]);
+    }
+  };
+
+  const adjustPOSQty = (index, delta) => {
+    const item = posCart[index];
+    const newQty = item.quantity + delta;
+    if (newQty <= 0) {
+      setPosCart(posCart.filter((_, i) => i !== index));
+    } else {
+      setPosCart(posCart.map((c, i) =>
+        i === index
+          ? { ...c, quantity: newQty, subtotal: newQty * c.rate }
+          : c
+      ));
+    }
+  };
+
+  // Keyboard shortcut actions for last item
+  const adjustLastItemQty = (delta) => {
+    if (posCart.length === 0) return;
+    const lastIndex = posCart.length - 1;
+    adjustPOSQty(lastIndex, delta);
+  };
+
+  const toggleLastItemVariant = () => {
+    if (posCart.length === 0) return;
+    const lastIndex = posCart.length - 1;
+    const item = posCart[lastIndex];
+    if (!item.product.rate_half) return; // half variant doesn't exist
+
+    const nextVariant = item.variant === 'Full' ? 'Half' : 'Full';
+    const rate = nextVariant === 'Full' ? item.product.rate_full : item.product.rate_half;
+
+    setPosCart(posCart.map((c, i) =>
+      i === lastIndex
+        ? { ...c, variant: nextVariant, rate, subtotal: c.quantity * rate }
+        : c
+    ));
+  };
+
+  const clearPOSCart = () => {
+    setPosCart([]);
+    setSelectedWaiterId('');
+    setTableSuffix('');
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+    setPosSearch('');
+  };
+
+  const cartTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
+
+  // Submit and create order from Billing POS
+  const submitPOSBill = async () => {
+    if (posCart.length === 0) return;
+
+    // Validate split payment
+    if (paymentMethod === 'Split') {
+      const cash = parseFloat(splitCashAmount) || 0;
+      const online = parseFloat(splitOnlineAmount) || 0;
+      if (Math.abs((cash + online) - cartTotal) > 0.01) {
+        triggerNetworkAlert('error', `Split must equal ₹${cartTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
+        return;
+      }
+    }
+
+    try {
+      const today = getLocalDateString();
+      // 1. Get next token number
+      const { data: todayOrders } = await supabase
+        .from('orders')
+        .select('token_number')
+        .eq('order_date', today)
+        .not('token_number', 'is', null)
+        .order('token_number', { ascending: false })
+        .limit(1);
+
+      let nextToken = 1;
+      if (todayOrders && todayOrders.length > 0) {
+        nextToken = Number(todayOrders[0].token_number) + 1;
+      }
+      localStorage.setItem(`max_token_${today}`, String(nextToken));
+
+      const waiterObj = waiterList.find(w => w.id === selectedWaiterId);
+
+      const savePaymentMethod = paymentMethod === 'Split'
+        ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
+        : paymentMethod;
+
+      // 2. Insert Order (created directly by admin is auto-accepted/completed)
+      const { data: newOrder, error: orderError } = await supabase
+        .from('orders')
+        .insert({
+          token_number: nextToken,
+          waiter_id: selectedWaiterId || null,
+          waiter_name: waiterObj ? waiterObj.name : 'Self Service',
+          table_number: selectedTable + tableSuffix,
+          section: selectedSection,
+          payment_method: savePaymentMethod,
+          total_amount: cartTotal,
+          status: 'completed',
+          order_date: today
+        })
+        .select()
+        .single();
+
+      if (orderError) throw orderError;
+
+      // 3. Insert Items
+      const orderItems = posCart.map(item => ({
+        order_id: newOrder.id,
+        product_id: item.product.id,
+        product_name: item.product.name,
+        variant: item.variant,
+        quantity: item.quantity,
+        rate: item.rate,
+        subtotal: item.subtotal
+      }));
+
+      const { error: itemsError } = await supabase
+        .from('order_items')
+        .insert(orderItems);
+
+      if (itemsError) throw itemsError;
+
+      // 4. Trigger print layout
+      triggerReceiptPrint(newOrder, orderItems);
+
+      clearPOSCart();
+      setPaymentMethod('Cash');
+      setSplitCashAmount('');
+      setSplitOnlineAmount('');
+      // Batch-refresh instead of firing 3 separate queries at once
+      refreshAll();
+    } catch (err) {
+      console.error(err);
+      triggerNetworkAlert('error', 'Error creating bill: ' + err.message);
+    }
+  };
+
+  const triggerKOTReprint = (order) => {
+    const kotFiltered = (order.order_items || []).filter(i => {
+      const p = products.find(prod => prod.id === i.product_id);
+      return p ? (p.print_kot !== false) : true;
+    }).map(i => ({
+      product_name: i.product_name,
+      variant: i.variant,
+      quantity: i.quantity
+    }));
+    if (kotFiltered.length > 0) {
+      pendingPrintRef.current = 'kot';
+      setPrintKOTData({
+        token: order.token_number,
+        table: order.table_number,
+        section: order.section,
+        items: kotFiltered
+      });
+    } else {
+      triggerNetworkAlert('error', "No KOT items in this order!");
+    }
+  };
+
+  const triggerReceiptPrint = (order, items) => {
+    const waiterObj = waiterList.find(w => w.id === order.waiter_id);
+    pendingPrintRef.current = 'bill';
+    setPrintBillData({
+      header: {
+        title: restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant',
+        branch: posContext?.outletName || 'Main Branch',
+        address: restaurantProfile.restaurant_address || '',
+        phone: restaurantProfile.restaurant_phone ? `MOB: ${restaurantProfile.restaurant_phone}` : '',
+        gstin: restaurantProfile.restaurant_gstin || '',
+        footer: restaurantProfile.receipt_footer || 'Thank you, Visit Again!',
+        section: order.section
+      },
+      token: order.token_number,
+      waiter: order.waiter_name || (waiterObj ? waiterObj.name : 'Self Service'),
+      table: order.table_number,
+      items: items,
+      total: order.total_amount,
+      payment_method: order.payment_method
+    });
+  };
+
+  const triggerKOTPrint = () => {
+    if (posCart.length === 0) return;
+
+    const kotFilteredItems = posCart.filter(i => i.product.print_kot !== false).map(i => ({
+      product_name: i.product.name,
+      variant: i.variant,
+      quantity: i.quantity
+    }));
+
+    if (kotFilteredItems.length === 0) {
+      triggerNetworkAlert('error', "No KOT items to print!");
+      return;
+    }
+
+    pendingPrintRef.current = 'kot';
+    setPrintKOTData({
+      token: "Draft KOT",
+      table: selectedTable + tableSuffix,
+      section: selectedSection,
+      items: kotFilteredItems
+    });
+  };
+
+  // Waiter Real-Time approvals action
+  const approveWaiterOrder = async (order, resultStatus) => {
+    try {
+      if (resultStatus === 'accepted') {
+        // Fetch order items to print or view
+        const { data: items } = await supabase
+          .from('order_items')
+          .select('*')
+          .eq('order_id', order.id);
+
+        // 1. Check if there is an existing ongoing order for the same table, section, and date
+        const { data: existingOngoingOrder } = await supabase
+          .from('orders')
+          .select('*')
+          .eq('table_number', order.table_number)
+          .eq('section', order.section)
+          .eq('status', 'accepted')
+          .eq('order_date', getLocalDateString())
+          .not('token_number', 'is', null)
+          .maybeSingle();
+
+        if ((existingOngoingOrder || order.parent_order_id) && order.table_number !== 'Parcel') {
+          const targetOrderId = order.parent_order_id || existingOngoingOrder.id;
+
+          // Verify parent status
+          const { data: parentOrder } = await supabase
+            .from('orders')
+            .select('*')
+            .eq('id', targetOrderId)
+            .single();
+
+          if (parentOrder && parentOrder.status === 'completed') {
+            triggerNetworkAlert('error', "This table was already checked out by Admin!");
+            // delete the pending request since it is invalid
+            await supabase.from('orders').delete().eq('id', order.id);
+            setIncomingOrderModal(null);
+            fetchPendingOrders();
+            fetchOngoingOrders();
+            return;
+          }
+
+          const targetOrderToken = parentOrder ? parentOrder.token_number : (order.token_number || (existingOngoingOrder ? existingOngoingOrder.token_number : null));
+
+          // Insert new items into parent order
+          if (items && items.length > 0) {
+            const itemsToInsert = items.map(item => ({
+              order_id: targetOrderId,
+              product_id: item.product_id,
+              product_name: item.product_name,
+              variant: item.variant,
+              quantity: item.quantity,
+              rate: item.rate,
+              subtotal: item.subtotal
+            }));
+            const { error: insErr } = await supabase.from('order_items').insert(itemsToInsert);
+            if (insErr) throw insErr;
+          }
+
+          // Update parent order total amount
+          const newTotal = Number(parentOrder.total_amount) + Number(order.total_amount);
+          const { error: updErr } = await supabase
+            .from('orders')
+            .update({ total_amount: newTotal })
+            .eq('id', targetOrderId);
+          if (updErr) throw updErr;
+
+          // Update status to accepted first so the waiter panel's real-time subscription receives an UPDATE event
+          await supabase.from('orders').update({ status: 'accepted' }).eq('id', order.id);
+          // Delete temporary pending request after a small delay
+          setTimeout(async () => {
+            await supabase.from('orders').delete().eq('id', order.id);
+          }, 1000);
+
+          // Print KOT for only the new items
+          if (items && items.length > 0) {
+            const kotFilteredItems = items.filter(i => {
+              const p = products.find(prod => prod.id === i.product_id);
+              return p ? (p.print_kot !== false) : true;
+            }).map(i => ({
+              product_name: i.product_name,
+              variant: i.variant,
+              quantity: i.quantity
+            }));
+
+            if (kotFilteredItems.length > 0) {
+              pendingPrintRef.current = 'kot';
+              setPrintKOTData({
+                token: targetOrderToken,
+                table: parentOrder.table_number,
+                section: parentOrder.section,
+                items: kotFilteredItems
+              });
+            }
+          }
+        } else {
+          // Standard accept: Assign a new token number
+          const today = getLocalDateString();
+          const { data: todayOrders } = await supabase
+            .from('orders')
+            .select('token_number')
+            .eq('order_date', today)
+            .not('token_number', 'is', null)
+            .order('token_number', { ascending: false })
+            .limit(1);
+
+          let nextToken = 1;
+          if (todayOrders && todayOrders.length > 0) {
+            nextToken = Number(todayOrders[0].token_number) + 1;
+          }
+
+          const { error } = await supabase
+            .from('orders')
+            .update({
+              status: 'accepted',
+              order_date: today,
+              token_number: nextToken
+            })
+            .eq('id', order.id);
+          if (error) throw error;
+
+          // Trigger Chef KOT without price (QT)
+          if (items && items.length > 0) {
+            const kotFilteredItems = items.filter(i => {
+              const p = products.find(prod => prod.id === i.product_id);
+              return p ? (p.print_kot !== false) : true;
+            }).map(i => ({
+              product_name: i.product_name,
+              variant: i.variant,
+              quantity: i.quantity
+            }));
+
+            if (kotFilteredItems.length > 0) {
+              pendingPrintRef.current = 'kot';
+              setPrintKOTData({
+                token: nextToken,
+                table: order.table_number,
+                section: order.section,
+                items: kotFilteredItems
+              });
+            }
+          }
+        }
+      } else {
+        // Reject - first UPDATE to 'rejected' so waiter's real-time subscription fires
+        await supabase.from('orders').update({ status: 'rejected' }).eq('id', order.id);
+        // Then delete the row after a delay so the waiter sees the rejection notification
+        setTimeout(async () => {
+          await supabase.from('orders').delete().eq('id', order.id);
+        }, 1500);
+      }
+
+      setIncomingOrderModal(null);
+      fetchPendingOrders();
+      // Debounced batch-refresh for ongoing/revenue/history
+      refreshAll();
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  // Products CRUD handlers
+  const saveProduct = async (e) => {
+    e.preventDefault();
+    if (!productForm.name || !productForm.serial_number || !productForm.rate_full) return;
+    if (pricingMode === 'double' && !productForm.rate_half) {
+      triggerNetworkAlert('error', 'Please enter Half Plate Rate.');
+      return;
+    }
+
+    try {
+      const payload = {
+        name: productForm.name,
+        serial_number: productForm.serial_number,
+        rate_full: parseFloat(productForm.rate_full),
+        rate_half: pricingMode === 'double' && productForm.rate_half ? parseFloat(productForm.rate_half) : null,
+        is_best_selling: productForm.is_best_selling,
+        print_kot: productForm.print_kot !== false
+      };
+
+      if (editingProduct) {
+        await supabase.from('products').update(payload).eq('id', editingProduct.id);
+      } else {
+        await supabase.from('products').insert(payload);
+      }
+
+      setProductForm({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+      setPricingMode('single');
+      setEditingProduct(null);
+      fetchProducts();
+    } catch (err) {
+      console.error(err);
+      triggerNetworkAlert('error', 'Error saving product. Serial number might be duplicate.');
+    }
+  };
+
+  const deleteProduct = async (id) => {
+    await supabase.from('products').delete().eq('id', id);
+    fetchProducts();
+  };
+
+  const handleBulkExcelUpload = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    try {
+      const buffer = await file.arrayBuffer();
+      const { validRows, errors } = parseMenuExcelBuffer(buffer);
+      if (validRows.length === 0) {
+        triggerNetworkAlert('error', errors[0] || 'No valid menu items found in this Excel/CSV file.');
+        return;
+      }
+
+      const { error } = await supabase
+        .from('products')
+        .upsert(validRows, { onConflict: 'serial_number' });
+      if (error) throw error;
+
+      fetchProducts();
+      const errNote = errors.length > 0 ? ` (${errors.length} skipped rows)` : '';
+      triggerNetworkAlert('success', `Imported / updated ${validRows.length} menu item(s) from Excel${errNote}.`);
+    } catch (err) {
+      console.error('Excel menu import error:', err);
+      triggerNetworkAlert('error', 'Failed to parse Excel file: ' + (err.message || 'Invalid format'));
+    }
+  };
+
+  const handleAddWaiter = async (e) => {
+    e.preventDefault();
+    const cleanName = newWaiterForm.name.trim();
+    if (!cleanName) return;
+    try {
+      await supabase.from('waiters').insert({
+        name: cleanName,
+        mobile: newWaiterForm.mobile.trim(),
+        passkey: newWaiterForm.passkey.trim() || '1234'
+      });
+      setNewWaiterForm({ name: '', mobile: '', passkey: '1234' });
+      fetchWaiters();
+      triggerNetworkAlert('success', `Waiter "${cleanName}" added locally${isPlan2 ? ' & synced to Waiter Panel' : ''}.`);
+    } catch (err) {
+      triggerNetworkAlert('error', 'Could not add waiter: ' + err.message);
+    }
+  };
+
+  const handleDeleteWaiter = async (id) => {
+    await supabase.from('waiters').delete().eq('id', id);
+    fetchWaiters();
+  };
+
+  const handleSaveRestaurantProfile = async (e) => {
+    e.preventDefault();
+    await supabase.from('settings').update({
+      restaurant_name: restaurantProfile.restaurant_name,
+      restaurant_phone: restaurantProfile.restaurant_phone,
+      restaurant_address: restaurantProfile.restaurant_address,
+      restaurant_gstin: restaurantProfile.restaurant_gstin,
+      receipt_footer: restaurantProfile.receipt_footer
+    }).eq('id', 1);
+    fetchSettings();
+    triggerNetworkAlert('success', 'Restaurant receipt & branding saved locally.');
+  };
+
+  const handleExportLocalBackup = async () => {
+    if (!window.localPosDb?.exportBackup) return;
+    const res = await window.localPosDb.exportBackup();
+    if (res && !res.canceled) {
+      triggerNetworkAlert('success', 'Local PC database backup exported.');
+    }
+  };
+
+  const handleImportLocalBackup = async () => {
+    if (!window.localPosDb?.importBackup) return;
+    const res = await window.localPosDb.importBackup();
+    if (res && !res.canceled && res.data) {
+      refreshDbFromRestore(res.data);
+      refreshAll();
+      triggerNetworkAlert('success', 'Local backup restored cleanly.');
+    }
+  };
+
+  // Settings modification handlers
+  const saveSettings = async (field, updatedArray) => {
+    await supabase.from('settings').update({ [field]: updatedArray }).eq('id', 1);
+    fetchSettings();
+  };
+
+  const addTable = () => {
+    if (!newTableInput || tables.includes(newTableInput)) return;
+    const updated = [...tables, newTableInput];
+    saveSettings('tables', updated);
+    setNewTableInput('');
+  };
+
+  const removeTable = (t) => {
+    const updated = tables.filter(item => item !== t);
+    saveSettings('tables', updated);
+  };
+
+  const addSection = () => {
+    if (!newSectionInput || sections.includes(newSectionInput)) return;
+    const updated = [...sections, newSectionInput];
+    saveSettings('sections', updated);
+    setNewSectionInput('');
+  };
+
+  const removeSection = (s) => {
+    const updated = sections.filter(item => item !== s);
+    saveSettings('sections', updated);
+  };
+
+  const addGroceryGroup = () => {
+    if (!newGroceryGroupInput || groceryGroups.includes(newGroceryGroupInput)) return;
+    const updated = [...groceryGroups, newGroceryGroupInput];
+    saveSettings('grocery_groups', updated);
+    setNewGroceryGroupInput('');
+  };
+
+  const removeGroceryGroup = (g) => {
+    const updated = groceryGroups.filter(item => item !== g);
+    saveSettings('grocery_groups', updated);
+  };
+
+  // Deleted updatePassword
+
+  // Grocery Inventory CRUD handlers
+  const saveGroceryOffline = (payload) => {
+    let updatedList = [];
+    if (editingGrocery) {
+      updatedList = groceryItems.map(g => g.id === editingGrocery.id ? { ...g, ...payload } : g);
+      queueOfflineAction({
+        type: 'UPDATE_GROCERY',
+        id: editingGrocery.id,
+        payload
+      });
+    } else {
+      const localId = 'local_grocery_' + Date.now();
+      const newLocal = { id: localId, ...payload, created_at: new Date().toISOString() };
+      updatedList = [newLocal, ...groceryItems];
+      queueOfflineAction({
+        type: 'CREATE_GROCERY',
+        localId,
+        payload
+      });
+    }
+
+    setGroceryItems(updatedList);
+    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
+
+    setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+    setEditingGrocery(null);
+    setShowGroceryModal(false);
+    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
+  };
+
+  const saveGrocery = async (e) => {
+    e.preventDefault();
+    if (!groceryForm.item_name || !groceryForm.current_stock) return;
+
+    const payload = {
+      item_name: groceryForm.item_name,
+      unit: groceryForm.unit,
+      current_stock: parseFloat(groceryForm.current_stock),
+      threshold_red: parseFloat(groceryForm.threshold_red || 0),
+      threshold_yellow: parseFloat(groceryForm.threshold_yellow || 0),
+      grocery_group: groceryForm.grocery_group || 'Grocery'
+    };
+
+    if (!isAvailable()) {
+      saveGroceryOffline(payload);
+      return;
+    }
+
+    try {
+      if (editingGrocery) {
+        await supabase.from('grocery_inventory').update(payload).eq('id', editingGrocery.id);
+      } else {
+        await supabase.from('grocery_inventory').insert(payload);
+      }
+
+      setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+      setEditingGrocery(null);
+      setShowGroceryModal(false);
+      fetchGrocery();
+    } catch (err) {
+      console.error(err);
+      saveGroceryOffline(payload);
+    }
+  };
+
+  const handleAddNewStockOffline = (item, newStock) => {
+    const updatedList = groceryItems.map(g => g.id === item.id ? { ...g, current_stock: newStock } : g);
+    setGroceryItems(updatedList);
+    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
+
+    queueOfflineAction({
+      type: 'UPDATE_GROCERY',
+      id: item.id,
+      payload: { current_stock: newStock }
+    });
+
+    setAddedStockInputs(prev => ({ ...prev, [item.id]: '' }));
+    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
+  };
+
+  const handleAddNewStock = async (item) => {
+    const addAmount = parseFloat(addedStockInputs[item.id]) || 0;
+    if (addAmount === 0) return;
+    const newStock = Number(item.current_stock) + addAmount;
+    if (newStock < 0) {
+      triggerNetworkAlert('error', "Stock level cannot be reduced below zero!");
+      return;
+    }
+
+    if (!isAvailable()) {
+      handleAddNewStockOffline(item, newStock);
+      return;
+    }
+
+    try {
+      const { error } = await supabase
+        .from('grocery_inventory')
+        .update({ current_stock: newStock })
+        .eq('id', item.id);
+
+      if (error) throw error;
+
+      setAddedStockInputs(prev => ({ ...prev, [item.id]: '' }));
+      fetchGrocery();
+    } catch (err) {
+      console.error("Error updating stock:", err);
+      handleAddNewStockOffline(item, newStock);
+    }
+  };
+
+  const deleteGroceryOffline = (id) => {
+    const updatedList = groceryItems.filter(g => g.id !== id);
+    setGroceryItems(updatedList);
+    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
+
+    queueOfflineAction({
+      type: 'DELETE_GROCERY',
+      id
+    });
+    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
+  };
+
+  const deleteGrocery = async (id) => {
+    if (!isAvailable()) {
+      deleteGroceryOffline(id);
+      return;
+    }
+
+    try {
+      await supabase.from('grocery_inventory').delete().eq('id', id);
+      fetchGrocery();
+    } catch (err) {
+      console.error(err);
+      deleteGroceryOffline(id);
+    }
+  };
+
+  const downloadLowStockPDF = () => {
+    const lowStockItems = groceryItems.filter(item => {
+      const col = getStatusColor(item);
+      if (col === 'red' && pdfFilterRed) return true;
+      if (col === 'yellow' && pdfFilterYellow) return true;
+      return false;
+    });
+
+    if (lowStockItems.length === 0) {
+      triggerNetworkAlert('error', "No items match the selected low stock criteria.");
+      return;
+    }
+
+    try {
+      const doc = new jsPDF();
+
+      // Title
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(20);
+      doc.setTextColor(31, 41, 55); // dark grey
+      doc.text(restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant', 14, 20);
+
+      // Subtitle
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(14);
+      doc.setTextColor(107, 114, 128); // muted grey
+      doc.text("Low Stock Inventory Report", 14, 28);
+
+      // Metadata (Date/Time)
+      const reportDate = new Date().toLocaleDateString('en-IN', { dateStyle: 'long' });
+      const reportTime = new Date().toLocaleTimeString('en-IN', { timeStyle: 'short' });
+      doc.setFontSize(10);
+      doc.text(`Date: ${reportDate}   Time: ${reportTime}`, 14, 36);
+
+      // Horizontal Rule
+      doc.setDrawColor(209, 213, 219);
+      doc.line(14, 40, 196, 40);
+
+      // Table
+      const headers = [['Item Name', 'Category', 'Current Stock', 'Red Alert', 'Yellow Alert', 'Status']];
+      const body = lowStockItems.map(item => {
+        const col = getStatusColor(item);
+        const statusText = col === 'red' ? 'Critical (Red)' : 'Low (Yellow)';
+        return [
+          item.item_name,
+          item.grocery_group || 'Grocery',
+          `${item.current_stock} ${item.unit}`,
+          `${item.threshold_red} ${item.unit}`,
+          `${item.threshold_yellow} ${item.unit}`,
+          statusText
+        ];
+      });
+
+      autoTable(doc, {
+        head: headers,
+        body: body,
+        startY: 45,
+        theme: 'striped',
+        headStyles: {
+          fillColor: [31, 41, 55], // dark grey header
+          textColor: [255, 255, 255],
+          fontStyle: 'bold'
+        },
+        styles: {
+          fontSize: 10,
+          cellPadding: 6
+        },
+        columnStyles: {
+          5: { fontStyle: 'bold' } // bold status column
+        },
+        didParseCell: function (data) {
+          if (data.column.index === 5 && data.cell.section === 'body') {
+            if (data.cell.raw.includes('Critical')) {
+              data.cell.styles.textColor = [220, 38, 38]; // red text
+            } else {
+              data.cell.styles.textColor = [217, 119, 6]; // orange text
+            }
+          }
+        }
+      });
+
+      // Footer
+      const totalPages = doc.internal.getNumberOfPages();
+      for (let i = 1; i <= totalPages; i++) {
+        doc.setPage(i);
+        doc.setFontSize(8);
+        doc.setTextColor(156, 163, 175);
+        doc.text(
+          `Generated by Dominal Cloud POS (${restaurantProfile.restaurant_name || 'Local PC'}) - Page ${i} of ${totalPages}`,
+          14,
+          doc.internal.pageSize.height - 10
+        );
+      }
+
+      // Save PDF file directly to download
+      doc.save(`low_stock_report_${new Date().toISOString().slice(0, 10)}.pdf`);
+    } catch (err) {
+      console.error("PDF generation failed:", err);
+      triggerNetworkAlert('error', "PDF generation failed: " + err.message);
+    }
+  };
+
+  const saveExpenseOffline = (expenseData) => {
+    const localId = 'local_expense_' + Date.now();
+    const newLocalExpense = {
+      id: localId,
+      ...expenseData,
+      created_at: new Date().toISOString()
+    };
+
+    // Update local state immediately — do NOT call fetchExpenses() or it will reload cache overwriting the local change
+    const newExpensesList = [newLocalExpense, ...expenses];
+    setExpenses(newExpensesList);
+    localStorage.setItem('chowpati_cache_expenses', JSON.stringify(newExpensesList));
+
+    queueOfflineAction({
+      type: 'CREATE_EXPENSE',
+      localId: localId,
+      expense: expenseData
+    });
+
+    setExpenseForm({ expense_name: '', amount: '', payment_type: 'Cash' });
+    // Update revenue dashboard with this offline expense applied to local state
+    fetchRevenueData();
+    fetchHistoryData();
+  };
+
+  const saveExpense = async (e) => {
+    e.preventDefault();
+    if (!expenseForm.expense_name || !expenseForm.amount) return;
+
+    const expenseData = {
+      expense_name: expenseForm.expense_name,
+      amount: parseFloat(expenseForm.amount),
+      payment_type: expenseForm.payment_type,
+      date: getLocalDateString()
+    };
+
+    if (!isAvailable()) {
+      saveExpenseOffline(expenseData);
+      return;
+    }
+
+    try {
+      await supabase.from('expenses').insert(expenseData);
+      setExpenseForm({ expense_name: '', amount: '', payment_type: 'Cash' });
+      fetchExpenses();
+      fetchRevenueData();
+      fetchHistoryData();
+    } catch (err) {
+      console.error(err);
+      saveExpenseOffline(expenseData);
+    }
+  };
+
+  const deleteExpenseOffline = (id) => {
+    // Update local state immediately — do NOT call fetchExpenses() or it reloads cache overwriting the deletion
+    const newExpensesList = expenses.filter(e => e.id !== id);
+    setExpenses(newExpensesList);
+    localStorage.setItem('chowpati_cache_expenses', JSON.stringify(newExpensesList));
+
+    queueOfflineAction({
+      type: 'DELETE_EXPENSE',
+      id: id
+    });
+
+    fetchRevenueData();
+    fetchHistoryData();
+  };
+
+  const deleteExpense = async (id) => {
+    if (!isAvailable()) {
+      deleteExpenseOffline(id);
+      return;
+    }
+
+    try {
+      await supabase.from('expenses').delete().eq('id', id);
+      fetchExpenses();
+      fetchRevenueData();
+      fetchHistoryData();
+    } catch (err) {
+      console.error(err);
+      deleteExpenseOffline(id);
+    }
+  };
+
+  // History Range Inspector details
+  const inspectHistoryDay = async (day) => {
+    try {
+      const { data: oData } = await supabase
+        .from('orders')
+        .select(`*, order_items(*)`)
+        .eq('order_date', day.date)
+        .in('status', ['accepted', 'completed']);
+
+      const { data: eData } = await supabase
+        .from('expenses')
+        .select('*')
+        .eq('date', day.date);
+
+      const orders = oData || [];
+      const expenses = eData || [];
+
+      // Calculate payment method breakdowns
+      const revCash = orders.reduce((sum, o) => {
+        if (o.payment_method === 'Cash') return sum + Number(o.total_amount);
+        if (o.payment_method && o.payment_method.startsWith('Split')) {
+          const match = o.payment_method.match(/Cash:\s*([\d.]+)/);
+          return sum + (match ? Number(match[1]) : 0);
+        }
+        return sum;
+      }, 0);
+
+      const revOnline = orders.reduce((sum, o) => {
+        if (o.payment_method === 'Online') return sum + Number(o.total_amount);
+        if (o.payment_method && o.payment_method.startsWith('Split')) {
+          const match = o.payment_method.match(/Online:\s*([\d.]+)/);
+          return sum + (match ? Number(match[1]) : 0);
+        }
+        return sum;
+      }, 0);
+
+      const expCash = expenses.filter(e => e.payment_type === 'Cash').reduce((sum, e) => sum + Number(e.amount), 0);
+      const expOnline = expenses.filter(e => e.payment_type === 'Online').reduce((sum, e) => sum + Number(e.amount), 0);
+
+      // Sort orders sequentially by Token number
+      const sortedOrders = [...orders].sort((a, b) => Number(a.token_number) - Number(b.token_number));
+
+      setSelectedHistoryDay({
+        date: day.date,
+        revenue: day.revenue,
+        revenueCash: revCash,
+        revenueOnline: revOnline,
+        expense: day.expense,
+        expenseCash: expCash,
+        expenseOnline: expOnline,
+        profit: day.profit,
+        orders: sortedOrders,
+        expenses: expenses
+      });
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  // History Bulk Deletion
+  const runBulkDeletion = async (e) => {
+    if (e) e.preventDefault();
+    if (!deleteRange.start || !deleteRange.end) return;
+    try {
+      // Delete orders
+      const { error: ordErr } = await supabase
+        .from('orders')
+        .delete()
+        .gte('order_date', deleteRange.start)
+        .lte('order_date', deleteRange.end);
+
+      // Delete expenses
+      const { error: expErr } = await supabase
+        .from('expenses')
+        .delete()
+        .gte('date', deleteRange.start)
+        .lte('date', deleteRange.end);
+
+      if (ordErr || expErr) throw (ordErr || expErr);
+
+      triggerNetworkAlert('success', "Bulk records deleted!");
+      setDeleteRange({ start: '', end: '' });
+      setShowBulkDeleteConfirm(false);
+      fetchRevenueData();
+      fetchHistoryData();
+    } catch (err) {
+      triggerNetworkAlert('error', "Delete failed: " + err.message);
+      setShowBulkDeleteConfirm(false);
+    }
+  };
+
+  // Filter grocery items list by selected group tab
+  const filteredGrocery = groceryItems.filter(item => {
+    if (selectedGroceryGroupTab === 'All') return true;
+    return item.grocery_group === selectedGroceryGroupTab;
+  });
+
+  // Calculate Revenue Analytics totals for Today
+  const totalRevenue = revenueOrders.reduce((sum, o) => sum + Number(o.total_amount), 0);
+
+  const revenueCash = revenueOrders.reduce((sum, o) => {
+    if (o.payment_method === 'Cash') return sum + Number(o.total_amount);
+    if (o.payment_method && o.payment_method.startsWith('Split')) {
+      const match = o.payment_method.match(/Cash:\s*([\d.]+)/);
+      return sum + (match ? Number(match[1]) : 0);
+    }
+    return sum;
+  }, 0);
+
+  const revenueOnline = revenueOrders.reduce((sum, o) => {
+    if (o.payment_method === 'Online') return sum + Number(o.total_amount);
+    if (o.payment_method && o.payment_method.startsWith('Split')) {
+      const match = o.payment_method.match(/Online:\s*([\d.]+)/);
+      return sum + (match ? Number(match[1]) : 0);
+    }
+    return sum;
+  }, 0);
+
+  const totalExpense = revenueExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
+  const expenseCash = revenueExpenses.filter(e => e.payment_type === 'Cash').reduce((sum, e) => sum + Number(e.amount), 0);
+  const expenseOnline = revenueExpenses.filter(e => e.payment_type === 'Online').reduce((sum, e) => sum + Number(e.amount), 0);
+
+  const dailyProfit = totalRevenue - totalExpense;
+  const cashProfit = revenueCash - expenseCash;
+  const onlineProfit = revenueOnline - expenseOnline;
+
+  // Filter today's list for Revenue View dashboard
+  const filteredRevenueOrders = revenueOrders.filter(order => {
+    // 1. Filter by Section
+    if (revenueSectionFilter !== 'all' && order.section !== revenueSectionFilter) return false;
+    // 2. Filter by Payment Method
+    if (revenuePaymentFilter !== 'all') {
+      if (revenuePaymentFilter === 'Cash') {
+        if (order.payment_method !== 'Cash' && !order.payment_method?.includes('Cash:')) return false;
+      } else if (revenuePaymentFilter === 'Online') {
+        if (order.payment_method !== 'Online' && !order.payment_method?.includes('Online:')) return false;
+      } else if (revenuePaymentFilter === 'Split') {
+        if (!order.payment_method?.startsWith('Split')) return false;
+      } else if (order.payment_method !== revenuePaymentFilter) {
+        return false;
+      }
+    }
+    // 3. Filter by Token Number
+    if (revenueTokenFilter && !String(order.token_number).includes(revenueTokenFilter)) return false;
+    // 4. Filter by Dish Name (checking order items)
+    if (dishFilter) {
+      const hasDish = order.order_items?.some(item =>
+        item.product_name.toLowerCase().includes(dishFilter.toLowerCase())
+      );
+      if (!hasDish) return false;
+    }
+    return true;
+  });
+
+  // Keyboard Navigation inside Admin Panel
+  useEffect(() => {
+    const handleAdminKeys = (e) => {
+      // Cancel Confirm Modal keyboard shortcuts
+      if (cancelConfirmOrder) {
+        if (e.key === 'Escape') { e.preventDefault(); setCancelConfirmOrder(null); return; }
+        if (e.key === 'Enter') { e.preventDefault(); executeCancelOrder(cancelConfirmOrder); return; }
+        return; // block all other keys while confirm is open
+      }
+
+      // Bulk Cancel Confirm Modal keyboard shortcuts
+      if (bulkCancelConfirmList) {
+        if (e.key === 'Escape') { e.preventDefault(); setBulkCancelConfirmList(null); return; }
+        if (e.key === 'Enter') { e.preventDefault(); executeBulkCancelOrders(bulkCancelConfirmList); return; }
+        return; // block all other keys while confirm is open
+      }
+
+      // Direct Checkout Modal keyboard shortcuts
+      if (directCheckoutOrder) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitDirectCheckout();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setDirectCheckoutOrder(null);
+          setPaymentMethod('Cash');
+          setSplitCashAmount('');
+          setSplitOnlineAmount('');
+          return;
+        }
+      }
+
+      // Ctrl + Enter when clicked on Table or Parcel (or in ordering workspace / selected table/parcel)
+      if (e.ctrlKey && e.key === 'Enter') {
+        e.preventDefault();
+
+        // 1. If inside Table or Parcel Ordering Workspace Modal
+        if (activeOrderTable !== null) {
+          if (activeOrderTable === 'Parcel') {
+            handleParcelCheckoutAction();
+          } else {
+            handleTableCheckoutAction();
+          }
+          return;
+        }
+
+        // 2. If a selected ongoing order card is active
+        if (selectedOngoingOrder) {
+          if (selectedOngoingOrder.table_number === 'Parcel') {
+            handleParcelCheckoutAction();
+          } else {
+            handleTableCheckoutAction();
+          }
+          return;
+        }
+
+        // 3. If on billing/pos or parcel tab and cart has items
+        if (posCart.length > 0) {
+          if (selectedTable === 'Parcel' || isParcel(selectedSection) || activeTab === 'parcel') {
+            handleParcelCheckoutAction();
+          } else {
+            handleTableCheckoutAction();
+          }
+          return;
+        }
+      }
+
+      const isInput = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
+
+      // Open Keyboard Shortcut Help Modal: Shift + ?
+      if (e.key === '?' && !isInput) {
+        e.preventDefault();
+        setShowShortcutHelp(prev => !prev);
+        return;
+      }
+
+      // Escape closes open modals/drawers first
+      if (e.key === 'Escape') {
+        if (showShortcutHelp) {
+          e.preventDefault();
+          setShowShortcutHelp(false);
+          return;
+        }
+        if (selectedOngoingOrder) {
+          e.preventDefault();
+          setSelectedOngoingOrder(null);
+          return;
+        }
+        if (incomingOrderModal) {
+          e.preventDefault();
+          setIncomingOrderModal(null);
+          return;
+        }
+      }
+
+      // Focus Search Bar: Ctrl + /
+      if (e.ctrlKey && e.key === '/') {
+        e.preventDefault();
+        setIncomingOrderModal(null);
+        setSecurityModalTab(null);
+        posSearchInputRef.current?.focus();
+        return;
+      }
+
+      // Global Tab Switching: Alt + key (B, O, P, C, G, E, R, H, S)
+      if (e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === 'b') {
+          e.preventDefault();
+          handleTabSwitchProtected('billing');
+        } else if (key === 'o' || key === 'c') {
+          e.preventDefault();
+          handleTabSwitchProtected('ongoing');
+        } else if (key === 'p') {
+          e.preventDefault();
+          handleTabSwitchProtected('parcel');
+        } else if (key === 'g') {
+          e.preventDefault();
+          handleTabSwitchProtected('grocery');
+        } else if (key === 'e') {
+          e.preventDefault();
+          handleTabSwitchProtected('expenses');
+        } else if (key === 'r') {
+          e.preventDefault();
+          handleTabSwitchProtected('revenue');
+        } else if (key === 'h') {
+          e.preventDefault();
+          handleTabSwitchProtected('history');
+        } else if (key === 's') {
+          e.preventDefault();
+          handleTabSwitchProtected('settings');
+        }
+      }
+
+      // Ongoing Tables Controls (when drawer is open)
+      if (selectedOngoingOrder) {
+        // Print Chef KOT: Ctrl + K
+        if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          printOngoingKOT();
+          return;
+        }
+        // Save Changes: Ctrl + S
+        if (e.ctrlKey && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveOngoingOrderChanges();
+          return;
+        }
+      }
+
+      // Ongoing Tab Card Selection (when on ongoing tab and no inputs are focused)
+      if (activeTab === 'ongoing' && !isInput && !selectedOngoingOrder) {
+        if (e.key >= '1' && e.key <= '9') {
+          e.preventDefault();
+          const activeOrders = ongoingOrders.filter(o => o.status === 'accepted');
+          const index = parseInt(e.key) - 1;
+          if (index < activeOrders.length) {
+            const order = activeOrders[index];
+            setSelectedOngoingOrder(order);
+            setOngoingOrderItems(order.order_items || []);
+            setOriginalOrderItems(order.order_items || []);
+          }
+        }
+      }
+
+      if (activeTab === 'billing' && !isInput) {
+        // Change Table: Ctrl + T
+        if (e.ctrlKey && e.key.toLowerCase() === 't') {
+          e.preventDefault();
+          document.getElementById('pos-table-select')?.focus();
+        }
+        // Change Section: Ctrl + S
+        if (e.ctrlKey && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          document.getElementById('pos-section-select')?.focus();
+        }
+        // Toggle Payment Method: Ctrl + P
+        if (e.ctrlKey && e.key.toLowerCase() === 'p') {
+          e.preventDefault();
+          setPaymentMethod(prev => prev === 'Cash' ? 'Online' : 'Cash');
+        }
+        // Print KOT: Ctrl + K
+        if (e.ctrlKey && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          if (posCart.length > 0) {
+            triggerKOTPrint();
+          }
+        }
+        // Clear Cart: Ctrl + Escape
+        if (e.ctrlKey && e.key === 'Escape') {
+          e.preventDefault();
+          clearPOSCart();
+        }
+        // Increment quantity of last item: '+'
+        if (e.key === '+') {
+          e.preventDefault();
+          adjustLastItemQty(1);
+        }
+        // Decrement quantity of last item: '-'
+        if (e.key === '-') {
+          e.preventDefault();
+          adjustLastItemQty(-1);
+        }
+        // Toggle variant of last item: '/'
+        if (e.key === '/') {
+          e.preventDefault();
+          toggleLastItemVariant();
+        }
+      }
+
+      // Review Modal Shortcuts
+      if (incomingOrderModal) {
+        if (e.key.toLowerCase() === 'y') {
+          e.preventDefault();
+          approveWaiterOrder(incomingOrderModal, 'accepted');
+        }
+        if (e.key.toLowerCase() === 'n') {
+          e.preventDefault();
+          approveWaiterOrder(incomingOrderModal, 'rejected');
+        }
+      }
+    };
+    window.addEventListener('keydown', handleAdminKeys);
+    return () => window.removeEventListener('keydown', handleAdminKeys);
+  }, [activeTab, posCart, selectedTable, selectedSection, paymentMethod, incomingOrderModal, selectedWaiterId, selectedOngoingOrder, ongoingOrders, directCheckoutOrder, submitDirectCheckout, handleTableCheckoutAction, handleParcelCheckoutAction, activeOrderTable, showShortcutHelp, cancelConfirmOrder, executeCancelOrder, bulkCancelConfirmList, executeBulkCancelOrders]);
+
+  return (
+    <div className="app-container">
+      {/* 79mm Print layouts wrapper - HIDDEN by default except in browser printer flow */}
+      {printBillData && (
+        <div className="thermal-print-wrapper bill-print">
+          <div className="thermal-header">
+            {logoDataUrl && restaurantProfile.restaurant_name.toLowerCase().includes('chowpati') ? (
+              <img
+                src={logoDataUrl}
+                alt={printBillData.header.title}
+                style={{
+                  width: '120px',
+                  height: 'auto',
+                  display: 'block',
+                  margin: '0 auto 3mm auto',
+                  filter: 'brightness(0)'
+                }}
+              />
+            ) : (
+              <div className="thermal-title">{printBillData.header.title}</div>
+            )}
+            {printBillData.header.branch && <div className="thermal-subtitle">{printBillData.header.branch}</div>}
+            {printBillData.header.address && <div className="thermal-subtitle">{printBillData.header.address}</div>}
+            {printBillData.header.phone && <div className="thermal-subtitle">{printBillData.header.phone}</div>}
+            {printBillData.header.gstin && <div className="thermal-subtitle">GSTIN: {printBillData.header.gstin}</div>}
+            <div className="thermal-section">
+              {isParcel(printBillData.header.section) ? 'SECTION: PARCEL' : 'SECTION: ' + (printBillData.header.section?.toUpperCase() || '')}
+            </div>
+          </div>
+          <div className="thermal-meta">
+            <div className="thermal-meta-row">
+              <span style={{ fontWeight: 'bold', fontSize: '1.05em' }}>Token: #{printBillData.token}</span>
+              {!isParcel(printBillData.header.section) && (
+                <span>Table: {printBillData.table}</span>
+              )}
+            </div>
+            <div className="thermal-meta-row">
+              <span>Waiter: {printBillData.waiter}</span>
+              <span>Date: {new Date().toLocaleDateString()} {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+            </div>
+          </div>
+          <table className="thermal-table">
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th className="num">Qty</th>
+                <th className="num">Price</th>
+                <th className="num">Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              {printBillData.items.map((item, idx) => (
+                <tr key={idx}>
+                  <td>{item.product_name}{item.variant ? ` (${item.variant[0]})` : ''}</td>
+                  <td className="num">{item.quantity}</td>
+                  <td className="num">₹{item.rate}</td>
+                  <td className="num">₹{item.subtotal}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="thermal-divider"></div>
+          <div className="thermal-total-row">
+            <span>Total Amount:</span>
+            <span>₹{printBillData.total}</span>
+          </div>
+          {printBillData.payment_method && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', marginTop: '6px', fontWeight: '500', color: 'var(--text-main)' }}>
+              <span>Pay Mode:</span>
+              <span>{printBillData.payment_method}</span>
+            </div>
+          )}
+          <div className="thermal-footer" style={{ fontSize: '0.82rem', lineHeight: '1.4' }}>
+            <p style={{ margin: '0', fontWeight: 'bold' }}>{printBillData.header.footer || 'Thank you, Visit Again!'}</p>
+          </div>
+        </div>
+      )}
+
+      {printKOTData && (
+        <div className="thermal-print-wrapper kot-print">
+          <div className="thermal-header">
+            <div className="thermal-title">KOT</div>
+            <div className="thermal-title" style={{ marginTop: '1.5mm' }}>Token: {printKOTData.token}</div>
+            <div style={{ fontSize: '0.85rem', marginTop: '1mm', fontWeight: '500' }}>
+              Date: {new Date().toLocaleDateString()} {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+            </div>
+            {/* Table & Section — critical for kitchen staff */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '1.5mm', fontSize: '0.9rem', fontWeight: '700' }}>
+              {printKOTData.table && !isParcel(printKOTData.section) && (
+                <span>Table: {printKOTData.table}</span>
+              )}
+              {printKOTData.section && (
+                <span>Section: {printKOTData.section?.toUpperCase()}</span>
+              )}
+            </div>
+          </div>
+          <table className="thermal-table" style={{ marginTop: '2mm' }}>
+            <thead>
+              <tr>
+                <th>Product Name</th>
+                <th className="num">Variant</th>
+                <th className="num">Qty</th>
+              </tr>
+            </thead>
+            <tbody>
+              {printKOTData.items.map((item, idx) => (
+                <tr key={idx}>
+                  <td className="kot-product-name">{item.product_name}</td>
+                  <td className="num">{item.variant}</td>
+                  <td className="num">{item.quantity}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="thermal-divider"></div>
+        </div>
+      )}
+
+      {/* ─── In-App Cancel Order Confirm Dialog ─────────────────────── */}
+      {/* ====== BULK DELETE CONFIRM MODAL ====== */}
+      {showBulkDeleteConfirm && (
+        <div className="modal-backdrop" style={{ zIndex: 2050 }}>
+          <div className="modal-content" style={{ maxWidth: '400px', padding: '28px 28px 22px', textAlign: 'center' }}>
+            <div style={{ fontSize: '2.2rem', marginBottom: '10px' }}>🚨</div>
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', color: 'var(--danger)' }}>Critical Warning!</h3>
+            <p style={{ margin: '0 0 6px', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+              You are about to <strong>permanently delete</strong> all data from:
+            </p>
+            <div style={{ background: 'var(--bg-input)', border: '1px solid var(--danger)', borderRadius: 'var(--radius-md)', padding: '10px 16px', margin: '12px 0 20px', fontSize: '0.95rem', fontWeight: '700', color: 'var(--danger)' }}>
+              {deleteRange.start} → {deleteRange.end}
+            </div>
+            <p style={{ margin: '0 0 20px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>This action cannot be undone.</p>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setShowBulkDeleteConfirm(false)}
+                autoFocus
+                style={{ minWidth: '110px' }}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn"
+                onClick={runBulkDeletion}
+                style={{ minWidth: '110px', background: 'var(--danger)', color: '#fff', border: 'none' }}
+              >
+                🗑 Delete Forever
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cancelConfirmOrder && (
+        <div className="modal-backdrop" style={{ zIndex: 2000 }}>
+          <div className="modal-content" style={{ maxWidth: '380px', padding: '28px 28px 22px', textAlign: 'center' }}>
+            <div style={{ fontSize: '2rem', marginBottom: '10px' }}>⚠️</div>
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', color: 'var(--text-main)' }}>
+              Cancel Order?
+            </h3>
+            <p style={{ margin: '0 0 20px', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+              Cancel order for <strong>{cancelConfirmOrder.table_number === 'Parcel' ? `Parcel #${cancelConfirmOrder.token_number}` : `Table ${cancelConfirmOrder.table_number}`}</strong>? This cannot be undone.
+            </p>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setCancelConfirmOrder(null)}
+                autoFocus
+                style={{ minWidth: '100px' }}
+              >
+                No, Keep
+              </button>
+              <button
+                className="btn"
+                onClick={() => executeCancelOrder(cancelConfirmOrder)}
+                style={{ minWidth: '100px', background: 'var(--danger)', color: '#fff', border: 'none' }}
+              >
+                Yes, Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====== MULTI-ORDER BULK CANCEL CONFIRM MODAL ====== */}
+      {bulkCancelConfirmList && bulkCancelConfirmList.length > 0 && (
+        <div className="modal-backdrop" style={{ zIndex: 2000 }}>
+          <div className="modal-content" style={{ maxWidth: '450px', padding: '26px 26px 20px', textAlign: 'center' }}>
+            <div style={{ fontSize: '2rem', marginBottom: '10px' }}>⚠️</div>
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.15rem', color: 'var(--danger)' }}>
+              Cancel {bulkCancelConfirmList.length} Selected Orders?
+            </h3>
+            <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
+              Are you sure you want to cancel these <strong>{bulkCancelConfirmList.length} orders</strong>? Tables & parcels will be freed. This action cannot be undone.
+            </p>
+            <div style={{
+              maxHeight: '160px',
+              overflowY: 'auto',
+              background: 'var(--bg-input, #f5f4f0)',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius-md)',
+              padding: '10px 14px',
+              marginBottom: '20px',
+              textAlign: 'left',
+              fontSize: '0.85rem'
+            }}>
+              {bulkCancelConfirmList.map(order => (
+                <div key={order.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', borderBottom: '1px dashed var(--border)' }}>
+                  <span style={{ fontWeight: '600' }}>
+                    {order.table_number === 'Parcel' ? `🛍️ Parcel #${order.token_number}` : `🍽️ Table ${order.table_number}`} {order.section ? `(${order.section})` : ''}
+                  </span>
+                  <span style={{ fontWeight: '700', color: 'var(--accent)' }}>
+                    ₹{order.total_amount}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setBulkCancelConfirmList(null)}
+                autoFocus
+                style={{ minWidth: '100px' }}
+              >
+                No, Keep
+              </button>
+              <button
+                className="btn"
+                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList)}
+                style={{ minWidth: '130px', background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700' }}
+              >
+                Yes, Cancel ({bulkCancelConfirmList.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Sidebar Toggle Button */}
+      <div
+        className="sidebar-toggle-btn"
+        onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+        style={{ left: sidebarCollapsed ? '8px' : '186px' }}
+      >
+        {sidebarCollapsed ? '>' : '<'}
+      </div>
+
+      {/* Main Collapsible Left Sidebar */}
+      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
+        <div className="sidebar-header" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div style={{
+            width: '34px', height: '34px', borderRadius: '10px',
+            background: 'linear-gradient(135deg, #b87c14, #d99b26)',
+            color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontWeight: 800, fontSize: '1rem', flexShrink: 0
+          }}>
+            {(restaurantProfile.restaurant_name || 'D').slice(0, 1).toUpperCase()}
+          </div>
+          <div className="brand-details" style={{ overflow: 'hidden' }}>
+            <div className="brand-logo" style={{ fontSize: '1.05rem', lineHeight: '1.15', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {restaurantProfile.restaurant_name || 'Dominal POS'}
+            </div>
+            <div className="brand-tagline" style={{ fontSize: '0.68rem', marginTop: '2px' }}>
+              {posContext?.restaurantCode || 'Local Terminal'}
+            </div>
+          </div>
+        </div>
+
+        <ul className="sidebar-menu">
+          <li
+            className={`sidebar-item ${activeTab === 'billing' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('billing')}
+          >
+            <ShoppingBag size={20} />
+            <span className="sidebar-item-text">Billing (POS)</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'parcel' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('parcel')}
+          >
+            <Package size={20} />
+            <span className="sidebar-item-text">Parcel Orders</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'ongoing' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('ongoing')}
+          >
+            <Layers size={20} />
+            <span className="sidebar-item-text">Completed Orders</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'grocery' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('grocery')}
+          >
+            <Carrot size={24} />
+            <span className="sidebar-item-text">Grocery Inventory</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'expenses' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('expenses')}
+          >
+            <CreditCard size={20} />
+            <span className="sidebar-item-text">Expenses Log</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'revenue' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('revenue')}
+          >
+            <BarChart2 size={20} />
+            <span className="sidebar-item-text">Revenue Chart</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'history' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('history')}
+          >
+            <History size={20} />
+            <span className="sidebar-item-text">Rolling History</span>
+          </li>
+
+          <li
+            className={`sidebar-item ${activeTab === 'settings' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('settings')}
+          >
+            <SettingsIcon size={20} />
+            <span className="sidebar-item-text">App Settings</span>
+          </li>
+        </ul>
+
+        <div className="sidebar-footer" style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+          <div style={{
+            fontSize: '0.7rem',
+            fontWeight: 700,
+            textAlign: 'center',
+            padding: '5px 8px',
+            borderRadius: '8px',
+            background: isPlan2 ? 'rgba(15, 118, 110, 0.12)' : 'rgba(184, 124, 20, 0.12)',
+            color: isPlan2 ? '#0f766e' : '#92400e',
+            border: `1px solid ${isPlan2 ? 'rgba(15,118,110,0.25)' : 'rgba(184,124,20,0.25)'}`
+          }}>
+            {isPlan2 ? 'Plan 2 · Waiter Relay' : 'Plan 1 · Local PC POS'}
+          </div>
+          <button
+            onClick={handleExportLocalBackup}
+            className="btn btn-secondary btn-sm btn-full"
+            title="Save a JSON copy of all bills, menu, and expenses from this PC"
+            style={{ fontSize: '0.75rem' }}
+          >
+            Backup PC Data
+          </button>
+          <button
+            onClick={handleAdminLogout}
+            className="btn btn-secondary btn-sm btn-full"
+            title="Switch / Reset Restaurant Terminal (Developer Password Required)"
+            style={{ fontSize: '0.74rem', opacity: 0.85 }}
+          >
+            Switch Restaurant
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Admin Workspace content */}
+      <main className="admin-workspace">
+        <div className="workspace-header">
+          <div>
+            <h2 className="workspace-title" style={{ textTransform: 'capitalize', marginBottom: '4px' }}>
+              {activeTab} Dashboard
+            </h2>
+          </div>
+
+          {isOwnerUnlocked && (
+            <div
+              className="owner-lock-banner"
+              onClick={() => {
+                setIsOwnerUnlocked(false);
+                const ownerTabs = ['expenses', 'revenue', 'history', 'settings'];
+                if (ownerTabs.includes(activeTab)) {
+                  setActiveTab('billing');
+                }
+              }}
+              title="Click to lock Owner Tabs"
+              style={{
+                position: 'absolute',
+                left: '32%',
+                top: '50%',
+                transform: 'translate(-50%, -50%)',
+                width: 'auto',
+                height: 'auto',
+                padding: '8px 16px',
+                fontSize: '0.85rem',
+                borderRadius: '6px',
+                boxShadow: '0 4px 12px rgba(239, 68, 68, 0.25)',
+                margin: 0,
+                animation: 'lockBannerShakeInline 4s ease-in-out infinite'
+              }}
+            >
+              <div className="lock-banner-content">
+                <Lock size={15} style={{ marginRight: '6px' }} />
+                <span>OWNER SECTION UNLOCKED - CLICK TO LOCK</span>
+              </div>
+            </div>
+          )}
+
+          {/* Centered Restaurant Brand Title in Header */}
+          <div style={{
+            position: 'absolute',
+            left: '50%',
+            top: '50%',
+            transform: 'translate(-50%, -50%)',
+            pointerEvents: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexDirection: 'column'
+          }}>
+            <div style={{
+              fontFamily: 'Outfit, sans-serif',
+              fontWeight: 800,
+              fontSize: '1.25rem',
+              letterSpacing: '-0.02em',
+              color: 'var(--text-main)'
+            }}>
+              {restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal POS'}
+            </div>
+            <div style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+              {posContext?.outletName || 'Main Branch'} · {posContext?.restaurantCode || 'LOCAL'}
+            </div>
+          </div>
+
+          {/* Dynamic Date, Clock & Local PC Storage Bar */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.85rem' }}>
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              background: 'var(--bg-input)',
+              padding: '4px 10px',
+              borderRadius: '20px',
+              border: '1px solid var(--border)',
+              boxShadow: 'var(--shadow-sm)'
+            }}>
+              <HardDrive size={13} color="#0f766e" />
+              <span style={{ fontSize: '0.78rem', fontWeight: '700', color: '#0f766e' }}>
+                Local PC DB
+              </span>
+            </div>
+
+            <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+              Date: {new Date().toLocaleDateString()}
+            </span>
+            <div style={{ fontWeight: '600', color: 'var(--text-main)', fontFamily: 'monospace' }}>
+              {clockRef.current}
+            </div>
+            <button
+              className="btn btn-secondary btn-sm"
+              style={{ padding: '6px 8px', display: 'flex', alignItems: 'center', cursor: 'pointer', color: soundEnabled ? 'var(--accent)' : 'var(--text-muted)', background: 'var(--bg-input)', border: '1px solid var(--border)' }}
+              onClick={toggleSound}
+              title={soundEnabled ? "Mute Notification Sounds" : "Unmute Notification Sounds"}
+            >
+              {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            </button>
+            <style>{`
+              @keyframes spin-anim {
+                0% { transform: rotate(0deg); }
+                100% { transform: rotate(360deg); }
+              }
+              .sync-spinner {
+                animation: spin-anim 1.5s linear infinite;
+              }
+            `}</style>
+            {isPlan2 ? (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'var(--bg-input)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border)' }}>
+                <span style={{
+                  width: '8px',
+                  height: '8px',
+                  borderRadius: '50%',
+                  backgroundColor: netStatus.online ? '#22c55e' : '#eab308',
+                  display: 'inline-block'
+                }} />
+                <span style={{ fontSize: '0.75rem', fontWeight: '600', color: 'var(--text-muted)' }}>
+                  {netStatus.online ? 'Waiter Relay: Live' : 'Waiter Offline'}
+                </span>
+              </div>
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'rgba(184,124,20,0.08)', padding: '4px 8px', borderRadius: '4px', border: '1px solid rgba(184,124,20,0.2)' }}>
+                <span style={{ fontSize: '0.75rem', fontWeight: '700', color: '#92400e' }}>
+                  Plan 1 · Counter POS
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* -------------------- BILLING (POS) TARIFF (TABLES GRID DASHBOARD) -------------------- */}
+        {activeTab === 'billing' && (
+          <div style={{ padding: '20px' }}>
+            {/* Quick switcher tabs header */}
+            <div className="quick-nav-header" style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              background: 'var(--bg-panel)',
+              padding: '12px 20px',
+              borderRadius: 'var(--radius-lg)',
+              border: '1px solid var(--border)',
+              marginBottom: '24px',
+              boxShadow: 'var(--shadow-sm)'
+            }}>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleTabSwitchProtected('billing')}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '8px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--primary)',
+                    background: 'var(--primary)',
+                    color: '#ffffff',
+                    fontWeight: '600',
+                    fontSize: '0.875rem',
+                    cursor: 'pointer',
+                    boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
+                  }}
+                >
+                  <ShoppingBag size={16} />
+                  <span>Billing Dashboard</span>
+                </button>
+
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleTabSwitchProtected('parcel')}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '8px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--border)',
+                    background: 'transparent',
+                    color: 'var(--text-main)',
+                    fontWeight: '600',
+                    fontSize: '0.875rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Package size={16} />
+                  <span>Parcel Orders</span>
+                  {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length > 0 && (
+                    <span style={{
+                      background: 'var(--danger, #ef4444)',
+                      color: '#ffffff',
+                      borderRadius: '10px',
+                      padding: '2px 6px',
+                      fontSize: '0.7rem',
+                      fontWeight: 'bold',
+                      minWidth: '18px',
+                      textAlign: 'center',
+                      lineHeight: '1',
+                      marginLeft: '4px'
+                    }}>
+                      {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  className="btn btn-sm"
+                  onClick={() => handleTabSwitchProtected('ongoing')}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '8px',
+                    padding: '8px 16px',
+                    borderRadius: 'var(--radius-md)',
+                    border: '1px solid var(--border)',
+                    background: 'transparent',
+                    color: 'var(--text-main)',
+                    fontWeight: '600',
+                    fontSize: '0.875rem',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Layers size={16} />
+                  <span>Completed Orders</span>
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setIsBatchCancelMode(prev => !prev);
+                    if (isBatchCancelMode) clearOrderSelection();
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '8px 14px',
+                    borderRadius: 'var(--radius-md)',
+                    border: isBatchCancelMode ? '2px solid var(--danger)' : '1px solid var(--border)',
+                    background: isBatchCancelMode ? 'var(--danger-light)' : 'var(--bg-panel)',
+                    color: isBatchCancelMode ? 'var(--danger)' : 'var(--text-main)',
+                    fontWeight: '700',
+                    fontSize: '0.875rem',
+                    cursor: 'pointer',
+                    transition: 'all 0.2s ease'
+                  }}
+                >
+                  <Trash2 size={16} />
+                  <span>{isBatchCancelMode ? 'Exit Batch Cancel' : 'Batch Cancel'}</span>
+                </button>
+
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    setIsAdminMoveMode(prev => !prev);
+                    setAdminTapSourceTable(null);
+                    setAdminDragOverTarget(null);
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    padding: '8px 14px',
+                    borderRadius: 'var(--radius-md)',
+                    border: isAdminMoveMode ? '2px solid #f59e0b' : '1px solid var(--border)',
+                    background: isAdminMoveMode ? '#fef3c7' : 'var(--bg-panel)',
+                    color: isAdminMoveMode ? '#b45309' : 'var(--text-main)',
+                    fontWeight: '700',
+                    fontSize: '0.875rem',
+                    cursor: 'pointer',
+                    transition: 'all 0.2s ease'
+                  }}
+                >
+                  <Move size={16} />
+                  <span>{isAdminMoveMode ? 'Exit Move Mode' : 'Move Table'}</span>
+                </button>
+
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setShowLayoutManager(true)}
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                >
+                  <SettingsIcon size={16} /> Manage Layout
+                </button>
+              </div>
+            </div>
+
+            {(isBatchCancelMode || ongoingOrders.filter(o => o.status === 'accepted' && selectedOrderIds.includes(o.id)).length > 0) && (
+              <div style={{
+                marginBottom: '20px',
+                padding: '12px 18px',
+                background: 'var(--danger-light, #fff1f2)',
+                border: '2px dashed var(--danger)',
+                borderRadius: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '12px',
+                boxShadow: '0 4px 14px rgba(190, 18, 60, 0.12)'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: 'var(--danger)', fontWeight: '700', fontSize: '0.9rem' }}>
+                  <Trash2 size={18} />
+                  <span>
+                    Batch Cancel Mode: Select occupied tables (Yellow 🟡) or active Parcels to cancel in bulk.
+                    {ongoingOrders.filter(o => o.status === 'accepted' && selectedOrderIds.includes(o.id)).length > 0 && (
+                      <span style={{ marginLeft: '8px', background: 'var(--danger)', color: '#fff', padding: '2px 8px', borderRadius: '10px', fontSize: '0.8rem', fontWeight: 'bold' }}>
+                        {ongoingOrders.filter(o => o.status === 'accepted' && selectedOrderIds.includes(o.id)).length} Selected
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  {ongoingOrders.filter(o => o.status === 'accepted').length > 0 && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => selectAllInList(ongoingOrders.filter(o => o.status === 'accepted'))}
+                      style={{ fontSize: '0.8rem', fontWeight: '600' }}
+                    >
+                      {ongoingOrders.filter(o => o.status === 'accepted').every(o => selectedOrderIds.includes(o.id)) ? 'Deselect All Active' : 'Select All Active'}
+                    </button>
+                  )}
+                  {ongoingOrders.filter(o => o.status === 'accepted' && selectedOrderIds.includes(o.id)).length > 0 && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => promptBulkCancelForList(ongoingOrders.filter(o => o.status === 'accepted'))}
+                      style={{ background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700', padding: '6px 14px', display: 'flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <Trash2 size={14} /> Cancel Selected ({ongoingOrders.filter(o => o.status === 'accepted' && selectedOrderIds.includes(o.id)).length})
+                    </button>
+                  )}
+                  {isBatchCancelMode && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setIsBatchCancelMode(false);
+                        clearOrderSelection();
+                      }}
+                      style={{ fontSize: '0.8rem' }}
+                    >
+                      ✕ Exit
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {isAdminMoveMode && (
+              <div style={{
+                marginBottom: '20px',
+                padding: '12px 16px',
+                background: '#fef3c7',
+                border: '2px dashed #f59e0b',
+                borderRadius: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                boxShadow: '0 4px 12px rgba(245, 158, 11, 0.12)'
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#b45309', fontWeight: '700', fontSize: '0.9rem' }}>
+                  <Move size={18} />
+                  <span>
+                    {adminTapSourceTable ? (
+                      <span style={{ color: 'var(--accent)' }}>
+                        Selected Source: Table {adminTapSourceTable.table} ({adminTapSourceTable.section}) 🟡 → Now click destination table below!
+                      </span>
+                    ) : (
+                      'Move Table Mode Active: Drag any occupied table (Yellow 🟡) onto a target table, or tap source table then tap destination.'
+                    )}
+                  </span>
+                </div>
+                <button
+                  className="btn btn-sm"
+                  style={{ padding: '4px 10px', fontSize: '0.75rem', background: '#ffffff', color: '#b45309', border: '1px solid #fde68a', cursor: 'pointer', fontWeight: '600' }}
+                  onClick={() => {
+                    setIsAdminMoveMode(false);
+                    setAdminTapSourceTable(null);
+                  }}
+                >
+                  ✕ Close Mode
+                </button>
+              </div>
+            )}
+
+            {getSectionsList().map(secName => {
+              const secTables = tables.filter(t => {
+                const map = getTableSectionMap();
+                return map[t] === secName;
+              });
+
+              return (
+                <div key={secName} style={{ marginBottom: '32px' }}>
+                  <h3 style={{ borderBottom: '2px solid var(--border)', paddingBottom: '6px', marginBottom: '16px', color: 'var(--accent)', textTransform: 'uppercase', letterSpacing: '0.5px', fontSize: '1.1rem' }}>
+                    {secName}
+                  </h3>
+                  {secTables.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem', fontStyle: 'italic', paddingLeft: '10px' }}>
+                      No tables in this section. Click "Manage Layout" to add tables.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
+                      {secTables.map(tName => {
+                        const activeOrder = getOngoingOrderForTable(tName, secName);
+                        const isYellow = !!activeOrder;
+
+                        const isTapSource = adminTapSourceTable?.table === tName && adminTapSourceTable?.section === secName;
+                        const isDragTarget = adminDragOverTarget?.table === tName && adminDragOverTarget?.section === secName;
+
+                        return (
+                          <div
+                            key={tName}
+                            draggable={isAdminMoveMode && isYellow}
+                            onDragStart={(e) => {
+                              if (!isAdminMoveMode || !isYellow) return;
+                              e.dataTransfer.setData('text/plain', JSON.stringify({ table: tName, section: secName }));
+                              setAdminDraggedTable({ table: tName, section: secName });
+                            }}
+                            onDragOver={(e) => {
+                              if (!isAdminMoveMode) return;
+                              e.preventDefault();
+                              if (adminDraggedTable && (adminDraggedTable.table !== tName || adminDraggedTable.section !== secName)) {
+                                setAdminDragOverTarget({ table: tName, section: secName });
+                              }
+                            }}
+                            onDragLeave={() => setAdminDragOverTarget(null)}
+                            onDrop={(e) => {
+                              if (!isAdminMoveMode) return;
+                              e.preventDefault();
+                              setAdminDragOverTarget(null);
+                              const raw = e.dataTransfer.getData('text/plain');
+                              if (raw) {
+                                try {
+                                  const src = JSON.parse(raw);
+                                  initiateAdminTableMove(src.table, src.section, tName, secName);
+                                } catch (err) {}
+                              } else if (adminDraggedTable) {
+                                initiateAdminTableMove(adminDraggedTable.table, adminDraggedTable.section, tName, secName);
+                              }
+                            }}
+                            onClick={() => {
+                              if (isAdminMoveMode) {
+                                if (!adminTapSourceTable) {
+                                  if (isYellow) {
+                                    setAdminTapSourceTable({ table: tName, section: secName });
+                                  } else {
+                                    triggerNetworkAlert('error', `Table ${tName} (${secName}) is free. Select an occupied (yellow) table first to move.`);
+                                  }
+                                } else if (adminTapSourceTable.table === tName && adminTapSourceTable.section === secName) {
+                                  setAdminTapSourceTable(null);
+                                } else {
+                                  initiateAdminTableMove(adminTapSourceTable.table, adminTapSourceTable.section, tName, secName);
+                                }
+                                return;
+                              }
+
+                              setSelectedOngoingOrder(activeOrder || null);
+                              setOriginalOrderItems(activeOrder?.order_items || []);
+                              if (activeOrder) {
+                                const mapped = activeOrder.order_items.map(item => {
+                                  const prod = products.find(p => p.id === item.product_id) || {
+                                    id: item.product_id,
+                                    name: item.product_name,
+                                    rate_full: item.rate,
+                                    rate_half: null,
+                                    print_kot: true
+                                  };
+                                  return {
+                                    product: prod,
+                                    variant: item.variant,
+                                    quantity: item.quantity,
+                                    rate: item.rate,
+                                    subtotal: item.subtotal
+                                  };
+                                });
+                                setPosCart(mapped);
+                                const suffix = activeOrder.table_number.substring(tName.length);
+                                setTableSuffix(suffix);
+                                if (activeOrder.waiter_id) {
+                                  setSelectedWaiterId(activeOrder.waiter_id);
+                                } else {
+                                  setSelectedWaiterId('');
+                                }
+                              } else {
+                                setPosCart([]);
+                                setTableSuffix('');
+                                setSelectedWaiterId('');
+                              }
+                              setSelectedTable(tName);
+                              setSelectedSection(secName);
+                              setActiveOrderTable(tName);
+                              setActiveOrderSection(secName);
+                              setPosSearch('');
+                            }}
+                            className="dashboard-table-card"
+                            style={{
+                              background: isTapSource 
+                                ? '#fef08a' 
+                                : (isDragTarget ? '#dcfce7' : (isYellow ? '#fef08a' : 'var(--bg-panel)')),
+                              border: selectedOrderIds.includes(activeOrder?.id)
+                                ? '2px solid var(--danger)'
+                                : isTapSource 
+                                  ? '2px solid #eab308' 
+                                  : (isDragTarget ? '2px dashed #16a34a' : (isAdminMoveMode && isYellow ? '2px dashed #f59e0b' : (isYellow ? '1px solid #eab308' : '1px solid var(--border)'))),
+                              borderRadius: 'var(--radius-md)',
+                              padding: '16px',
+                              textAlign: 'center',
+                              cursor: isAdminMoveMode ? (isYellow ? 'grab' : (adminTapSourceTable ? 'pointer' : 'default')) : 'pointer',
+                              position: 'relative',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              justifyContent: 'space-between',
+                              height: '125px',
+                              boxShadow: selectedOrderIds.includes(activeOrder?.id)
+                                ? '0 0 0 3px rgba(190, 18, 60, 0.25)'
+                                : (isYellow || isTapSource) ? '0 4px 14px rgba(234, 179, 8, 0.2)' : 'none',
+                              transition: 'all 0.2s ease'
+                            }}
+                          >
+                            {activeOrder && (isBatchCancelMode || selectedOrderIds.includes(activeOrder.id)) && (
+                              <div
+                                style={{
+                                  position: 'absolute',
+                                  top: '6px',
+                                  right: '6px',
+                                  zIndex: 10,
+                                  background: 'rgba(255,255,255,0.95)',
+                                  borderRadius: '4px',
+                                  padding: '2px',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleSelectOrder(activeOrder.id, e);
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={selectedOrderIds.includes(activeOrder.id)}
+                                  onChange={(e) => toggleSelectOrder(activeOrder.id, e)}
+                                  onClick={(e) => e.stopPropagation()}
+                                  style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--danger)' }}
+                                />
+                              </div>
+                            )}
+
+                            <div style={{ fontWeight: '800', fontSize: '1.25rem', color: '#1f2937' }}>
+                              {tName}
+                            </div>
+
+                            {isYellow ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
+                                <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                                  ₹{activeOrder.total_amount}
+                                </span>
+                                <span style={{ fontSize: '0.7rem', color: '#6b7280', fontWeight: '700', letterSpacing: '0.02em' }}>
+                                  Token #{activeOrder.token_number}
+                                </span>
+                                <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
+                                  🕒 {getElapsedMinutes(activeOrder.created_at)}
+                                </span>
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '8px' }}>
+                                Available
+                              </div>
+                            )}
+
+                            {isYellow && (
+                              <div
+                                style={{
+                                  display: 'grid',
+                                  gridTemplateColumns: '1fr 1fr 1fr',
+                                  gap: '6px',
+                                  marginTop: '8px',
+                                  borderTop: '1px solid rgba(0,0,0,0.08)',
+                                  paddingTop: '8px'
+                                }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div
+                                  onClick={() => setEyePreviewOrder(activeOrder)}
+                                  style={{
+                                    background: '#e0f2fe',
+                                    color: '#0369a1',
+                                    borderRadius: '6px',
+                                    padding: '6px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer'
+                                  }}
+                                  title="Preview items"
+                                >
+                                  <Eye size={20} />
+                                </div>
+                                <div
+                                  onClick={() => printKOTForOrder(activeOrder)}
+                                  style={{
+                                    background: '#fef3c7',
+                                    color: '#d97706',
+                                    borderRadius: '6px',
+                                    padding: '6px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer'
+                                  }}
+                                  title="Print KOT"
+                                >
+                                  <Printer size={20} />
+                                </div>
+                                <div
+                                  onClick={() => setDirectCheckoutOrder(activeOrder)}
+                                  style={{
+                                    background: '#dcfce7',
+                                    color: '#15803d',
+                                    borderRadius: '6px',
+                                    padding: '6px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer'
+                                  }}
+                                  title="Checkout Table"
+                                >
+                                  <Printer size={20} />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* PARCEL SECTION */}
+            <div style={{ marginBottom: '32px' }}>
+              <h3 style={{ borderBottom: '2px solid var(--border)', paddingBottom: '6px', marginBottom: '16px', color: 'var(--accent)', textTransform: 'uppercase', letterSpacing: '0.5px', fontSize: '1.1rem' }}>
+                PARCEL
+              </h3>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
+                {/* + Box to add new parcel */}
+                <div
+                  onClick={() => {
+                    setPosCart([]);
+                    setTableSuffix('');
+                    setSelectedTable('Parcel');
+                    setSelectedSection('Parcel');
+                    setActiveOrderTable('Parcel');
+                    setActiveOrderSection('Parcel');
+                    setActiveParcelId('new');
+                    setSelectedOngoingOrder(null);
+                    setOriginalOrderItems([]);
+                    setPosSearch('');
+                  }}
+                  className="dashboard-table-card"
+                  style={{
+                    background: 'var(--bg-panel)',
+                    border: '2px dashed var(--primary)',
+                    borderRadius: 'var(--radius-md)',
+                    padding: '16px',
+                    textAlign: 'center',
+                    cursor: 'pointer',
+                    position: 'relative',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'center',
+                    alignItems: 'center',
+                    height: '125px',
+                    transition: 'all 0.2s ease',
+                    gap: '8px'
+                  }}
+                >
+                  <Plus size={32} style={{ color: 'var(--primary)' }} />
+                  <div style={{ fontWeight: '700', fontSize: '0.95rem', color: 'var(--primary)' }}>
+                    New Parcel
+                  </div>
+                </div>
+
+                {/* Existing active parcels */}
+                {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').map(order => {
+                  return (
+                    <div
+                      key={order.id}
+                      onClick={() => {
+                        setSelectedOngoingOrder(order);
+                        setOriginalOrderItems(order.order_items || []);
+                        const mapped = (order.order_items || []).map(item => {
+                          const prod = products.find(p => p.id === item.product_id) || {
+                            id: item.product_id,
+                            name: item.product_name,
+                            rate_full: item.rate,
+                            rate_half: null,
+                            print_kot: true
+                          };
+                          return {
+                            product: prod,
+                            variant: item.variant,
+                            quantity: item.quantity,
+                            rate: item.rate,
+                            subtotal: item.subtotal
+                          };
+                        });
+                        setPosCart(mapped);
+                        setTableSuffix('');
+                        setSelectedTable('Parcel');
+                        setSelectedSection('Parcel');
+                        setActiveOrderTable('Parcel');
+                        setActiveOrderSection('Parcel');
+                        setActiveParcelId(order.id);
+                        setPosSearch('');
+                      }}
+                      className="dashboard-table-card"
+                      style={{
+                        background: '#fef08a',
+                        border: selectedOrderIds.includes(order.id) ? '2px solid var(--danger)' : '1px solid #eab308',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '16px',
+                        textAlign: 'center',
+                        cursor: 'pointer',
+                        position: 'relative',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        height: '125px',
+                        boxShadow: selectedOrderIds.includes(order.id) ? '0 0 0 3px rgba(190, 18, 60, 0.25)' : '0 4px 14px rgba(234, 179, 8, 0.15)',
+                        transition: 'all 0.2s ease'
+                      }}
+                    >
+                      {(isBatchCancelMode || selectedOrderIds.includes(order.id)) && (
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: '6px',
+                            right: '6px',
+                            zIndex: 10,
+                            background: 'rgba(255,255,255,0.95)',
+                            borderRadius: '4px',
+                            padding: '2px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelectOrder(order.id, e);
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={selectedOrderIds.includes(order.id)}
+                            onChange={(e) => toggleSelectOrder(order.id, e)}
+                            onClick={(e) => e.stopPropagation()}
+                            style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--danger)' }}
+                          />
+                        </div>
+                      )}
+
+                      <div style={{ fontWeight: '800', fontSize: '1.15rem', color: '#1f2937' }}>
+                        Parcel #{order.token_number}
+                      </div>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
+                        <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                          ₹{order.total_amount}
+                        </span>
+                        <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
+                          🕒 {getElapsedMinutes(order.created_at)}
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1fr 1fr 1fr',
+                          gap: '6px',
+                          marginTop: '8px',
+                          borderTop: '1px solid rgba(0,0,0,0.08)',
+                          paddingTop: '8px'
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div
+                          onClick={() => setEyePreviewOrder(order)}
+                          style={{
+                            background: '#e0f2fe',
+                            color: '#0369a1',
+                            borderRadius: '6px',
+                            padding: '6px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer'
+                          }}
+                          title="Preview items"
+                        >
+                          <Eye size={20} />
+                        </div>
+                        <div
+                          onClick={() => printKOTForOrder(order)}
+                          style={{
+                            background: '#fef3c7',
+                            color: '#d97706',
+                            borderRadius: '6px',
+                            padding: '6px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer'
+                          }}
+                          title="Print KOT"
+                        >
+                          <Printer size={20} />
+                        </div>
+                        <div
+                          onClick={() => setDirectCheckoutOrder(order)}
+                          style={{
+                            background: '#dcfce7',
+                            color: '#15803d',
+                            borderRadius: '6px',
+                            padding: '6px',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            cursor: 'pointer'
+                          }}
+                          title="Checkout Parcel"
+                        >
+                          <Printer size={20} />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- BILLING (POS) TARIFF (ORDERING WORKSPACE) -------------------- */}
+        {activeTab === 'billing' && activeOrderTable !== null && (
+          <div className="modal-backdrop" style={{ zIndex: 1050, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div className="modal-content" style={{ width: '92%', height: '95%', maxWidth: '92%', maxHeight: '95%', display: 'flex', flexDirection: 'column', padding: 0, overflow: 'hidden' }}>
+              <div className="modal-header" style={{ flexShrink: 0, padding: '12px 24px', borderBottom: '1px solid var(--border)' }}>
+                <h3 className="modal-title">
+                  {activeOrderTable === 'Parcel'
+                    ? `Ordering: Parcel ${activeParcelId === 'new' ? 'New' : (selectedOngoingOrder?.token_number ? '#' + selectedOngoingOrder.token_number : '')}`
+                    : `Ordering: Table ${activeOrderTable}${tableSuffix} (${activeOrderSection})`}
+                </h3>
+                <button className="modal-close" onClick={() => {
+                  clearPOSCart();
+                  setActiveOrderTable(null);
+                  setSelectedOngoingOrder(null);
+                  setPosSearch('');
+                }}>✕</button>
+              </div>
+              <div className="modal-body" style={{ flex: 1, padding: '20px', overflow: 'hidden', minHeight: 0 }}>
+                <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
+                  <div className="pos-menu-column">
+                    {/* Search Menu Panel */}
+                    <div className="search-bar-container">
+                      <div className="search-input-wrapper">
+                        <Search className="search-input-icon" size={16} />
+                        <input
+                          ref={posSearchInputRef}
+                          type="text"
+                          className="input-field search-input"
+                          placeholder="Scan product Serial Number or type name..."
+                          value={posSearch}
+                          onChange={handlePOSBarcodeSearch}
+                          onKeyDown={handlePOSInputKeyDown}
+                          autoFocus
+                        />
+                      </div>
+                    </div>
+
+                    {/* Products list grid */}
+                    <div className="products-scroll-grid">
+                      {products.filter(p => matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                        <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
+                          <div className="product-fast-card-header">
+                            <span className="product-fast-serial">#{p.serial_number}</span>
+                            <span className="product-fast-name">{p.name}</span>
+                          </div>
+                          <div className="product-partitions-container">
+                            <div
+                              className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
+                              onClick={() => {
+                                addToPOSCart(p, 'Full');
+                                triggerClickFeedback(p.id, 'Full');
+                              }}
+                              style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
+                            >
+                              {p.rate_half && <span className="partition-label">Full</span>}
+                              <span className="partition-price">₹{p.rate_full}</span>
+                            </div>
+                            {p.rate_half ? (
+                              <div
+                                className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                                onClick={() => {
+                                  addToPOSCart(p, 'Half');
+                                  triggerClickFeedback(p.id, 'Half');
+                                }}
+                              >
+                                <span className="partition-label">Half</span>
+                                <span className="partition-price">₹{p.rate_half}</span>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Pending Waiter Approval Tickets */}
+                    {pendingOrders.length > 0 && (
+                      <div style={{ background: 'var(--bg-panel)', padding: '16px', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)', marginTop: '20px' }}>
+                        <h3 style={{ fontSize: '1rem', marginBottom: '10px', color: 'var(--warning)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <AlertTriangle size={18} /> Waiter Order Requests Pending ({pendingOrders.length})
+                        </h3>
+                        <div style={{ display: 'flex', gap: '10px', overflowX: 'auto', paddingBottom: '6px' }}>
+                          {pendingOrders.map(order => (
+                            <div
+                              key={order.id}
+                              className="incoming-order-alert"
+                              style={{
+                                background: 'var(--bg-card)',
+                                border: '1px solid var(--border)',
+                                padding: '10px 14px',
+                                borderRadius: 'var(--radius-md)',
+                                cursor: 'pointer',
+                                minWidth: '200px'
+                              }}
+                              onClick={() => setIncomingOrderModal(order)}
+                            >
+                              <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>Table {order.table_number} ({order.section})</div>
+                              <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Waiter: {order.waiter_name}</div>
+                              <div style={{ fontSize: '0.85rem', color: 'var(--accent)', fontWeight: 600, marginTop: '4px' }}>₹{order.total_amount}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right side cart billing editor */}
+                  <div className="pos-cart-column">
+                    <div className="cart-header" style={{ paddingBottom: '6px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', margin: '0 0 4px 0' }}>
+                        <h3 style={{ margin: 0, fontSize: '1.15rem', color: 'var(--accent)', fontWeight: '700' }}>
+                          {activeOrderTable === 'Parcel'
+                            ? `Ordering: Parcel ${activeParcelId === 'new' ? 'New' : (selectedOngoingOrder?.token_number ? '#' + selectedOngoingOrder.token_number : '')}`
+                            : `Ordering: Table ${activeOrderTable}${tableSuffix} (${activeOrderSection})`}
+                        </h3>
+                        {selectedOngoingOrder?.token_number && activeOrderTable !== 'Parcel' && (
+                          <span style={{ background: 'var(--accent-light)', color: 'var(--accent)', fontWeight: '800', fontSize: '0.85rem', padding: '2px 10px', borderRadius: '20px', border: '1px solid var(--accent)', letterSpacing: '0.03em' }}>
+                            Token #{selectedOngoingOrder.token_number}
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                        <div style={{ flex: 1 }}>
+                          <label className="form-label" style={{ fontSize: '0.75rem' }}>Suffix</label>
+                          <select
+                            className="input-field"
+                            value={tableSuffix}
+                            onChange={e => setTableSuffix(e.target.value)}
+                            style={{ padding: '6px 10px', fontSize: '0.9rem' }}
+                          >
+                            <option value="">None</option>
+                            <option value="A">A</option>
+                            <option value="B">B</option>
+                            <option value="C">C</option>
+                            <option value="D">D</option>
+                          </select>
+                        </div>
+                        <div style={{ flex: 2 }}>
+                          <label className="form-label" style={{ fontSize: '0.75rem' }}>Attending Waiter</label>
+                          <select
+                            className="input-field"
+                            value={selectedWaiterId}
+                            onChange={e => setSelectedWaiterId(e.target.value)}
+                            style={{ padding: '6px 10px', fontSize: '0.9rem' }}
+                          >
+                            <option value="">Self Service</option>
+                            {waiterList.map(w => (
+                              <option key={w.id} value={w.id}>{w.name}</option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Cart items listing */}
+                    <div style={{ display: 'flex', flexDirection: 'column', flexGrow: 1, minHeight: 0, overflow: 'hidden' }}>
+                      <div className="cart-scroll-items">
+                        {posCart.length === 0 ? (
+                          <div style={{ textAlign: 'center', color: 'var(--text-muted)', marginTop: '40px' }}>
+                            Cart is empty. Click menu products or enter serial keys.
+                          </div>
+                        ) : (
+                          posCart.map((item, index) => (
+                            <div key={index} className="cart-item-row">
+                              <div className="cart-item-info">
+                                <span className="cart-item-name">{item.product.name}</span>
+                                <div className="cart-item-subtext">
+                                  {item.product.rate_half ? (
+                                    <>
+                                      <span>{item.variant}</span>
+                                      <span>•</span>
+                                    </>
+                                  ) : null}
+                                  <span>₹{item.rate} each</span>
+                                </div>
+                              </div>
+                              <div className="cart-item-actions">
+                                <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, -1)}>-</button>
+                                <span style={{ minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
+                                <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, 1)}>+</button>
+                                <Trash2 size={14} style={{ color: 'var(--danger)', cursor: 'pointer', marginLeft: '10px' }} onClick={() => adjustPOSQty(index, -item.quantity)} />
+                              </div>
+                              <div className="cart-item-price">₹{item.subtotal}</div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      <div className="cart-footer">
+                        <div className="cart-totals-row">
+                          <span>Grand Total:</span>
+                          <span className="cart-total-value">₹{cartTotal}</span>
+                        </div>
+
+                        <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                          <button className="btn btn-secondary btn-sm" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
+                            Add Table
+                          </button>
+                          <button className="btn btn-warning btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0} style={{ color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }}>
+                            Add & Print KOT
+                          </button>
+
+                          {activeOrderTable === 'Parcel' ? (
+                            <>
+                              {selectedOngoingOrder && (
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={triggerKOTPrint}
+                                  style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
+                                >
+                                  KOT Reprint
+                                </button>
+                              )}
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={handleParcelCheckoutAction}
+                                disabled={posCart.length === 0}
+                                style={{ background: 'var(--accent)', border: 'none', padding: '8px 12px', gridColumn: selectedOngoingOrder ? '' : 'span 2' }}
+                              >
+                                Bill Out
+                              </button>
+                              {selectedOngoingOrder && (
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={cancelOngoingOrder}
+                                  style={{ background: 'var(--danger-light)', color: 'var(--danger)', border: '1px solid var(--danger-light)', padding: '8px 12px', gridColumn: 'span 2' }}
+                                >
+                                  Cancel Order
+                                </button>
+                              )}
+                            </>
+                          ) : (
+                            <>
+                              {selectedOngoingOrder && (
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={triggerKOTPrint}
+                                  style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
+                                >
+                                  KOT Reprint
+                                </button>
+                              )}
+                              <button
+                                className="btn btn-primary btn-sm"
+                                onClick={handleTableCheckoutAction}
+                                disabled={posCart.length === 0 && !selectedOngoingOrder}
+                                style={{ background: 'var(--accent)', border: 'none', padding: '8px 12px', gridColumn: selectedOngoingOrder ? '' : 'span 2' }}
+                              >
+                                Bill Out
+                              </button>
+                              {selectedOngoingOrder && (
+                                <button
+                                  className="btn btn-sm"
+                                  onClick={cancelOngoingOrder}
+                                  style={{ background: 'var(--danger-light)', color: 'var(--danger)', border: '1px solid var(--danger-light)', padding: '8px 12px', gridColumn: 'span 2' }}
+                                >
+                                  Cancel Order
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Overnight Auto-Reset & Lingering Orders */}
+                <div className="settings-box" style={{ gridColumn: '1 / -1' }}>
+                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent)' }}>
+                    <RotateCcw size={20} />
+                    <span>Automatic Overnight Order Reset</span>
+                  </h3>
+                  <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginTop: '6px', marginBottom: '16px' }}>
+                    Automatically cancel uncompleted dine-in and parcel orders from previous days on opening, so tables and parcels start clean and fresh every new business day.
+                  </p>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg-card)', padding: '16px 20px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                      <input
+                        type="checkbox"
+                        id="auto-reset-orders-toggle"
+                        checked={autoResetOrders}
+                        onChange={async (e) => {
+                          const val = e.target.checked;
+                          setAutoResetOrders(val);
+                          try {
+                            await supabase.from('settings').update({ auto_reset_orders: val }).eq('id', 1);
+                            triggerNetworkAlert('success', `Auto-reset on day change ${val ? 'Enabled' : 'Disabled'}`);
+                          } catch (err) {
+                            console.error("Error updating auto-reset setting:", err);
+                          }
+                        }}
+                        style={{ width: '20px', height: '20px', cursor: 'pointer', accentColor: 'var(--accent)' }}
+                      />
+                      <label htmlFor="auto-reset-orders-toggle" style={{ cursor: 'pointer', fontWeight: '600', fontSize: '0.95rem' }}>
+                        Auto-Reset Lingering Orders on Next Day
+                      </label>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => checkAndAutoResetPreviousDayOrders(true)}
+                        disabled={isAutoResetting}
+                        style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '600' }}
+                      >
+                        <RotateCcw size={14} className={isAutoResetting ? 'spin-icon' : ''} />
+                        {isAutoResetting ? 'Checking & Resetting...' : 'Reset Lingering Orders Now'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
+                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="e.g. Raju"
+                        value={newWaiterForm.name}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="9876543210"
+                        value={newWaiterForm.mobile}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="1234"
+                        value={newWaiterForm.passkey}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn btn-primary">Add</button>
+                  </form>
+                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
+                    {waiterList.map(w => (
+                      <span key={w.id} className="settings-tag">
+                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
+                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Receipt Branding & Local Backups</h3>
+                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Restaurant Name (printed on bill)"
+                      value={restaurantProfile.restaurant_name}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="Phone Number"
+                        value={restaurantProfile.restaurant_phone}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="GSTIN (Optional)"
+                        value={restaurantProfile.restaurant_gstin}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Address"
+                      value={restaurantProfile.restaurant_address}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Thermal Bill Footer Message"
+                      value={restaurantProfile.receipt_footer}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
+                    />
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- ONGOING TABLES DASHBOARD (COMPLETED ORDERS) -------------------- */}
+        {activeTab === 'ongoing' && (() => {
+          const completedOrdersList = [...ongoingOrders.filter(o => o.status === 'completed')]
+            .sort((a, b) => Number(b.token_number) - Number(a.token_number));
+          const selectedInCompleted = completedOrdersList.filter(o => selectedOrderIds.includes(o.id));
+          const allCompletedSelected = completedOrdersList.length > 0 && completedOrdersList.every(o => selectedOrderIds.includes(o.id));
+
+          return (
+            <div>
+              {/* Quick switcher tabs header */}
+              <div className="quick-nav-header" style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                background: 'var(--bg-panel)',
+                padding: '12px 20px',
+                borderRadius: 'var(--radius-lg)',
+                border: '1px solid var(--border)',
+                marginBottom: '24px',
+                boxShadow: 'var(--shadow-sm)'
+              }}>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('billing')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--border)',
+                      background: 'transparent',
+                      color: 'var(--text-main)',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <ShoppingBag size={16} />
+                    <span>Billing Dashboard</span>
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('parcel')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--border)',
+                      background: 'transparent',
+                      color: 'var(--text-main)',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <Package size={16} />
+                    <span>Parcel Orders</span>
+                    {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length > 0 && (
+                      <span style={{
+                        background: 'var(--danger, #ef4444)',
+                        color: '#ffffff',
+                        borderRadius: '10px',
+                        padding: '2px 6px',
+                        fontSize: '0.7rem',
+                        fontWeight: 'bold',
+                        minWidth: '18px',
+                        textAlign: 'center',
+                        lineHeight: '1',
+                        marginLeft: '4px'
+                      }}>
+                        {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('ongoing')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--primary)',
+                      background: 'var(--primary)',
+                      color: '#ffffff',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer',
+                      boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
+                    }}
+                  >
+                    <Layers size={16} />
+                    <span>Completed Orders</span>
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  {selectedInCompleted.length > 0 && (
+                    <>
+                      <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--danger)', background: 'var(--danger-light)', padding: '4px 10px', borderRadius: '12px' }}>
+                        {selectedInCompleted.length} Selected
+                      </span>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => promptBulkCancelForList(completedOrdersList)}
+                        style={{ background: 'var(--danger)', color: '#fff', border: 'none', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '700', padding: '6px 12px' }}
+                      >
+                        <Trash2 size={14} /> Cancel Selected ({selectedInCompleted.length})
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={clearOrderSelection}
+                        style={{ fontSize: '0.8rem' }}
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+                  <button className="btn btn-secondary btn-sm" onClick={fetchOngoingOrders} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <RefreshCw size={14} /> Refresh List
+                  </button>
+                </div>
+              </div>
+
+              {completedOrdersList.length === 0 ? (
+                <div style={{ background: 'var(--bg-panel)', padding: '40px', borderRadius: 'var(--radius-lg)', textAlign: 'center', border: '1px solid var(--border)', color: 'var(--text-muted)' }}>
+                  No completed orders logged yet today.
+                </div>
+              ) : (
+                <div className="table-container">
+                  <table className="app-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: '40px', textAlign: 'center' }}>
+                          <input
+                            type="checkbox"
+                            checked={allCompletedSelected}
+                            onChange={() => selectAllInList(completedOrdersList)}
+                            style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: 'var(--danger)' }}
+                            title={allCompletedSelected ? "Deselect All" : "Select All"}
+                          />
+                        </th>
+                        <th>Token #</th>
+                        <th>Order Type</th>
+                        <th>Section</th>
+                        <th>Total Amt</th>
+                        <th>Payment</th>
+                        <th>Waiter</th>
+                        <th>Time Completed</th>
+                        <th style={{ textAlign: 'right' }}>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {completedOrdersList.map(order => {
+                        const completedTime = order.completed_time
+                          ? order.completed_time
+                          : order.created_at
+                            ? new Date(order.created_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true })
+                            : '';
+                        const isParcel = order.table_number === 'Parcel';
+                        const isSelected = selectedOrderIds.includes(order.id);
+
+                        return (
+                          <tr key={order.id} style={isSelected ? { background: 'var(--danger-light, rgba(190, 18, 60, 0.06))' } : {}}>
+                            <td style={{ textAlign: 'center' }}>
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={(e) => toggleSelectOrder(order.id, e)}
+                                style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: 'var(--danger)' }}
+                              />
+                            </td>
+                            <td style={{ fontWeight: '700' }}>#{order.token_number}</td>
+                            <td>
+                              <span className={`badge ${isParcel ? 'badge-warning' : 'badge-success'}`}>
+                                {isParcel ? 'Parcel' : 'Table ' + order.table_number}
+                              </span>
+                            </td>
+                            <td>{order.section}</td>
+                            <td style={{ fontWeight: '700', color: 'var(--accent)' }}>₹{order.total_amount}</td>
+                            <td>{order.payment_method}</td>
+                            <td>{order.waiter_name}</td>
+                            <td>{completedTime}</td>
+                            <td style={{ textAlign: 'right', display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                              <button
+                                className="btn btn-secondary btn-xs"
+                                onClick={() => setEyePreviewOrder(order)}
+                                style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                                title="View Items"
+                              >
+                                <Eye size={12} /> View
+                              </button>
+                              <button
+                                className="btn btn-primary btn-xs"
+                                onClick={() => triggerReceiptPrint(order, order.order_items || [])}
+                                style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                              >
+                                <Printer size={12} /> Bill
+                              </button>
+                              <button
+                                className="btn btn-secondary btn-xs"
+                                onClick={() => triggerKOTReprint(order)}
+                                style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                              >
+                                <Printer size={12} /> KOT
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* -------------------- PARCEL ORDERS TAB -------------------- */}
+        {activeTab === 'parcel' && activeParcelId === null && (() => {
+          const activeParcelsList = ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel');
+          const selectedInActiveParcels = activeParcelsList.filter(o => selectedOrderIds.includes(o.id));
+          const allActiveParcelsSelected = activeParcelsList.length > 0 && activeParcelsList.every(o => selectedOrderIds.includes(o.id));
+
+          const completedParcelsList = ongoingOrders.filter(o => o.status === 'completed' && o.table_number === 'Parcel');
+          const selectedInCompletedParcels = completedParcelsList.filter(o => selectedOrderIds.includes(o.id));
+          const allCompletedParcelsSelected = completedParcelsList.length > 0 && completedParcelsList.every(o => selectedOrderIds.includes(o.id));
+
+          return (
+            <div style={{ padding: '20px' }}>
+              {/* Quick switcher tabs header */}
+              <div className="quick-nav-header" style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                background: 'var(--bg-panel)',
+                padding: '12px 20px',
+                borderRadius: 'var(--radius-lg)',
+                border: '1px solid var(--border)',
+                marginBottom: '24px',
+                boxShadow: 'var(--shadow-sm)'
+              }}>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('billing')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--border)',
+                      background: 'transparent',
+                      color: 'var(--text-main)',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <ShoppingBag size={16} />
+                    <span>Billing Dashboard</span>
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('parcel')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--primary)',
+                      background: 'var(--primary)',
+                      color: '#ffffff',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer',
+                      boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
+                    }}
+                  >
+                    <Package size={16} />
+                    <span>Parcel Orders</span>
+                    {activeParcelsList.length > 0 && (
+                      <span style={{
+                        background: '#ffffff',
+                        color: 'var(--primary)',
+                        borderRadius: '10px',
+                        padding: '2px 6px',
+                        fontSize: '0.7rem',
+                        fontWeight: 'bold',
+                        minWidth: '18px',
+                        textAlign: 'center',
+                        lineHeight: '1',
+                        marginLeft: '4px'
+                      }}>
+                        {activeParcelsList.length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => handleTabSwitchProtected('ongoing')}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 16px',
+                      borderRadius: 'var(--radius-md)',
+                      border: '1px solid var(--border)',
+                      background: 'transparent',
+                      color: 'var(--text-main)',
+                      fontWeight: '600',
+                      fontSize: '0.875rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <Layers size={16} />
+                    <span>Completed Orders</span>
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                  {parcelActiveTab === 'active' && activeParcelsList.length > 0 && (
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => selectAllInList(activeParcelsList)}
+                      style={{ fontSize: '0.8rem', fontWeight: '600' }}
+                    >
+                      {allActiveParcelsSelected ? 'Deselect All' : `Select All (${activeParcelsList.length})`}
+                    </button>
+                  )}
+
+                  {parcelActiveTab === 'active' && selectedInActiveParcels.length > 0 && (
+                    <>
+                      <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--danger)', background: 'var(--danger-light)', padding: '4px 10px', borderRadius: '12px' }}>
+                        {selectedInActiveParcels.length} Selected
+                      </span>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => promptBulkCancelForList(activeParcelsList)}
+                        style={{ background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px' }}
+                      >
+                        <Trash2 size={14} /> Cancel Selected ({selectedInActiveParcels.length})
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={clearOrderSelection}
+                        style={{ fontSize: '0.8rem' }}
+                      >
+                        Clear
+                      </button>
+                    </>
+                  )}
+
+                  {parcelActiveTab === 'active' && (
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setPosCart([]);
+                        setTableSuffix('');
+                        setSelectedTable('Parcel');
+                        setSelectedSection('Parcel');
+                        setActiveOrderTable('Parcel');
+                        setActiveOrderSection('Parcel');
+                        setActiveParcelId('new');
+                        setSelectedOngoingOrder(null);
+                        setOriginalOrderItems([]);
+                        setPosSearch('');
+                      }}
+                      style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                    >
+                      <Plus size={16} /> + New Parcel
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Sub-selector row for active/completed parcels */}
+              <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
+                <button
+                  className={`btn ${parcelActiveTab === 'active' ? 'btn-primary' : 'btn-secondary'} btn-sm`}
+                  onClick={() => setParcelActiveTab('active')}
+                >
+                  Active Parcels ({activeParcelsList.length})
+                </button>
+                <button
+                  className={`btn ${parcelActiveTab === 'completed' ? 'btn-primary' : 'btn-secondary'} btn-sm`}
+                  onClick={() => setParcelActiveTab('completed')}
+                >
+                  Completed Parcels ({completedParcelsList.length})
+                </button>
+              </div>
+
+              {parcelActiveTab === 'active' ? (
+                <div>
+                  {activeParcelsList.length === 0 ? (
+                    <div style={{ background: 'var(--bg-panel)', padding: '40px', borderRadius: 'var(--radius-lg)', textAlign: 'center', border: '1px solid var(--border)', color: 'var(--text-muted)' }}>
+                      No active parcels right now. Click "+ New Parcel" to start one.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '16px' }}>
+                      {activeParcelsList.map(order => {
+                        const isSelected = selectedOrderIds.includes(order.id);
+                        return (
+                          <div
+                            key={order.id}
+                            className="dashboard-table-card"
+                            onClick={() => {
+                              setSelectedOngoingOrder(order);
+                              setOriginalOrderItems(order.order_items || []);
+                              const mapped = (order.order_items || []).map(item => {
+                                const prod = products.find(p => p.id === item.product_id) || {
+                                  id: item.product_id,
+                                  name: item.product_name,
+                                  rate_full: item.rate,
+                                  rate_half: null,
+                                  print_kot: true
+                                };
+                                return {
+                                  product: prod,
+                                  variant: item.variant,
+                                  quantity: item.quantity,
+                                  rate: item.rate,
+                                  subtotal: item.subtotal
+                                };
+                              });
+                              setPosCart(mapped);
+                              setTableSuffix('');
+                              setSelectedTable('Parcel');
+                              setSelectedSection('Parcel');
+                              setActiveOrderTable('Parcel');
+                              setActiveOrderSection('Parcel');
+                              setActiveParcelId(order.id);
+                              setPosSearch('');
+                            }}
+                            style={{
+                              background: '#fef08a',
+                              border: isSelected ? '2px solid var(--danger)' : '1px solid #eab308',
+                              borderRadius: 'var(--radius-md)',
+                              padding: '16px',
+                              textAlign: 'center',
+                              cursor: 'pointer',
+                              position: 'relative',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              justifyContent: 'space-between',
+                              height: '125px',
+                              boxShadow: isSelected ? '0 0 0 3px rgba(190, 18, 60, 0.25)' : '0 4px 14px rgba(234, 179, 8, 0.15)',
+                              transition: 'all 0.2s ease'
+                            }}
+                          >
+                            <div
+                              style={{
+                                position: 'absolute',
+                                top: '6px',
+                                right: '6px',
+                                zIndex: 10,
+                                background: 'rgba(255,255,255,0.95)',
+                                borderRadius: '4px',
+                                padding: '2px',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleSelectOrder(order.id, e);
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={(e) => toggleSelectOrder(order.id, e)}
+                                onClick={(e) => e.stopPropagation()}
+                                style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--danger)' }}
+                              />
+                            </div>
+
+                            <div style={{ fontWeight: '800', fontSize: '1.15rem', color: '#1f2937' }}>
+                              Parcel #{order.token_number}
+                            </div>
+
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
+                              <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                                ₹{order.total_amount}
+                              </span>
+                              <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
+                                🕒 {getElapsedMinutes(order.created_at)}
+                              </span>
+                            </div>
+
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'center',
+                                gap: '16px',
+                                borderTop: '1px solid rgba(0,0,0,0.06)',
+                                paddingTop: '6px',
+                                marginTop: '6px'
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <Eye
+                                size={16}
+                                style={{ color: '#4b5563', cursor: 'pointer' }}
+                                title="Preview items"
+                                onClick={() => setEyePreviewOrder(order)}
+                              />
+                              <Printer
+                                size={16}
+                                style={{ color: '#d97706', cursor: 'pointer' }}
+                                title="Print KOT"
+                                onClick={() => printKOTForOrder(order)}
+                              />
+                              <Printer
+                                size={16}
+                                style={{ color: 'var(--accent)', cursor: 'pointer' }}
+                                title="Checkout Parcel"
+                                onClick={() => setDirectCheckoutOrder(order)}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  {selectedInCompletedParcels.length > 0 && (
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '16px' }}>
+                      <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--danger)', background: 'var(--danger-light)', padding: '4px 10px', borderRadius: '12px' }}>
+                        {selectedInCompletedParcels.length} Selected
+                      </span>
+                      <button
+                        className="btn btn-sm"
+                        onClick={() => promptBulkCancelForList(completedParcelsList)}
+                        style={{ background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px' }}
+                      >
+                        <Trash2 size={14} /> Cancel Selected ({selectedInCompletedParcels.length})
+                      </button>
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={clearOrderSelection}
+                        style={{ fontSize: '0.8rem' }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
+
+                  {completedParcelsList.length === 0 ? (
+                    <div style={{ background: 'var(--bg-panel)', padding: '40px', borderRadius: 'var(--radius-lg)', textAlign: 'center', border: '1px solid var(--border)', color: 'var(--text-muted)' }}>
+                      No completed parcels logged today.
+                    </div>
+                  ) : (
+                    <div className="table-container">
+                      <table className="app-table">
+                        <thead>
+                          <tr>
+                            <th style={{ width: '40px', textAlign: 'center' }}>
+                              <input
+                                type="checkbox"
+                                checked={allCompletedParcelsSelected}
+                                onChange={() => selectAllInList(completedParcelsList)}
+                                style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: 'var(--danger)' }}
+                                title={allCompletedParcelsSelected ? "Deselect All" : "Select All"}
+                              />
+                            </th>
+                            <th>Parcel #</th>
+                            <th>Total Amt</th>
+                            <th>Payment</th>
+                            <th>Waiter</th>
+                            <th>Time Completed</th>
+                            <th style={{ textAlign: 'right' }}>Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {completedParcelsList.map(order => {
+                            const completedTime = order.created_at
+                              ? new Date(order.created_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
+                              : '';
+                            const isSelected = selectedOrderIds.includes(order.id);
+
+                            return (
+                              <tr key={order.id} style={isSelected ? { background: 'var(--danger-light, rgba(190, 18, 60, 0.06))' } : {}}>
+                                <td style={{ textAlign: 'center' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={(e) => toggleSelectOrder(order.id, e)}
+                                    style={{ cursor: 'pointer', width: '16px', height: '16px', accentColor: 'var(--danger)' }}
+                                  />
+                                </td>
+                                <td style={{ fontWeight: '700' }}>Parcel #{order.token_number}</td>
+                                <td style={{ fontWeight: '700', color: 'var(--accent)' }}>₹{order.total_amount}</td>
+                                <td>{order.payment_method}</td>
+                                <td>{order.waiter_name}</td>
+                                <td>{completedTime}</td>
+                                <td style={{ textAlign: 'right', display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                                  <button
+                                    className="btn btn-secondary btn-xs"
+                                    onClick={() => setEyePreviewOrder(order)}
+                                    style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                                    title="View Items"
+                                  >
+                                    <Eye size={12} /> View
+                                  </button>
+                                  <button
+                                    className="btn btn-primary btn-xs"
+                                    onClick={() => triggerReceiptPrint(order, order.order_items || [])}
+                                    style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                                  >
+                                    <Printer size={12} /> Bill
+                                  </button>
+                                  <button
+                                    className="btn btn-secondary btn-xs"
+                                    onClick={() => triggerKOTReprint(order)}
+                                    style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
+                                  >
+                                    <Printer size={12} /> KOT
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* -------------------- PARCEL ORDERING WORKSPACE -------------------- */}
+        {activeTab === 'parcel' && activeParcelId !== null && (
+          <div className="pos-grid">
+            <div className="pos-menu-column">
+              {/* Search Menu Panel */}
+              <div className="search-bar-container">
+                <div className="search-input-wrapper">
+                  <Search className="search-input-icon" size={16} />
+                  <input
+                    ref={posSearchInputRef}
+                    type="text"
+                    className="input-field search-input"
+                    placeholder="Scan product Serial Number or type name..."
+                    value={posSearch}
+                    onChange={handlePOSBarcodeSearch}
+                    onKeyDown={handlePOSInputKeyDown}
+                    autoFocus
+                  />
+                </div>
+              </div>
+
+              {/* Products list grid */}
+              <div className="products-scroll-grid">
+                {products.filter(p => matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                  <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
+                    <div className="product-fast-card-header">
+                      <span className="product-fast-serial">#{p.serial_number}</span>
+                      <span className="product-fast-name">{p.name}</span>
+                    </div>
+                    <div className="product-partitions-container">
+                      <div
+                        className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
+                        onClick={() => {
+                          addToPOSCart(p, 'Full');
+                          triggerClickFeedback(p.id, 'Full');
+                        }}
+                        style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
+                      >
+                        {p.rate_half && <span className="partition-label">Full</span>}
+                        <span className="partition-price">₹{p.rate_full}</span>
+                      </div>
+                      {p.rate_half ? (
+                        <div
+                          className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                          onClick={() => {
+                            addToPOSCart(p, 'Half');
+                            triggerClickFeedback(p.id, 'Half');
+                          }}
+                        >
+                          <span className="partition-label">Half</span>
+                          <span className="partition-price">₹{p.rate_half}</span>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Right side cart billing editor */}
+            <div className="pos-cart-column">
+              <div className="cart-header">
+                <h3 style={{ margin: '0 0 10px 0', fontSize: '1.15rem', color: 'var(--accent)', fontWeight: '700' }}>
+                  Ordering: Parcel #{selectedOngoingOrder ? selectedOngoingOrder.token_number : 'New'}
+                </h3>
+
+                <div style={{ marginTop: '10px' }}>
+                  <label className="form-label" style={{ fontSize: '0.75rem' }}>Attending Waiter</label>
+                  <select
+                    className="input-field"
+                    value={selectedWaiterId}
+                    onChange={e => setSelectedWaiterId(e.target.value)}
+                    style={{ padding: '6px 10px', fontSize: '0.9rem' }}
+                  >
+                    <option value="">Self Service</option>
+                    {waiterList.map(w => (
+                      <option key={w.id} value={w.id}>{w.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Cart items listing */}
+              <div className="pos-cart-column" style={{ border: 'none', borderRadius: 0, flexGrow: 1 }}>
+                <div className="cart-scroll-items">
+                  {posCart.length === 0 ? (
+                    <div style={{ textAlign: 'center', color: 'var(--text-muted)', marginTop: '40px' }}>
+                      Cart is empty. Click menu products or enter serial keys.
+                    </div>
+                  ) : (
+                    posCart.map((item, index) => (
+                      <div key={index} className="cart-item-row">
+                        <div className="cart-item-info">
+                          <span className="cart-item-name">{item.product.name}</span>
+                          <div className="cart-item-subtext">
+                            {item.product.rate_half ? (
+                              <>
+                                <span>{item.variant}</span>
+                                <span>•</span>
+                              </>
+                            ) : null}
+                            <span>₹{item.rate} each</span>
+                          </div>
+                        </div>
+                        <div className="cart-item-actions">
+                          <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, -1)}>-</button>
+                          <span style={{ minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
+                          <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, 1)}>+</button>
+                          <Trash2 size={14} style={{ color: 'var(--danger)', cursor: 'pointer', marginLeft: '10px' }} onClick={() => adjustPOSQty(index, -item.quantity)} />
+                        </div>
+                        <div className="cart-item-price">₹{item.subtotal}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="cart-footer">
+                  <div className="cart-totals-row">
+                    <span>Grand Total:</span>
+                    <span className="cart-total-value">₹{cartTotal}</span>
+                  </div>
+
+                  <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                    <button className="btn btn-secondary" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
+                      Add Parcel
+                    </button>
+                    <button className="btn btn-warning" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0} style={{ color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }}>
+                      Add & Print KOT
+                    </button>
+                    {selectedOngoingOrder && (
+                      <button
+                        className="btn"
+                        onClick={triggerKOTPrint}
+                        style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
+                      >
+                        KOT Reprint
+                      </button>
+                    )}
+                    <button className="btn btn-primary" onClick={handleParcelCheckoutAction} disabled={posCart.length === 0} style={{ gridColumn: selectedOngoingOrder ? '' : 'span 2' }}>
+                      Bill (Checkout)
+                    </button>
+                    <button className="btn btn-secondary" onClick={() => {
+                      clearPOSCart();
+                      setActiveParcelId(null);
+                      setSelectedOngoingOrder(null);
+                    }} style={{ gridColumn: 'span 2' }}>
+                      Back to Parcels
+                    </button>
+                  </div>
+                </div>
+
+                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
+                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="e.g. Raju"
+                        value={newWaiterForm.name}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="9876543210"
+                        value={newWaiterForm.mobile}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="1234"
+                        value={newWaiterForm.passkey}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn btn-primary">Add</button>
+                  </form>
+                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
+                    {waiterList.map(w => (
+                      <span key={w.id} className="settings-tag">
+                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
+                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Receipt Branding & Local Backups</h3>
+                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Restaurant Name (printed on bill)"
+                      value={restaurantProfile.restaurant_name}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="Phone Number"
+                        value={restaurantProfile.restaurant_phone}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="GSTIN (Optional)"
+                        value={restaurantProfile.restaurant_gstin}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Address"
+                      value={restaurantProfile.restaurant_address}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Thermal Bill Footer Message"
+                      value={restaurantProfile.receipt_footer}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
+                    />
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- GROCERY INVENTORY -------------------- */}
+        {activeTab === 'grocery' && (
+          <div>
+            {/* Control Header Row */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '15px' }}>
+              {/* Category Pills on Left */}
+              <div className="filters-row" style={{ overflowX: 'auto', display: 'flex', gap: '8px', margin: 0 }}>
+                <button
+                  className={`filter-pill-btn ${selectedGroceryGroupTab === 'All' ? 'active' : ''}`}
+                  onClick={() => setSelectedGroceryGroupTab('All')}
+                >
+                  All Stocks
+                </button>
+                {groceryGroups.map(group => (
+                  <button
+                    key={group}
+                    className={`filter-pill-btn ${selectedGroceryGroupTab === group ? 'active' : ''}`}
+                    onClick={() => setSelectedGroceryGroupTab(group)}
+                  >
+                    {group}
+                  </button>
+                ))}
+              </div>
+
+              {/* Action Buttons on Right */}
+              <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                {/* PDF Low Stock Export Panel */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', background: 'var(--bg-panel)', padding: '6px 14px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)' }}>
+                  <span style={{ fontSize: '0.8rem', fontWeight: '600', color: 'var(--text-muted)' }}>Low Stock Export:</span>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.85rem', cursor: 'pointer', color: 'var(--text-main)', margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={pdfFilterRed}
+                      onChange={e => setPdfFilterRed(e.target.checked)}
+                      style={{ cursor: 'pointer' }}
+                    />
+                    Critical (Red)
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.85rem', cursor: 'pointer', color: 'var(--text-main)', margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={pdfFilterYellow}
+                      onChange={e => setPdfFilterYellow(e.target.checked)}
+                      style={{ cursor: 'pointer' }}
+                    />
+                    Low (Yellow)
+                  </label>
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    style={{ padding: '6px 10px', fontSize: '0.8rem', display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer' }}
+                    onClick={downloadLowStockPDF}
+                  >
+                    <Download size={14} /> Download PDF
+                  </button>
+                </div>
+
+                <button
+                  className="btn btn-primary"
+                  onClick={() => {
+                    setEditingGrocery(null);
+                    setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+                    setShowGroceryModal(true);
+                  }}
+                >
+                  + Add Grocery Item
+                </button>
+              </div>
+            </div>
+
+            {/* Raw Materials Inventory Table List */}
+            <div className="table-container">
+              <table className="app-table">
+                <thead>
+                  <tr>
+                    <th>Material</th>
+                    <th>Stock Level</th>
+                    <th>Alert Thresholds</th>
+                    <th>Add Stock</th>
+                    <th style={{ textAlign: 'right' }}>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredGrocery.map(item => {
+                    const col = getStatusColor(item);
+                    const rowStyle = col === 'red'
+                      ? { backgroundColor: 'rgba(239, 68, 68, 0.12)' }
+                      : col === 'yellow'
+                        ? { backgroundColor: 'rgba(245, 158, 11, 0.12)' }
+                        : {};
+                    return (
+                      <tr key={item.id} style={rowStyle}>
+                        <td style={{ fontWeight: 600 }}>
+                          {item.item_name}
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', display: 'block', fontWeight: 400 }}>
+                            {item.grocery_group || 'Grocery'}
+                          </span>
+                        </td>
+                        <td style={{ fontWeight: 600 }}>
+                          {item.current_stock} {item.unit}
+                          {addedStockInputs[item.id] && (
+                            <span style={{
+                              color: Number(addedStockInputs[item.id]) >= 0 ? 'var(--primary)' : 'var(--danger)',
+                              fontWeight: 'bold',
+                              marginLeft: '6px'
+                            }}>
+                              ({Number(addedStockInputs[item.id]) >= 0 ? '+' : ''}{addedStockInputs[item.id]} {item.unit})
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                          Red: {item.threshold_red} | Yellow: {item.threshold_yellow}
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                            <input
+                              type="number"
+                              step="1"
+                              placeholder="Qty"
+                              className="input-field"
+                              style={{ width: '80px', padding: '6px 10px', fontSize: '0.85rem', margin: 0 }}
+                              value={addedStockInputs[item.id] || ''}
+                              onChange={e => setAddedStockInputs({ ...addedStockInputs, [item.id]: e.target.value })}
+                            />
+                            <button
+                              className="btn btn-primary btn-sm"
+                              style={{ padding: '6px 10px', fontSize: '0.8rem' }}
+                              onClick={() => handleAddNewStock(item)}
+                            >
+                              Save
+                            </button>
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            style={{ marginRight: '6px' }}
+                            onClick={() => {
+                              setEditingGrocery(item);
+                              setGroceryForm({
+                                item_name: item.item_name,
+                                unit: item.unit,
+                                current_stock: item.current_stock,
+                                threshold_red: item.threshold_red,
+                                threshold_yellow: item.threshold_yellow,
+                                grocery_group: item.grocery_group || 'Grocery'
+                              });
+                              setShowGroceryModal(true);
+                            }}
+                          >
+                            Edit
+                          </button>
+                          <button className="btn btn-danger btn-sm" onClick={() => deleteGrocery(item.id)}>
+                            <Trash2 size={12} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- EXPENSES LOG -------------------- */}
+        {activeTab === 'expenses' && (
+          <div>
+            {/* Financial Daily Summary Grid */}
+            <div className="analytics-grid">
+              <div className="analytic-card">
+                <span className="analytic-label">Today's Total Sales</span>
+                <span className="analytic-value" style={{ color: 'var(--accent)' }}>₹{totalRevenue}</span>
+                <div className="analytic-subvalue-row">
+                  <span>Cash: <strong className="analytic-subvalue cash">₹{revenueCash}</strong></span>
+                  <span>Online: <strong className="analytic-subvalue online">₹{revenueOnline}</strong></span>
+                </div>
+              </div>
+
+              <div className="analytic-card">
+                <span className="analytic-label">Today's Raw Expenses</span>
+                <span className="analytic-value" style={{ color: 'var(--danger)' }}>₹{totalExpense}</span>
+                <div className="analytic-subvalue-row">
+                  <span>Cash: <strong>₹{expenseCash}</strong></span>
+                  <span>Online: <strong>₹{expenseOnline}</strong></span>
+                </div>
+              </div>
+
+              <div className="analytic-card">
+                <span className="analytic-label">Today's Remaining Net Profit</span>
+                <span className="analytic-value" style={{ color: dailyProfit >= 0 ? 'var(--accent)' : 'var(--danger)' }}>
+                  ₹{dailyProfit}
+                </span>
+                <div className="analytic-subvalue-row">
+                  <span>Cash Net: <strong>₹{cashProfit}</strong></span>
+                  <span>Online Net: <strong>₹{onlineProfit}</strong></span>
+                </div>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1.8fr', gap: '30px' }}>
+              {/* Add Expense Form */}
+              <div style={{ background: 'var(--bg-panel)', padding: '24px', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)' }}>
+                <h3>Record Expense</h3>
+                <form onSubmit={saveExpense} style={{ marginTop: '20px' }}>
+                  <div className="form-group">
+                    <label className="form-label">Expense Description</label>
+                    <input
+                      type="text"
+                      className="input-field"
+                      value={expenseForm.expense_name}
+                      onChange={e => setExpenseForm({ ...expenseForm, expense_name: e.target.value })}
+                      required
+                      placeholder="e.g. Milk packet purchase"
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Amount (₹)</label>
+                    <input
+                      type="number"
+                      className="input-field"
+                      value={expenseForm.amount}
+                      onChange={e => setExpenseForm({ ...expenseForm, amount: e.target.value })}
+                      required
+                      placeholder="e.g. 150"
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Paid Via</label>
+                    <select
+                      className="input-field"
+                      value={expenseForm.payment_type}
+                      onChange={e => setExpenseForm({ ...expenseForm, payment_type: e.target.value })}
+                    >
+                      <option value="Cash">Cash (Physical Drawer)</option>
+                      <option value="Online">Online (UPI / QR Scan)</option>
+                    </select>
+                  </div>
+                  <button type="submit" className="btn btn-danger btn-full">
+                    Record Transaction
+                  </button>
+                </form>
+              </div>
+
+              {/* Today's Expense Log table list */}
+              <div>
+                <h3 style={{ marginBottom: '16px' }}>Logged Raw Material / Daily Expenses</h3>
+                <div className="table-container">
+                  <table className="app-table">
+                    <thead>
+                      <tr>
+                        <th>Expense Detail</th>
+                        <th>Amount</th>
+                        <th>Account Type</th>
+                        <th>Date</th>
+                        <th style={{ textAlign: 'right' }}>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {expenses.filter(e => e.date === getLocalDateString()).map(exp => (
+                        <tr key={exp.id}>
+                          <td style={{ fontWeight: 500 }}>{exp.expense_name}</td>
+                          <td style={{ color: 'var(--danger)', fontWeight: 600 }}>-₹{exp.amount}</td>
+                          <td>
+                            <span className={`badge ${exp.payment_type === 'Cash' ? 'badge-yellow' : 'badge-green'}`}>
+                              {exp.payment_type}
+                            </span>
+                          </td>
+                          <td>{exp.date}</td>
+                          <td style={{ textAlign: 'right' }}>
+                            <button className="btn btn-danger btn-sm" onClick={() => deleteExpense(exp.id)}>
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
+                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="e.g. Raju"
+                        value={newWaiterForm.name}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="9876543210"
+                        value={newWaiterForm.mobile}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="1234"
+                        value={newWaiterForm.passkey}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn btn-primary">Add</button>
+                  </form>
+                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
+                    {waiterList.map(w => (
+                      <span key={w.id} className="settings-tag">
+                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
+                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Receipt Branding & Local Backups</h3>
+                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Restaurant Name (printed on bill)"
+                      value={restaurantProfile.restaurant_name}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="Phone Number"
+                        value={restaurantProfile.restaurant_phone}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="GSTIN (Optional)"
+                        value={restaurantProfile.restaurant_gstin}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Address"
+                      value={restaurantProfile.restaurant_address}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Thermal Bill Footer Message"
+                      value={restaurantProfile.receipt_footer}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
+                    />
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- REVENUE DASHBOARD -------------------- */}
+        {activeTab === 'revenue' && (
+          <div>
+            {/* Filter controls row */}
+            <div className="filters-row" style={{ background: 'var(--bg-panel)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)' }}>
+              <div style={{ flex: 1, minWidth: '150px' }}>
+                <label className="form-label">Dish Name</label>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder="e.g. Paneer"
+                  value={dishFilter}
+                  onChange={e => setDishFilter(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label className="form-label">Section</label>
+                <select
+                  className="input-field"
+                  value={revenueSectionFilter}
+                  onChange={e => setRevenueSectionFilter(e.target.value)}
+                >
+                  <option value="all">All Sections</option>
+                  <option value="FAM">Family (FAM)</option>
+                  <option value="COM">Common (COM)</option>
+                  <option value="PAR">Parcel (PAR)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="form-label">Payment Mode</label>
+                <select
+                  className="input-field"
+                  value={revenuePaymentFilter}
+                  onChange={e => setRevenuePaymentFilter(e.target.value)}
+                >
+                  <option value="all">All Modes</option>
+                  <option value="Cash">Cash</option>
+                  <option value="Online">Online</option>
+                  <option value="Split">Split</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="form-label">Token Search</label>
+                <input
+                  type="text"
+                  className="input-field"
+                  placeholder="Token #"
+                  value={revenueTokenFilter}
+                  onChange={e => setRevenueTokenFilter(e.target.value)}
+                />
+              </div>
+
+              <div style={{ alignSelf: 'flex-end' }}>
+                <button className="btn btn-secondary" onClick={() => {
+                  setDishFilter('');
+                  setRevenueSectionFilter('all');
+                  setRevenuePaymentFilter('all');
+                  setRevenueTokenFilter('');
+                }}>
+                  Clear Filters
+                </button>
+              </div>
+            </div>
+
+            {/* Glowing Analytics Custom SVG Graph Charts */}
+            <div className="chart-container-box">
+              <h3 style={{ marginBottom: '16px' }}>Today's Sales Revenue Velocity Graph</h3>
+              {filteredRevenueOrders.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
+                  No order data matched to compile graphics.
+                </div>
+              ) : (
+                <div>
+                  <svg viewBox="0 0 600 200" style={{ width: '100%', height: '220px', background: 'var(--bg-app)', borderRadius: '8px' }}>
+                    <defs>
+                      <linearGradient id="chartGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.4" />
+                        <stop offset="100%" stopColor="#3b82f6" stopOpacity="0.0" />
+                      </linearGradient>
+                    </defs>
+
+                    {/* Grid lines */}
+                    <line x1="40" y1="20" x2="560" y2="20" stroke="var(--border)" strokeDasharray="4 4" />
+                    <line x1="40" y1="80" x2="560" y2="80" stroke="var(--border)" strokeDasharray="4 4" />
+                    <line x1="40" y1="140" x2="560" y2="140" stroke="var(--border)" strokeDasharray="4 4" />
+                    <line x1="40" y1="170" x2="560" y2="170" stroke="var(--border)" />
+
+                    {/* Compile points */}
+                    {(() => {
+                      const dataPoints = filteredRevenueOrders.map((o, i) => ({
+                        x: 40 + (i / Math.max(1, filteredRevenueOrders.length - 1)) * 520,
+                        y: 170 - (o.total_amount / Math.max(...filteredRevenueOrders.map(x => x.total_amount), 100)) * 140,
+                        token: o.token_number,
+                        amt: o.total_amount
+                      }));
+
+                      let pathD = "";
+                      let areaD = "";
+                      if (dataPoints.length > 0) {
+                        pathD = `M ${dataPoints[0].x} ${dataPoints[0].y}`;
+                        areaD = `M ${dataPoints[0].x} 170 L ${dataPoints[0].x} ${dataPoints[0].y}`;
+
+                        for (let k = 1; k < dataPoints.length; k++) {
+                          pathD += ` L ${dataPoints[k].x} ${dataPoints[k].y}`;
+                          areaD += ` L ${dataPoints[k].x} ${dataPoints[k].y}`;
+                        }
+                        areaD += ` L ${dataPoints[dataPoints.length - 1].x} 170 Z`;
+                      }
+
+                      return (
+                        <>
+                          {dataPoints.length > 1 && <path d={areaD} fill="url(#chartGrad)" />}
+                          {dataPoints.length > 1 && <path d={pathD} fill="none" stroke="#3b82f6" strokeWidth="3" />}
+                          {dataPoints.map((pt, index) => (
+                            <g key={index}>
+                              <circle cx={pt.x} cy={pt.y} r="5" fill="var(--accent)" />
+                              <text x={pt.x} y={pt.y - 10} fill="var(--text-main)" fontSize="8" textAnchor="middle">
+                                T#{pt.token}: ₹{pt.amt}
+                              </text>
+                            </g>
+                          ))}
+                        </>
+                      );
+                    })()}
+                  </svg>
+                </div>
+              )}
+            </div>
+
+            {/* List of Sales Bills matched */}
+            <div className="table-container" style={{ marginTop: '24px' }}>
+              <table className="app-table">
+                <thead>
+                  <tr>
+                    <th>Token</th>
+                    <th>Table & Section</th>
+                    <th>Waiter</th>
+                    <th>Items Ordered</th>
+                    <th>Total Sale</th>
+                    <th>Payment</th>
+                    <th>Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredRevenueOrders.map(order => (
+                    <tr key={order.id}>
+                      <td style={{ fontWeight: 600 }}>#{order.token_number}</td>
+                      <td>Table {order.table_number} ({order.section})</td>
+                      <td>{order.waiter_name}</td>
+                      <td style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                        {order.order_items?.map(i => `${i.product_name} (${i.variant ? i.variant[0] + 'x' : ''}${i.quantity})`).join(', ')}
+                      </td>
+                      <td style={{ color: 'var(--accent)', fontWeight: 600 }}>₹{order.total_amount}</td>
+                      <td>
+                        <span className={`badge ${order.payment_method === 'Cash' ? 'badge-yellow' : order.payment_method === 'Online' ? 'badge-green' : 'badge-blue'}`}>
+                          {order.payment_method}
+                        </span>
+                      </td>
+                      <td>{new Date(order.created_at).toLocaleTimeString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- ROLLING HISTORY LOGS -------------------- */}
+        {activeTab === 'history' && (
+          <div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1.8fr 1.2fr', gap: '30px' }}>
+              <div>
+                <div style={{ display: 'flex', gap: '10px', marginBottom: '20px', alignItems: 'center' }}>
+                  <Calendar size={18} />
+                  <span>Start:</span>
+                  <input type="date" className="input-field" style={{ padding: '6px 12px', width: 'auto' }} value={historyRange.start} onChange={e => setHistoryRange({ ...historyRange, start: e.target.value })} />
+                  <span>End:</span>
+                  <input type="date" className="input-field" style={{ padding: '6px 12px', width: 'auto' }} value={historyRange.end} onChange={e => setHistoryRange({ ...historyRange, end: e.target.value })} />
+                  <button className="btn btn-secondary btn-sm" onClick={fetchHistoryData}>Query Date Range</button>
+                </div>
+
+                <div className="table-container">
+                  <table className="app-table">
+                    <thead>
+                      <tr>
+                        <th>Date</th>
+                        <th>Orders Count</th>
+                        <th>Total Revenue</th>
+                        <th>Total Expense</th>
+                        <th>Net Profit</th>
+                        <th style={{ textAlign: 'right' }}>Inspect</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {historyDays.map(day => (
+                        <tr key={day.date}>
+                          <td style={{ fontWeight: 600 }}>{day.date}</td>
+                          <td>{day.ordersCount}</td>
+                          <td style={{ color: 'var(--accent)', fontWeight: 600 }}>₹{day.revenue}</td>
+                          <td style={{ color: 'var(--danger)' }}>₹{day.expense}</td>
+                          <td style={{ color: day.profit >= 0 ? 'var(--accent)' : 'var(--danger)', fontWeight: 600 }}>
+                            ₹{day.profit}
+                          </td>
+                          <td style={{ textAlign: 'right' }}>
+                            <button className="btn btn-primary btn-sm" onClick={() => inspectHistoryDay(day)}>
+                              Open Day
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              {/* Bulk Deletion and Day details inspector */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                {/* Bulk delete component */}
+                <div style={{ background: 'var(--bg-panel)', padding: '20px', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)' }}>
+                  <h3 style={{ color: 'var(--danger)', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                    <ShieldAlert size={18} /> Bulk Delete Records
+                  </h3>
+                  <form onSubmit={(e) => { e.preventDefault(); if (!deleteRange.start || !deleteRange.end) return; setShowBulkDeleteConfirm(true); }} style={{ marginTop: '16px' }}>
+                    <div className="form-group">
+                      <label className="form-label">Delete Range Start</label>
+                      <input type="date" className="input-field" required value={deleteRange.start} onChange={e => setDeleteRange({ ...deleteRange, start: e.target.value })} />
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label">Delete Range End</label>
+                      <input type="date" className="input-field" required value={deleteRange.end} onChange={e => setDeleteRange({ ...deleteRange, end: e.target.value })} />
+                    </div>
+                    <button type="submit" className="btn btn-danger btn-full btn-sm">
+                      Run Permanent Delete
+                    </button>
+                  </form>
+                </div>
+
+                {/* Day Inspector details drawer */}
+                {selectedHistoryDay && (
+                  <div style={{ background: 'var(--bg-panel)', padding: '20px', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border)' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
+                      <h4>Inspect Date: {selectedHistoryDay.date}</h4>
+                      <button className="modal-close" onClick={() => setSelectedHistoryDay(null)}>✕</button>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '16px', fontSize: '0.9rem' }}>
+                      <div>Revenue: <strong style={{ color: 'var(--accent)' }}>₹{selectedHistoryDay.revenue}</strong> <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>(Cash: ₹{selectedHistoryDay.revenueCash}, Online: ₹{selectedHistoryDay.revenueOnline})</span></div>
+                      <div>Expenses: <strong style={{ color: 'var(--danger)' }}>₹{selectedHistoryDay.expense}</strong> <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>(Cash: ₹{selectedHistoryDay.expenseCash}, Online: ₹{selectedHistoryDay.expenseOnline})</span></div>
+                      <div>Net Profit: <strong style={{ color: selectedHistoryDay.profit >= 0 ? 'var(--accent)' : 'var(--danger)' }}>₹{selectedHistoryDay.profit}</strong></div>
+                    </div>
+
+                    <h5 style={{ borderBottom: '1px solid var(--border)', paddingBottom: '4px', marginBottom: '8px' }}>Orders logged</h5>
+                    <div style={{ maxHeight: '150px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.85rem' }}>
+                      {selectedHistoryDay.orders.map(o => (
+                        <div key={o.id}>
+                          Token #{o.token_number} - Table {o.table_number}: <strong>₹{o.total_amount}</strong> ({o.payment_method})
+                        </div>
+                      ))}
+                    </div>
+
+                    <h5 style={{ borderBottom: '1px solid var(--border)', paddingBottom: '4px', marginTop: '16px', marginBottom: '8px' }}>Expenses logged</h5>
+                    <div style={{ maxHeight: '150px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.85rem' }}>
+                      {selectedHistoryDay.expenses.map(exp => (
+                        <div key={exp.id}>
+                          {exp.expense_name}: <strong style={{ color: 'var(--danger)' }}>-₹{exp.amount}</strong> ({exp.payment_type})
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* -------------------- APP SETTINGS -------------------- */}
+        {activeTab === 'settings' && (
+          <div>
+            <div className="settings-grid">
+              {/* Products Menu Manager CRUD + Bulk Excel Import/Export */}
+              <div className="settings-box">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                  <h3 style={{ margin: 0 }}>Products & Menu Manager</h3>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => downloadSampleMenuExcel()}
+                      title="Download starter Excel menu template"
+                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <FileSpreadsheet size={14} /> Sample Template
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => exportMenuToExcel(products, restaurantProfile.restaurant_name)}
+                      title="Export all current dishes to Excel (.xlsx)"
+                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <Download size={14} /> Export Excel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => excelInputRef.current?.click()}
+                      title="Bulk upload dishes from Excel (.xlsx, .xls, or .csv)"
+                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <Upload size={14} /> Import Excel
+                    </button>
+                    <input
+                      ref={excelInputRef}
+                      type="file"
+                      accept=".xlsx,.xls,.csv"
+                      style={{ display: 'none' }}
+                      onChange={handleBulkExcelUpload}
+                    />
+                  </div>
+                </div>
+
+                <form onSubmit={saveProduct} style={{ marginTop: '16px', borderBottom: '1px solid var(--border)', paddingBottom: '20px', marginBottom: '20px' }}>
+                  <div className="form-group">
+                    <label className="form-label">Dish / Product Name</label>
+                    <input
+                      type="text"
+                      className="input-field"
+                      value={productForm.name}
+                      onChange={e => setProductForm({ ...productForm, name: e.target.value })}
+                      required
+                      placeholder="e.g. Paneer Tikka Masala"
+                    />
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div className="form-group">
+                      <label className="form-label">Serial Number (Code)</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={productForm.serial_number}
+                        onChange={e => setProductForm({ ...productForm, serial_number: e.target.value })}
+                        required
+                        placeholder="e.g. 101"
+                      />
+                    </div>
+
+                    <div className="form-group">
+                      <label className="form-label">Best Selling Pinned</label>
+                      <div style={{ display: 'flex', alignItems: 'center', height: '100%', paddingLeft: '8px' }}>
+                        <input
+                          type="checkbox"
+                          id="best-selling-check"
+                          checked={productForm.is_best_selling}
+                          onChange={e => setProductForm({ ...productForm, is_best_selling: e.target.checked })}
+                          style={{ width: '20px', height: '20px', cursor: 'pointer' }}
+                        />
+                        <label htmlFor="best-selling-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>Pin to Top</label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="form-group" style={{ marginBottom: '12px' }}>
+                    <label className="form-label">Pricing Type</label>
+                    <div style={{ display: 'flex', gap: '20px', marginTop: '6px' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.9rem' }}>
+                        <input
+                          type="radio"
+                          name="pricingMode"
+                          value="single"
+                          checked={pricingMode === 'single'}
+                          onChange={() => {
+                            setPricingMode('single');
+                            setProductForm(prev => ({ ...prev, rate_half: '' }));
+                          }}
+                          style={{ marginRight: '6px', cursor: 'pointer' }}
+                        />
+                        Single Price / Piece Only
+                      </label>
+                      <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.9rem' }}>
+                        <input
+                          type="radio"
+                          name="pricingMode"
+                          value="double"
+                          checked={pricingMode === 'double'}
+                          onChange={() => setPricingMode('double')}
+                          style={{ marginRight: '6px', cursor: 'pointer' }}
+                        />
+                        Half & Full Plate Available
+                      </label>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                    <div className="form-group">
+                      <label className="form-label">
+                        {pricingMode === 'single' ? 'Price / Rate (₹)' : 'Full Plate Rate (₹)'}
+                      </label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={productForm.rate_full}
+                        onChange={e => setProductForm({ ...productForm, rate_full: e.target.value })}
+                        required
+                        placeholder={pricingMode === 'single' ? "e.g. 150" : "e.g. 240"}
+                      />
+                    </div>
+                    {pricingMode === 'double' && (
+                      <div className="form-group">
+                        <label className="form-label">Half Plate Rate (₹)</label>
+                        <input
+                          type="number"
+                          className="input-field"
+                          value={productForm.rate_half}
+                          onChange={e => setProductForm({ ...productForm, rate_half: e.target.value })}
+                          placeholder="e.g. 130"
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginTop: '10px', marginBottom: '15px' }}>
+                    <div className="form-group">
+                      <label className="form-label">Print Kitchen KOT</label>
+                      <div style={{ display: 'flex', alignItems: 'center', height: '100%', paddingLeft: '8px' }}>
+                        <input
+                          type="checkbox"
+                          id="print-kot-check"
+                          checked={productForm.print_kot !== false}
+                          onChange={e => setProductForm({ ...productForm, print_kot: e.target.checked })}
+                          style={{ width: '20px', height: '20px', cursor: 'pointer' }}
+                        />
+                        <label htmlFor="print-kot-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>Print KOT</label>
+                      </div>
+                    </div>
+                    <div></div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px' }}>
+                    <button type="submit" className="btn btn-primary flex-grow-1">Save Product</button>
+                    {editingProduct && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => {
+                          setEditingProduct(null);
+                          setProductForm({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+                          setPricingMode('single');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {/* Products list overview */}
+                <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
+                  {products.map(p => (
+                    <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '10px 14px', borderRadius: '8px', marginBottom: '8px' }}>
+                      <div>
+                        <div style={{ fontWeight: 600 }}>#{p.serial_number} - {p.name}</div>
+                        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Full: ₹{p.rate_full} {p.rate_half ? `| Half: ₹${p.rate_half}` : ''} {p.is_best_selling ? '(Best Selling) ' : ''}{p.print_kot === false ? '• (No KOT)' : ''}</div>
+                      </div>
+                      <div>
+                        <button className="btn btn-secondary btn-sm" style={{ marginRight: '6px' }} onClick={() => {
+                          setEditingProduct(p);
+                          setProductForm({
+                            name: p.name,
+                            serial_number: p.serial_number,
+                            rate_full: p.rate_full,
+                            rate_half: p.rate_half || '',
+                            is_best_selling: p.is_best_selling,
+                            print_kot: p.print_kot !== false
+                          });
+                          setPricingMode(p.rate_half ? 'double' : 'single');
+                        }}>Edit</button>
+                        <button className="btn btn-danger btn-sm" onClick={() => deleteProduct(p.id)}><Trash2 size={12} /></button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Tables & Sections Manager */}
+              <div className="settings-box" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                <div>
+                  <h3>Dining Tables Configuration</h3>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g. 1C or 5"
+                      value={newTableInput}
+                      onChange={e => setNewTableInput(e.target.value)}
+                    />
+                    <button className="btn btn-primary" onClick={addTable}>Add Table</button>
+                  </div>
+                  <div className="settings-list-tags">
+                    {tables.map(t => (
+                      <span key={t} className="settings-tag">
+                        Table {t}
+                        <button className="settings-tag-remove" onClick={() => removeTable(t)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <h3>Restaurant Sections</h3>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g. AC"
+                      value={newSectionInput}
+                      onChange={e => setNewSectionInput(e.target.value)}
+                    />
+                    <button className="btn btn-primary" onClick={addSection}>Add Section</button>
+                  </div>
+                  <div className="settings-list-tags">
+                    {sections.map(s => (
+                      <span key={s} className="settings-tag">
+                        {s}
+                        <button className="settings-tag-remove" onClick={() => removeSection(s)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <h3>Grocery Groups / Categories</h3>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g. Bakery"
+                      value={newGroceryGroupInput}
+                      onChange={e => setNewGroceryGroupInput(e.target.value)}
+                    />
+                    <button className="btn btn-primary" onClick={addGroceryGroup}>Add Group</button>
+                  </div>
+                  <div className="settings-list-tags">
+                    {groceryGroups.map(g => (
+                      <span key={g} className="settings-tag">
+                        {g}
+                        <button className="settings-tag-remove" onClick={() => removeGroceryGroup(g)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>System Security</h3>
+
+                  <div className="form-group" style={{ marginTop: '16px' }}>
+                    <label className="form-label">Admin Password (Waiters' Access)</label>
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                        style={{
+                          flex: 1,
+                          filter: showAdminPass ? 'none' : 'blur(6px)',
+                          transition: 'filter 0.2s',
+                          cursor: 'pointer',
+                          userSelect: showAdminPass ? 'auto' : 'none'
+                        }}
+                        onClick={() => setShowAdminPass(true)}
+                        placeholder="Admin Password"
+                      />
+                      {showAdminPass ? (
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={async () => {
+                              if (!adminPassword.trim()) {
+                                triggerNetworkAlert('error', 'Password cannot be empty!');
+                                return;
+                              }
+                              if (hasSqlInjectionRisk(adminPassword)) {
+                                triggerNetworkAlert('error', 'Security Alert: Unsafe input detected! Avoid quotes or SQL keywords.');
+                                return;
+                              }
+                              await supabase.from('settings').update({ admin_password: adminPassword }).eq('id', 1);
+                              triggerNetworkAlert('success', 'Admin password updated successfully!');
+                              setShowAdminPass(false);
+                            }}
+                          >
+                            Save
+                          </button>
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => {
+                              setShowAdminPass(false);
+                              fetchSettings();
+                            }}
+                          >
+                            Hide
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => setShowAdminPass(true)}
+                        >
+                          Show
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="form-group" style={{ marginTop: '20px' }}>
+                    <label className="form-label">Owner Password (Protected Tabs Access)</label>
+                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        value={ownerPassword}
+                        onChange={(e) => setOwnerPassword(e.target.value)}
+                        style={{
+                          flex: 1,
+                          filter: showOwnerPass ? 'none' : 'blur(6px)',
+                          transition: 'filter 0.2s',
+                          cursor: 'pointer',
+                          userSelect: showOwnerPass ? 'auto' : 'none'
+                        }}
+                        onClick={() => setShowOwnerPass(true)}
+                        placeholder="Owner Password"
+                      />
+                      {showOwnerPass ? (
+                        <div style={{ display: 'flex', gap: '6px' }}>
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={async () => {
+                              if (!ownerPassword.trim()) {
+                                triggerNetworkAlert('error', 'Password cannot be empty!');
+                                return;
+                              }
+                              if (hasSqlInjectionRisk(ownerPassword)) {
+                                triggerNetworkAlert('error', 'Security Alert: Unsafe input detected! Avoid quotes or SQL keywords.');
+                                return;
+                              }
+                              await supabase.from('settings').update({ owner_password: ownerPassword }).eq('id', 1);
+                              triggerNetworkAlert('success', 'Owner password updated successfully!');
+                              setShowOwnerPass(false);
+                            }}
+                          >
+                            Save
+                          </button>
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => {
+                              setShowOwnerPass(false);
+                              fetchSettings();
+                            }}
+                          >
+                            Hide
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => setShowOwnerPass(true)}
+                        >
+                          Show
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
+                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="e.g. Raju"
+                        value={newWaiterForm.name}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="9876543210"
+                        value={newWaiterForm.mobile}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="1234"
+                        value={newWaiterForm.passkey}
+                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
+                      />
+                    </div>
+                    <button type="submit" className="btn btn-primary">Add</button>
+                  </form>
+                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
+                    {waiterList.map(w => (
+                      <span key={w.id} className="settings-tag">
+                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
+                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>Receipt Branding & Local Backups</h3>
+                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Restaurant Name (printed on bill)"
+                      value={restaurantProfile.restaurant_name}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="Phone Number"
+                        value={restaurantProfile.restaurant_phone}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
+                      />
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="GSTIN (Optional)"
+                        value={restaurantProfile.restaurant_gstin}
+                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Address"
+                      value={restaurantProfile.restaurant_address}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
+                    />
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Thermal Bill Footer Message"
+                      value={restaurantProfile.receipt_footer}
+                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
+                    />
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+
+
+      {/* -------------------- INCOMING WAITER ORDER APPROVAL MODAL -------------------- */}
+      {incomingOrderModal && (
+        <div className="modal-backdrop">
+          <div className="modal-content incoming-order-alert">
+            <div className="modal-header">
+              <h3 className="modal-title" style={{ color: 'var(--warning)' }}>New Waiter Order Request</h3>
+              <button className="modal-close" onClick={() => setIncomingOrderModal(null)}>✕</button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '0.95rem' }}>
+              <div><strong>Table Number:</strong> {incomingOrderModal.table_number}</div>
+              <div><strong>Section:</strong> {incomingOrderModal.section}</div>
+              <div><strong>Submitted By:</strong> {incomingOrderModal.waiter_name}</div>
+              <div><strong>Amount Total:</strong> ₹{incomingOrderModal.total_amount}</div>
+
+              <div style={{ marginTop: '12px', borderTop: '1px solid var(--border)', paddingTop: '10px' }}>
+                <strong style={{ display: 'block', marginBottom: '6px' }}>Order Items:</strong>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', maxHeight: '160px', overflowY: 'auto' }}>
+                  {incomingOrderModal.order_items?.map((item, idx) => (
+                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>{item.product_name}{item.variant ? ` (${item.variant})` : ''}</span>
+                      <span>x{item.quantity}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="modal-footer" style={{ borderTop: '1px solid var(--border)', paddingTop: '16px' }}>
+              <button
+                className="btn btn-danger"
+                onClick={() => approveWaiterOrder(incomingOrderModal, 'rejected')}
+              >
+                Reject (N)
+              </button>
+              <button
+                className="btn btn-accent"
+                onClick={() => approveWaiterOrder(incomingOrderModal, 'accepted')}
+              >
+                Accept Order (Y)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- MANAGE ONGOING GUEST ORDER MODAL -------------------- */}
+      {selectedOngoingOrder && (
+        <div className="modal-backdrop" style={{ zIndex: 1000, background: 'rgba(255, 255, 255, 0.85)' }}>
+          <div className="modal-content manage-table-modal" style={{ width: showAddSection ? '90%' : '520px', maxWidth: showAddSection ? '90%' : '520px', height: showAddSection ? '90%' : 'auto', maxHeight: showAddSection ? '90vh' : '85vh', display: 'flex', flexDirection: 'column', transition: 'all 0.25s ease-in-out' }}>
+            <div className="modal-header" style={{ flexShrink: 0 }}>
+              <h3 className="modal-title">
+                Manage Table {selectedOngoingOrder.table_number} (Token #{selectedOngoingOrder.token_number})
+              </h3>
+              <button className="modal-close" onClick={() => setSelectedOngoingOrder(null)}>✕</button>
+            </div>
+
+            <div style={showAddSection ? { display: 'grid', gridTemplateColumns: '1fr 1.5fr', gap: '24px', flex: 1, minHeight: 0 } : { display: 'grid', gridTemplateColumns: '1fr', gap: '20px', maxHeight: '480px', overflowY: 'auto' }}>
+
+              {/* Left Column: Edit Order Items */}
+              <div style={showAddSection ? { display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 } : {}}>
+                <h4 style={{ marginBottom: '10px', fontSize: '0.9rem', color: 'var(--text-main)', flexShrink: 0 }}>Order Items List</h4>
+                <div style={showAddSection ? { display: 'flex', flexDirection: 'column', gap: '10px', flex: 1, overflowY: 'auto', paddingRight: '4px' } : { display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '240px', overflowY: 'auto', paddingRight: '4px' }} className="modal-scroll-area">
+                  {ongoingOrderItems.length === 0 ? (
+                    <div style={{ color: 'var(--text-muted)', fontSize: '1rem', padding: '20px 0' }}>
+                      No items. Add items using the selector.
+                    </div>
+                  ) : (
+                    ongoingOrderItems.map((item, index) => (
+                      <div key={index} style={{ background: 'var(--bg-input)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', flexShrink: 0 }}>
+                        <div style={{ flex: 1, marginRight: '8px' }}>
+                          <div style={{ fontWeight: '700', fontSize: '1.05rem', color: 'var(--text-main)' }}>{item.product_name}</div>
+                          <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                            {item.variant ? `${item.variant} • ` : ''}₹{item.rate} each • <strong>Qty: {item.quantity}</strong>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center' }}>
+                          <button
+                            className="cart-qty-btn"
+                            style={{ background: 'var(--danger-light)', color: 'var(--danger)', width: '32px', height: '32px', borderRadius: '6px', padding: 0, display: 'flex', justifyContent: 'center', alignItems: 'center' }}
+                            onClick={() => removeOngoingItem(index)}
+                            title="Remove item"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div style={{ marginTop: '16px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: '700', fontSize: '1rem', color: 'var(--text-main)', marginBottom: '8px' }}>
+                    <span>Current Total:</span>
+                    <span>₹{ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0)}</span>
+                  </div>
+                </div>
+
+                {/* Payment Selection for Ongoing Table Checkout */}
+                <div style={{ marginTop: '12px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0 }}>
+                  <label style={{ fontSize: '0.8rem', fontWeight: '600', color: 'var(--text-main)', display: 'block', marginBottom: '6px' }}>
+                    Payment Mode (for Checkout)
+                  </label>
+                  <div className="payment-toggle-bar" style={{ marginBottom: '8px' }}>
+                    <button
+                      className={`payment-btn ${paymentMethod === 'Cash' ? 'active' : ''}`}
+                      onClick={() => setPaymentMethod('Cash')}
+                      style={{ fontSize: '0.75rem', padding: '6px' }}
+                    >
+                      Cash
+                    </button>
+                    <button
+                      className={`payment-btn ${paymentMethod === 'Online' ? 'active' : ''}`}
+                      onClick={() => setPaymentMethod('Online')}
+                      style={{ fontSize: '0.75rem', padding: '6px' }}
+                    >
+                      Online
+                    </button>
+                    <button
+                      className={`payment-btn ${paymentMethod === 'Split' ? 'active' : ''}`}
+                      onClick={() => {
+                        setPaymentMethod('Split');
+                        setSplitCashAmount('');
+                        setSplitOnlineAmount('');
+                      }}
+                      style={{ fontSize: '0.75rem', padding: '6px' }}
+                    >
+                      Split
+                    </button>
+                  </div>
+
+                  {paymentMethod === 'Split' && (
+                    <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
+                      <div style={{ flex: 1 }}>
+                        <input
+                          type="number"
+                          className="input-field"
+                          style={{ padding: '6px', fontSize: '0.8rem' }}
+                          value={splitCashAmount}
+                          onChange={(e) => handlePOSSplitChange('Cash', e.target.value, ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0))}
+                          placeholder="Cash Amt"
+                        />
+                      </div>
+                      <div style={{ flex: 1 }}>
+                        <input
+                          type="number"
+                          className="input-field"
+                          style={{ padding: '6px', fontSize: '0.8rem' }}
+                          value={splitOnlineAmount}
+                          onChange={(e) => handlePOSSplitChange('Online', e.target.value, ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0))}
+                          placeholder="Online Amt"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Visual Action Buttons */}
+                <div style={{ marginTop: '16px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button className="btn btn-warning btn-sm" style={{ flex: 1, color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }} onClick={saveOngoingOrderChanges}>
+                      Save & Print KOT
+                    </button>
+                    <button className="btn btn-primary" style={{ flex: 1, background: 'var(--primary)', border: 'none' }} onClick={checkoutOngoingOrder}>
+                      Checkout / Bill Out
+                    </button>
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      style={{ flex: 1 }}
+                      onClick={() => setShowAddSection(!showAddSection)}
+                    >
+                      {showAddSection ? 'Hide Dishes' : 'Add Dishes'}
+                    </button>
+                    <button
+                      className="btn btn-sm"
+                      style={{ flex: 1, background: 'var(--danger-light)', color: 'var(--danger)', border: '1px solid var(--danger-light)' }}
+                      onClick={cancelOngoingOrder}
+                    >
+                      Cancel Order
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Column: Search & Add Products */}
+              {showAddSection && (
+                <div style={{ borderLeft: '1px solid var(--border)', paddingLeft: '24px', display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+                  <h4 style={{ marginBottom: '10px', fontSize: '0.9rem', color: 'var(--text-main)', flexShrink: 0 }}>Add Dish to Table</h4>
+                  <input
+                    type="text"
+                    className="input-field"
+                    placeholder="Search products..."
+                    value={ongoingProductSearch}
+                    onChange={e => setOngoingProductSearch(e.target.value)}
+                    style={{ marginBottom: '12px', padding: '10px 14px', fontSize: '0.95rem', flexShrink: 0 }}
+                  />
+
+                  <div className="products-scroll-grid" style={{ flex: 1, overflowY: 'auto', gap: '12px', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', paddingRight: '4px' }}>
+                    {products
+                      .filter(p => matchSearchQuery(p, ongoingProductSearch))
+                      .map(p => (
+                        <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''}`} style={{ margin: 0, flexShrink: 0 }}>
+                          <div className="product-fast-card-header">
+                            <span className="product-fast-serial">#{p.serial_number}</span>
+                            <span className="product-fast-name" style={{ fontSize: '0.85rem' }}>{p.name}</span>
+                          </div>
+                          <div className="product-partitions-container">
+                            <div
+                              className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
+                              onClick={() => {
+                                addProductToOngoing(p, 'Full');
+                                triggerClickFeedback(p.id, 'Full');
+                              }}
+                              style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
+                            >
+                              {p.rate_half && <span className="partition-label">Full</span>}
+                              <span className="partition-price">₹{p.rate_full}</span>
+                            </div>
+                            {p.rate_half ? (
+                              <div
+                                className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                                onClick={() => {
+                                  addProductToOngoing(p, 'Half');
+                                  triggerClickFeedback(p.id, 'Half');
+                                }}
+                              >
+                                <span className="partition-label">Half</span>
+                                <span className="partition-price">₹{p.rate_half}</span>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- DIRECT CHECKOUT PAYMENT SELECTOR MODAL -------------------- */}
+      {directCheckoutOrder && (
+        <div className="modal-backdrop" style={{ zIndex: 1060 }}>
+          <div className="modal-content" style={{ maxWidth: '450px', width: '90%' }}>
+            <div className="modal-header">
+              <h3 className="modal-title">
+                Checkout - {directCheckoutOrder.table_number === 'Parcel' ? 'Parcel #' + directCheckoutOrder.token_number : 'Table ' + directCheckoutOrder.table_number}
+              </h3>
+              <button className="modal-close" onClick={() => {
+                setDirectCheckoutOrder(null);
+                setPaymentMethod('Cash');
+                setSplitCashAmount('');
+                setSplitOnlineAmount('');
+              }}>✕</button>
+            </div>
+            <div className="modal-body" style={{ padding: '16px' }}>
+              {/* Items Preview List */}
+              <div style={{ maxHeight: '180px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', padding: '10px', marginBottom: '16px', background: 'var(--bg-input)' }} className="modal-scroll-area">
+                <table style={{ width: '100%', fontSize: '0.85rem' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-muted)' }}>
+                      <th style={{ textAlign: 'left', paddingBottom: '6px' }}>Item</th>
+                      <th style={{ textAlign: 'center', paddingBottom: '6px' }}>Qty</th>
+                      <th style={{ textAlign: 'right', paddingBottom: '6px' }}>Price</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {directCheckoutOrder.order_items?.map((item, idx) => (
+                      <tr key={idx}>
+                        <td style={{ padding: '4px 0', color: 'var(--text-main)' }}>
+                          {item.product_name} {item.variant ? `(${item.variant})` : ''}
+                        </td>
+                        <td style={{ textAlign: 'center', padding: '4px 0', color: 'var(--text-main)', fontWeight: '600' }}>{item.quantity}</td>
+                        <td style={{ textAlign: 'right', padding: '4px 0', color: 'var(--text-main)' }}>₹{item.subtotal}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div style={{ fontSize: '1.25rem', fontWeight: 'bold', marginBottom: '16px', textAlign: 'center', color: 'var(--accent)' }}>
+                Grand Total: ₹{directCheckoutOrder.total_amount}
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">Payment Method</label>
+                <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${paymentMethod === 'Cash' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setPaymentMethod('Cash')}
+                    style={{ flex: 1 }}
+                  >
+                    Cash
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${paymentMethod === 'Online' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setPaymentMethod('Online')}
+                    style={{ flex: 1 }}
+                  >
+                    Online
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${paymentMethod === 'Split' ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => {
+                      setPaymentMethod('Split');
+                      setSplitCashAmount('');
+                      setSplitOnlineAmount('');
+                    }}
+                    style={{ flex: 1 }}
+                  >
+                    Split
+                  </button>
+                </div>
+              </div>
+
+              {paymentMethod === 'Split' && (
+                <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
+                  <div style={{ flex: 1 }}>
+                    <label className="form-label" style={{ fontSize: '0.75rem' }}>Cash Amount</label>
+                    <input
+                      type="number"
+                      className="input-field"
+                      value={splitCashAmount}
+                      onChange={(e) => handlePOSSplitChange('Cash', e.target.value, directCheckoutOrder.total_amount)}
+                      placeholder="Cash amt"
+                      style={{ padding: '8px 12px' }}
+                    />
+                  </div>
+                  <div style={{ flex: 1 }}>
+                    <label className="form-label" style={{ fontSize: '0.75rem' }}>Online Amount</label>
+                    <input
+                      type="number"
+                      className="input-field"
+                      value={splitOnlineAmount}
+                      onChange={(e) => handlePOSSplitChange('Online', e.target.value, directCheckoutOrder.total_amount)}
+                      placeholder="Online amt"
+                      style={{ padding: '8px 12px' }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="modal-footer" style={{ display: 'flex', gap: '10px', marginTop: '10px', flexWrap: 'wrap' }}>
+              <button
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setDirectCheckoutOrder(null);
+                  setPaymentMethod('Cash');
+                  setSplitCashAmount('');
+                  setSplitOnlineAmount('');
+                }}
+              >
+                Close
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={submitDirectCheckoutSaveOnly}
+                style={{
+                  flex: 1,
+                  background: 'linear-gradient(135deg, #10b981, #059669)',
+                  color: '#fff',
+                  border: 'none',
+                  fontWeight: '700',
+                  letterSpacing: '0.03em'
+                }}
+                title="Complete order without printing bill"
+              >
+                💾 Save
+              </button>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={submitDirectCheckout}
+                style={{ flex: 1 }}
+              >
+                🖨️ Print &amp; Check Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- EYE PREVIEW ITEMS MODAL -------------------- */}
+      {eyePreviewOrder && (
+        <div className="modal-backdrop" style={{ zIndex: 1060 }}>
+          <div className="modal-content" style={{ maxWidth: '450px', width: '90%' }}>
+            <div className="modal-header">
+              <h3 className="modal-title">
+                {eyePreviewOrder.table_number === 'Parcel' ? 'Parcel Order Preview' : 'Table ' + eyePreviewOrder.table_number + ' Order Preview'}
+              </h3>
+              <button className="modal-close" onClick={() => setEyePreviewOrder(null)}>✕</button>
+            </div>
+            <div className="modal-body" style={{ padding: '16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', background: 'var(--bg-input)', borderRadius: '8px', padding: '10px 14px', border: '1px solid var(--border)' }}>
+                <span style={{ fontWeight: '800', fontSize: '1.1rem', color: 'var(--accent)' }}>🎫 Token #{eyePreviewOrder.token_number}</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>Section: {eyePreviewOrder.section}</span>
+              </div>
+              <div style={{ maxHeight: '300px', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', padding: '10px' }}>
+                <table style={{ width: '100%', fontSize: '0.9rem' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                      <th style={{ textAlign: 'left', paddingBottom: '6px' }}>Item</th>
+                      <th style={{ textAlign: 'center', paddingBottom: '6px' }}>Qty</th>
+                      <th style={{ textAlign: 'right', paddingBottom: '6px' }}>Price</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {eyePreviewOrder.order_items?.map((item, idx) => (
+                      <tr key={idx}>
+                        <td style={{ padding: '6px 0' }}>
+                          {item.product_name} {item.variant ? `(${item.variant})` : ''}
+                        </td>
+                        <td style={{ textAlign: 'center', padding: '6px 0' }}>{item.quantity}</td>
+                        <td style={{ textAlign: 'right', padding: '6px 0' }}>₹{item.subtotal}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '16px', fontWeight: 'bold', fontSize: '1.05rem', color: 'var(--accent)' }}>
+                <span>Grand Total:</span>
+                <span>₹{eyePreviewOrder.total_amount}</span>
+              </div>
+            </div>
+            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '10px' }}>
+              {eyePreviewOrder.table_number !== 'Parcel' && (
+                <button
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    const cleanTable = eyePreviewOrder.table_number.replace(/[A-D]$/, '');
+                    setEyePreviewOrder(null);
+                    setIsAdminMoveMode(true);
+                    setAdminTapSourceTable({ table: cleanTable, section: eyePreviewOrder.section });
+                  }}
+                  style={{ display: 'flex', alignItems: 'center', gap: '4px', fontWeight: '600' }}
+                >
+                  <Move size={14} /> Move Table
+                </button>
+              )}
+              <button
+                className="btn btn-warning btn-sm"
+                onClick={() => printKOTForOrder(eyePreviewOrder)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  color: 'var(--text-main)',
+                  background: 'linear-gradient(135deg, #f59e0b, #d97706)',
+                  border: 'none',
+                  padding: '8px 16px',
+                  fontWeight: '600'
+                }}
+              >
+                <Printer size={16} /> Print KOT
+              </button>
+              <button className="btn btn-secondary btn-sm" onClick={() => setEyePreviewOrder(null)}>Close</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- FULL PAGE RESTAURANT LAYOUT MANAGER -------------------- */}
+      {showLayoutManager && (
+        <div className="modal-backdrop" style={{ zIndex: 2000, padding: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(15, 23, 42, 0.75)', backdropFilter: 'blur(5px)' }}>
+          <div style={{
+            background: 'var(--bg-app)',
+            width: '96vw',
+            maxWidth: '1350px',
+            height: '92vh',
+            borderRadius: '16px',
+            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+            border: '1px solid var(--border)'
+          }}>
+            {/* Top Header */}
+            <div style={{
+              padding: '16px 24px',
+              background: 'var(--bg-panel)',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '12px'
+            }}>
+              <div>
+                <h2 style={{ fontSize: '1.3rem', fontWeight: '700', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                  <Layers size={22} style={{ color: 'var(--primary)' }} />
+                  Restaurant Layout & Table Manager
+                </h2>
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
+                  Manage all floors, dining sections, tables, and parcels in one full-page visual canvas.
+                </p>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    setIsAddingSectionInline(true);
+                    setNewSectionNameInput('');
+                  }}
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontWeight: '600' }}
+                >
+                  <Plus size={16} /> Add New Section
+                </button>
+
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => {
+                    setShowLayoutManager(false);
+                    setEditingSectionName(null);
+                    setAddingTableSection(null);
+                    setEditingTableObj(null);
+                    setIsAddingSectionInline(false);
+                    fetchSettings();
+                  }}
+                  style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontWeight: '600', background: 'var(--accent)', color: '#ffffff', border: 'none' }}
+                >
+                  <Check size={16} /> Done & Back to Billing
+                </button>
+              </div>
+            </div>
+
+            {/* Body Content with all sections & tables */}
+            <div style={{
+              flex: 1,
+              overflowY: 'auto',
+              padding: '24px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '24px'
+            }}>
+              {/* Inline Add Section Form if active */}
+              {isAddingSectionInline && (
+                <div style={{
+                  background: 'var(--bg-panel)',
+                  border: '2px dashed var(--primary)',
+                  borderRadius: '12px',
+                  padding: '16px 20px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '12px',
+                  boxShadow: 'var(--shadow-sm)'
+                }}>
+                  <span style={{ fontWeight: '700', fontSize: '0.9rem', color: 'var(--primary)' }}>New Section Name:</span>
+                  <input
+                    type="text"
+                    className="input-field"
+                    placeholder="e.g. Rooftop, Family Hall, Garden Area"
+                    value={newSectionNameInput}
+                    onChange={e => setNewSectionNameInput(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') handleAddNewSection();
+                      if (e.key === 'Escape') setIsAddingSectionInline(false);
+                    }}
+                    autoFocus
+                    style={{ maxWidth: '320px', padding: '8px 14px' }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleAddNewSection()}
+                  >
+                    Save Section
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setIsAddingSectionInline(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              {/* Section Cards */}
+              {getSectionsList().map(secName => {
+                const map = getTableSectionMap();
+                const secTables = tables.filter(t => map[t] === secName);
+                const isEditingThisSec = editingSectionName === secName;
+
+                return (
+                  <div
+                    key={secName}
+                    style={{
+                      background: 'var(--bg-panel)',
+                      border: '1.5px solid var(--border)',
+                      borderRadius: '14px',
+                      padding: '20px',
+                      boxShadow: 'var(--shadow-sm)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '16px'
+                    }}
+                  >
+                    {/* Section Header */}
+                    <div style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '12px',
+                      borderBottom: '1px solid var(--border)',
+                      paddingBottom: '12px'
+                    }}>
+                      {/* Left: Section Name or Inline Rename Field */}
+                      {isEditingThisSec ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <input
+                            type="text"
+                            className="input-field"
+                            value={renameSectionInput}
+                            onChange={e => setRenameSectionInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') handleSaveRenameSection(secName, renameSectionInput);
+                              if (e.key === 'Escape') setEditingSectionName(null);
+                            }}
+                            autoFocus
+                            style={{ padding: '6px 12px', fontSize: '1rem', fontWeight: '700' }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleSaveRenameSection(secName, renameSectionInput)}
+                          >
+                            <Check size={14} /> Save
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setEditingSectionName(null)}
+                          >
+                            <X size={14} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          <h3 style={{
+                            fontSize: '1.15rem',
+                            fontWeight: '700',
+                            color: 'var(--accent)',
+                            letterSpacing: '0.5px',
+                            textTransform: 'uppercase',
+                            margin: 0
+                          }}>
+                            📍 {secName}
+                          </h3>
+                          <span style={{
+                            fontSize: '0.78rem',
+                            fontWeight: '600',
+                            background: 'var(--primary-light, rgba(184, 124, 20, 0.1))',
+                            color: 'var(--primary)',
+                            padding: '3px 10px',
+                            borderRadius: '12px'
+                          }}>
+                            {secTables.length} {secTables.length === 1 ? 'Table' : 'Tables'}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Right: Section Actions (Rename, Add Table, Delete Section) */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        {!isEditingThisSec && (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => {
+                              setEditingSectionName(secName);
+                              setRenameSectionInput(secName);
+                            }}
+                            style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem' }}
+                            title="Rename this section"
+                          >
+                            <Edit2 size={13} /> Rename
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            setAddingTableSection(secName);
+                            setNewTableNameInput('');
+                          }}
+                          style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 12px', fontSize: '0.8rem', background: 'var(--primary-light)', color: 'var(--primary)', borderColor: 'var(--primary)' }}
+                          title="Add a new table to this section"
+                        >
+                          <Plus size={14} /> Add Table
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleDeleteSection(secName)}
+                          style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem', color: 'var(--danger)', borderColor: 'rgba(239, 68, 68, 0.2)' }}
+                          title="Delete this section"
+                        >
+                          <Trash2 size={13} /> Delete Section
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Tables Grid */}
+                    <div style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))',
+                      gap: '12px',
+                      alignItems: 'stretch'
+                    }}>
+                      {secTables.map(tName => (
+                        <div
+                          key={tName}
+                          style={{
+                            background: 'var(--bg-card)',
+                            border: '1.5px solid var(--border)',
+                            borderRadius: '10px',
+                            padding: '12px 10px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            minHeight: '100px',
+                            boxShadow: 'var(--shadow-sm)',
+                            position: 'relative'
+                          }}
+                        >
+                          <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                            Table
+                          </span>
+                          <span style={{ fontSize: '1.35rem', fontWeight: '800', color: 'var(--text-main)', margin: '4px 0' }}>
+                            {tName}
+                          </span>
+
+                          {/* Action buttons on table: Edit & Delete */}
+                          <div style={{ display: 'flex', gap: '6px', width: '100%', marginTop: '6px' }}>
+                            <button
+                              type="button"
+                              onClick={() => setEditingTableObj({ oldName: tName, newName: tName, secName })}
+                              style={{
+                                flex: 1,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '3px',
+                                background: 'var(--bg-input)',
+                                border: '1px solid var(--border)',
+                                borderRadius: '6px',
+                                padding: '4px 0',
+                                cursor: 'pointer',
+                                fontSize: '0.72rem',
+                                color: 'var(--text-main)',
+                                fontWeight: '600'
+                              }}
+                              title="Rename or move table"
+                            >
+                              <Edit2 size={11} /> Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteTableDirect(tName)}
+                              style={{
+                                flex: 1,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                gap: '3px',
+                                background: '#fee2e2',
+                                border: '1px solid #fecaca',
+                                borderRadius: '6px',
+                                padding: '4px 0',
+                                cursor: 'pointer',
+                                fontSize: '0.72rem',
+                                color: '#b91c1c',
+                                fontWeight: '600'
+                              }}
+                              title="Delete table"
+                            >
+                              <Trash2 size={11} /> Delete
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+
+                      {/* Add Table Card (Inline or dashed trigger) */}
+                      {addingTableSection === secName ? (
+                        <div
+                          style={{
+                            background: 'var(--bg-panel)',
+                            border: '2px solid var(--primary)',
+                            borderRadius: '10px',
+                            padding: '10px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '8px',
+                            justifyContent: 'center',
+                            minHeight: '100px'
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="input-field"
+                            placeholder="e.g. 7, T7, P4"
+                            value={newTableNameInput}
+                            onChange={e => setNewTableNameInput(e.target.value)}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter') handleAddTableDirect(secName, newTableNameInput);
+                              if (e.key === 'Escape') setAddingTableSection(null);
+                            }}
+                            autoFocus
+                            style={{ padding: '6px 8px', fontSize: '0.85rem', textAlign: 'center', fontWeight: '700' }}
+                          />
+                          <div style={{ display: 'flex', gap: '4px' }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleAddTableDirect(secName, newTableNameInput)}
+                              style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
+                            >
+                              Add
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => setAddingTableSection(null)}
+                              style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div
+                          onClick={() => {
+                            setAddingTableSection(secName);
+                            setNewTableNameInput('');
+                          }}
+                          style={{
+                            border: '2px dashed var(--border)',
+                            borderRadius: '10px',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '4px',
+                            minHeight: '100px',
+                            cursor: 'pointer',
+                            color: 'var(--text-muted)',
+                            transition: 'all 0.2s',
+                            background: 'transparent'
+                          }}
+                          title={`Add table to ${secName}`}
+                        >
+                          <Plus size={20} />
+                          <span style={{ fontSize: '0.8rem', fontWeight: '600' }}>+ Add Table</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Big Add Section Card at the bottom */}
+              {!isAddingSectionInline && (
+                <div
+                  onClick={() => {
+                    setIsAddingSectionInline(true);
+                    setNewSectionNameInput('');
+                  }}
+                  style={{
+                    border: '2px dashed var(--primary)',
+                    borderRadius: '14px',
+                    padding: '24px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '8px',
+                    cursor: 'pointer',
+                    color: 'var(--primary)',
+                    background: 'var(--primary-light)',
+                    fontWeight: '700',
+                    fontSize: '1rem',
+                    boxShadow: 'var(--shadow-sm)'
+                  }}
+                >
+                  <Plus size={22} />
+                  <span>Add Another Floor / Dining Section</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Edit Table Modal */}
+          {editingTableObj && (
+            <div className="modal-backdrop" style={{ zIndex: 2100 }}>
+              <div className="modal-content" style={{ maxWidth: '420px', width: '90%' }}>
+                <div className="modal-header">
+                  <h3 className="modal-title">Edit Table {editingTableObj.oldName}</h3>
+                  <button className="modal-close" onClick={() => setEditingTableObj(null)}>✕</button>
+                </div>
+                <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
+                      Table Name / Number:
+                    </label>
+                    <input
+                      type="text"
+                      className="input-field"
+                      value={editingTableObj.newName}
+                      onChange={e => setEditingTableObj(prev => ({ ...prev, newName: e.target.value }))}
+                      style={{ width: '100%', padding: '8px 12px' }}
+                      autoFocus
+                    />
+                  </div>
+                  <div>
+                    <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
+                      Assign to Section / Floor:
+                    </label>
+                    <select
+                      className="input-field"
+                      value={editingTableObj.secName}
+                      onChange={e => setEditingTableObj(prev => ({ ...prev, secName: e.target.value }))}
+                      style={{ width: '100%', padding: '8px 12px' }}
+                    >
+                      {getSectionsList().map(s => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setEditingTableObj(null)}>Cancel</button>
+                  <button
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleSaveEditTable(editingTableObj.oldName, editingTableObj.newName, editingTableObj.secName)}
+                  >
+                    Save Changes
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* -------------------- ADD/EDIT GROCERY MODAL -------------------- */}
+      {showGroceryModal && (
+        <div className="modal-backdrop" style={{ zIndex: 1000 }}>
+          <div className="modal-content" style={{ maxWidth: '500px', width: '90%' }}>
+            <div className="modal-header">
+              <h3 className="modal-title">{editingGrocery ? 'Edit Raw Material' : 'Add Raw Material'}</h3>
+              <button className="modal-close" onClick={() => {
+                setShowGroceryModal(false);
+                setEditingGrocery(null);
+                setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+              }}>✕</button>
+            </div>
+
+            <form onSubmit={saveGrocery} style={{ marginTop: '10px' }}>
+              <div className="form-group">
+                <label className="form-label">Material Name</label>
+                <input
+                  type="text"
+                  className="input-field"
+                  value={groceryForm.item_name}
+                  onChange={e => setGroceryForm({ ...groceryForm, item_name: e.target.value })}
+                  required
+                  placeholder="e.g. Tomato"
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Unit of Measure</label>
+                <select
+                  className="input-field"
+                  value={groceryForm.unit}
+                  onChange={e => setGroceryForm({ ...groceryForm, unit: e.target.value })}
+                >
+                  <option value="kg">kg (Kilogram)</option>
+                  <option value="unit">unit (Count)</option>
+                  <option value="ltr">ltr (Liter)</option>
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Grocery Group / Category</label>
+                <select
+                  className="input-field"
+                  value={groceryForm.grocery_group}
+                  onChange={e => setGroceryForm({ ...groceryForm, grocery_group: e.target.value })}
+                >
+                  {groceryGroups.map(group => (
+                    <option key={group} value={group}>{group}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Current Stock</label>
+                <input
+                  type="number"
+                  step="1"
+                  className="input-field"
+                  value={groceryForm.current_stock}
+                  onChange={e => setGroceryForm({ ...groceryForm, current_stock: e.target.value })}
+                  required
+                  placeholder="e.g. 12"
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Red Alert Threshold (Critical)</label>
+                <input
+                  type="number"
+                  step="1"
+                  className="input-field"
+                  value={groceryForm.threshold_red}
+                  onChange={e => setGroceryForm({ ...groceryForm, threshold_red: e.target.value })}
+                  placeholder="e.g. 5"
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">Yellow Alert Threshold (Low)</label>
+                <input
+                  type="number"
+                  step="1"
+                  className="input-field"
+                  value={groceryForm.threshold_yellow}
+                  onChange={e => setGroceryForm({ ...groceryForm, threshold_yellow: e.target.value })}
+                  placeholder="e.g. 15"
+                />
+              </div>
+              <div className="modal-footer" style={{ borderTop: '1px solid var(--border)', paddingTop: '16px', marginTop: '16px', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => {
+                    setShowGroceryModal(false);
+                    setEditingGrocery(null);
+                    setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
+                  }}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  Save Item
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- PRINTABLE GROCERY LOW STOCK REPORT -------------------- */}
+      {printGroceryData && (
+        <div className="grocery-print-wrapper">
+          <div className="print-report-header">
+            <h2 className="print-report-title">{restaurantProfile.restaurant_name || 'Dominal Restaurant'}</h2>
+            <h3 className="print-report-subtitle">Low Stock Inventory Report</h3>
+            <div className="print-report-meta">
+              <span>Date: {printGroceryData.date}</span>
+              <span>Time: {printGroceryData.time}</span>
+            </div>
+          </div>
+          <table className="print-report-table">
+            <thead>
+              <tr>
+                <th>Item Name</th>
+                <th>Category</th>
+                <th>Current Stock</th>
+                <th>Red Threshold</th>
+                <th>Yellow Threshold</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {printGroceryData.items.map(item => {
+                const col = getStatusColor(item);
+                return (
+                  <tr key={item.id}>
+                    <td><strong>{item.item_name}</strong></td>
+                    <td>{item.grocery_group || 'Grocery'}</td>
+                    <td>{item.current_stock} {item.unit}</td>
+                    <td>{item.threshold_red} {item.unit}</td>
+                    <td>{item.threshold_yellow} {item.unit}</td>
+                    <td>
+                      <span className={col === 'red' ? 'print-status-red' : 'print-status-yellow'}>
+                        {col === 'red' ? 'Critical (Red)' : 'Low Stock (Yellow)'}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <div className="print-report-footer">
+            Generated by Dominal Cloud POS ({restaurantProfile.restaurant_name || 'Local PC'})
+          </div>
+        </div>
+      )}
+
+      <PasswordModal
+        isOpen={isOwnerModalOpen}
+        title="Owner Verification"
+        onClose={() => {
+          setIsOwnerModalOpen(false);
+          setPendingTabName(null);
+        }}
+        onSubmit={() => {
+          setIsOwnerUnlocked(true);
+          setActiveTab(pendingTabName);
+          if (pendingTabName === 'history') {
+            fetchHistoryData();
+          } else if (pendingTabName === 'revenue') {
+            fetchRevenueData();
+          } else if (pendingTabName === 'expenses') {
+            fetchExpenses();
+          } else if (pendingTabName === 'settings') {
+            fetchSettings();
+          }
+          setIsOwnerModalOpen(false);
+          setPendingTabName(null);
+        }}
+        correctPassword={ownerPassword}
+        lockoutKey="chowpati_owner_lockout"
+      />
+      {networkAlert && (
+        <div
+          className={`network-alert-popup ${networkAlert.type}`}
+          style={{
+            position: 'fixed',
+            bottom: '24px',
+            right: '24px',
+            padding: '16px 20px',
+            borderRadius: '8px',
+            background: networkAlert.type === 'error' ? 'var(--danger)' : '#10b981',
+            color: '#ffffff',
+            boxShadow: '0 10px 25px rgba(0, 0, 0, 0.25)',
+            zIndex: 10009,
+            display: 'flex',
+            alignItems: 'center',
+            animation: 'slideIn 0.3s ease-out',
+            fontWeight: '600',
+            fontSize: '0.95rem'
+          }}
+        >
+          <span>{networkAlert.message}</span>
+        </div>
+      )}
+
+      {showShortcutHelp && (
+        <div className="modal-backdrop" style={{ zIndex: 1080 }}>
+          <div className="modal-content" style={{ maxWidth: '750px', width: '90%' }}>
+            <div className="modal-header">
+              <h3 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <Layers size={20} /> Keyboard Shortcuts Reference
+              </h3>
+              <button className="modal-close" onClick={() => setShowShortcutHelp(false)}>✕</button>
+            </div>
+            <div className="modal-body" style={{ padding: '20px', maxHeight: '500px', overflowY: 'auto' }}>
+              <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
+                Type <kbd className="key-badge">Shift</kbd> + <kbd className="key-badge">?</kbd> to open/close this helper modal at any time (when not inside typing fields).
+              </p>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
+                {/* Navigation Column */}
+                <div>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Tabs Navigation</h4>
+                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                    <tbody>
+                      <tr>
+                        <td>Billing / POS:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">B</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Ongoing Tables:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">O</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Takeaways / Parcels:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">P</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Grocery Inventory:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">G</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Expenses:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">E</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Sales Revenue:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">R</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Order History:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">H</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>System Settings:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">S</kbd></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* POS Operations Column */}
+                <div>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>POS & Cart Controls</h4>
+                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                    <tbody>
+                      <tr>
+                        <td>Focus Menu Search:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">/</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Navigate Filtered Menu:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">↑</kbd> / <kbd className="key-badge">↓</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Add Selected Product:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd> (in search)</td>
+                      </tr>
+                      <tr>
+                        <td>Adjust last item quantity:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">+</kbd> / <kbd className="key-badge">-</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Toggle last item variant:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">/</kbd> (slash)</td>
+                      </tr>
+                      <tr>
+                        <td>Focus Table selector:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">T</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Focus Section selector:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">S</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Toggle Payment (Cash/Card):</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">P</kbd></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Actions & Modals Column */}
+                <div>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Checkout & KOT Actions</h4>
+                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                    <tbody>
+                      <tr>
+                        <td>Print Draft KOT:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">K</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Open Checkout Window:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">Enter</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Print Bill & Close:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd> (in Checkout)</td>
+                      </tr>
+                      <tr>
+                        <td>Clear/Cancel Cart:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">Esc</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Close Modal/Drawer:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Escape</kbd></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Waiter Approval Column */}
+                <div>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Ongoing & Waiter Requests</h4>
+                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                    <tbody>
+                      <tr>
+                        <td>Select ongoing order (1st-9th):</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">1</kbd> to <kbd className="key-badge">9</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Approve Waiter Order:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Y</kbd></td>
+                      </tr>
+                      <tr>
+                        <td>Reject Waiter Order:</td>
+                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">N</kbd></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-secondary btn-sm" onClick={() => setShowShortcutHelp(false)}>Close Reference</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* -------------------- ADMIN MOVE TABLE CONFIRMATION POPUP MODAL -------------------- */}
+      {adminMoveModalData && (
+        <div className="modal-overlay" style={{
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          width: '100vw',
+          height: '100vh',
+          background: 'rgba(0,0,0,0.5)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          zIndex: 10005,
+          backdropFilter: 'blur(2px)'
+        }}>
+          <div style={{
+            background: 'var(--bg-card)',
+            padding: '24px',
+            borderRadius: '16px',
+            maxWidth: '420px',
+            width: '90%',
+            boxShadow: '0 20px 25px -5px rgba(0,0,0,0.3)',
+            textAlign: 'center',
+            border: '1px solid var(--border)'
+          }}>
+            <div style={{ width: '52px', height: '52px', borderRadius: '50%', background: '#fef3c7', color: '#b45309', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 16px auto' }}>
+              <ArrowLeftRight size={26} />
+            </div>
+
+            <h3 style={{ fontSize: '1.25rem', margin: '0 0 8px 0', color: 'var(--text-main)', fontWeight: '700' }}>
+              Move Table Confirmation
+            </h3>
+
+            <p style={{ fontSize: '0.9rem', color: 'var(--text-muted)', margin: '0 0 16px 0' }}>
+              Are you sure you want to move this active order?
+            </p>
+
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-around',
+              background: 'var(--bg-panel)',
+              padding: '14px',
+              borderRadius: '12px',
+              border: '1px solid var(--border)',
+              marginBottom: '16px'
+            }}>
+              <div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>From Table</div>
+                <div style={{ fontWeight: '700', fontSize: '1.15rem', color: '#dc2626', marginTop: '2px' }}>
+                  Table {adminMoveModalData.sourceTable}
+                </div>
+                <span style={{ fontSize: '0.75rem', background: '#fee2e2', color: '#991b1b', padding: '2px 6px', borderRadius: '4px', fontWeight: '600' }}>
+                  {adminMoveModalData.sourceSection}
+                </span>
+              </div>
+
+              <ArrowRight size={20} style={{ color: 'var(--text-muted)' }} />
+
+              <div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>To Table</div>
+                <div style={{ fontWeight: '700', fontSize: '1.15rem', color: '#16a34a', marginTop: '2px' }}>
+                  Table {adminMoveModalData.destTable}
+                </div>
+                <span style={{ fontSize: '0.75rem', background: adminMoveModalData.isDestOccupied ? '#fef08a' : '#dcfce7', color: adminMoveModalData.isDestOccupied ? '#854d0e' : '#166534', padding: '2px 6px', borderRadius: '4px', fontWeight: '600' }}>
+                  {adminMoveModalData.destSection} {adminMoveModalData.isDestOccupied ? '(Merge)' : '(Free)'}
+                </span>
+              </div>
+            </div>
+
+            {adminMoveModalData.isDestOccupied && (
+              <div style={{ fontSize: '0.8rem', background: '#fef3c7', color: '#92400e', padding: '8px 12px', borderRadius: '8px', marginBottom: '16px', textAlign: 'left' }}>
+                <strong>Note:</strong> Table {adminMoveModalData.destTable} ({adminMoveModalData.destSection}) is currently occupied. Moving will add/merge the order items into Table {adminMoveModalData.destTable}.
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                style={{ flex: 1, padding: '10px 16px' }}
+                onClick={() => setAdminMoveModalData(null)}
+                disabled={isExecutingAdminMove}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                style={{ flex: 1, padding: '10px 16px', background: '#f59e0b', borderColor: '#d97706', color: '#ffffff', fontWeight: '700' }}
+                onClick={confirmAdminMoveTable}
+                disabled={isExecutingAdminMove}
+              >
+                {isExecutingAdminMove ? 'Moving...' : 'OK / Move Table'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

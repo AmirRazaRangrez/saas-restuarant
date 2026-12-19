@@ -32,6 +32,15 @@ function runBuilder(args) {
 try {
   console.log(`\n==> Packaging Dominal Installers for server: ${targetServerUrl}\n`);
 
+  const posAppDir = path.join(__dirname, 'pos-app');
+  if (fs.existsSync(path.join(posAppDir, 'package.json'))) {
+    console.log('==> [0/2] Building Local Chowpati POS bundle (desktop/pos-dist)...');
+    execSync('npm run build', {
+      cwd: posAppDir,
+      stdio: 'inherit',
+    });
+  }
+
   // 1. Build Client POS Installer + Portable (.exe)
   const clientPkg = JSON.parse(originalPkgRaw);
   clientPkg.name = 'dominal-cloud-pos';
@@ -63,6 +72,7 @@ try {
   adminPkg.build.nsis.shortcutName = 'Dominal SaaS Admin';
   adminPkg.build.nsis.artifactName = 'Dominal-Admin-Setup-${version}.exe';
   delete adminPkg.build.portable;
+  adminPkg.build.files = (adminPkg.build.files || []).filter((f) => f !== 'pos-dist/**/*');
   fs.writeFileSync(pkgPath, `${JSON.stringify(adminPkg, null, 2)}\n`, 'utf8');
   fs.writeFileSync(
     cfgPath,

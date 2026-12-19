@@ -152,6 +152,13 @@ function LoginForm() {
               {loading ? 'Signing in...' : 'Sign In'}
               <ArrowRight className="w-4 h-4" />
             </button>
+
+            <Link
+              href={boundCode ? `/waiter?code=${encodeURIComponent(boundCode)}` : '/waiter'}
+              className="w-full bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-semibold py-2.5 rounded-2xl text-sm flex items-center justify-center gap-2 transition"
+            >
+              <UtensilsCrossed className="w-4 h-4" /> Captain / Waiter Panel Login (/waiter)
+            </Link>
           </form>
 
           <div className="mt-7 pt-5 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">

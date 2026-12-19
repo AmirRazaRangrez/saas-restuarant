@@ -10,6 +10,84 @@ const CONFIG_FILE_NAME = 'device-config.json';
 const DEVICE_ID_FILE_NAME = 'device-id.txt';
 const CLOCK_ROLLBACK_GRACE_MS = 120 * 1000;
 
+function getPosDataDir() {
+  const dir = path.join(app.getPath('userData'), 'pos-data');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function getRestaurantDbPath(restaurantCode) {
+  const safeCode = String(restaurantCode || 'DEFAULT')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '_');
+  return path.join(getPosDataDir(), `${safeCode}.json`);
+}
+
+function readLocalRestaurantDb(restaurantCode) {
+  const filePath = getRestaurantDbPath(restaurantCode);
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error('[local-db] Failed to read local DB:', err);
+    return null;
+  }
+}
+
+function saveDailyBackupIfNeeded(restaurantCode, rawJson) {
+  try {
+    const backupsDir = path.join(getPosDataDir(), 'backups');
+    fs.mkdirSync(backupsDir, { recursive: true });
+    const safeCode = String(restaurantCode || 'DEFAULT')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9_-]/g, '_');
+    const istDate = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+    const dailyFile = path.join(backupsDir, `${safeCode}-${istDate}.json`);
+    if (!fs.existsSync(dailyFile)) {
+      fs.writeFileSync(dailyFile, rawJson, 'utf8');
+      const all = fs
+        .readdirSync(backupsDir)
+        .filter((f) => f.startsWith(`${safeCode}-`) && f.endsWith('.json'))
+        .sort();
+      while (all.length > 14) {
+        const oldest = all.shift();
+        if (oldest) fs.unlinkSync(path.join(backupsDir, oldest));
+      }
+    }
+  } catch {
+    // Non-fatal backup helper
+  }
+}
+
+function writeLocalRestaurantDb(restaurantCode, payload) {
+  const filePath = getRestaurantDbPath(restaurantCode);
+  const tmpPath = `${filePath}.tmp`;
+  const serialized = JSON.stringify(payload, null, 2);
+  fs.writeFileSync(tmpPath, serialized, 'utf8');
+  fs.renameSync(tmpPath, filePath);
+  saveDailyBackupIfNeeded(restaurantCode, serialized);
+  return filePath;
+}
+
+async function loadClientPosApp(win, cfg) {
+  if (!win) return;
+  const distHtml = path.join(__dirname, 'pos-dist', 'index.html');
+  if (!fs.existsSync(distHtml)) {
+    await dialog.showMessageBox(win, {
+      type: 'error',
+      title: 'POS Bundle Missing',
+      message: 'Local POS UI bundle (desktop/pos-dist/index.html) is missing.',
+      detail: 'Run desktop POS build before launching or packaging this installer.',
+    });
+    return;
+  }
+  win.setTitle(`${cfg.restaurantName || 'Restaurant'} (${cfg.restaurantCode || ''}) · Dominal POS`);
+  await win.loadFile(distHtml);
+}
+
 let mainWindow = null;
 let expiryWatchTimer = null;
 let clockOffsetMs = 0;
@@ -418,7 +496,7 @@ function buildAppMenu() {
       label: 'Terminal',
       submenu: [
         {
-          label: 'Billing Terminal (/pos)',
+          label: 'Billing Terminal (Chowpati POS)',
           enabled: Boolean(cfg),
           accelerator: 'CmdOrCtrl+Shift+B',
           click: () => {
@@ -429,22 +507,33 @@ function buildAppMenu() {
                 void showExpiredLockScreen(mainWindow, current, check, false);
                 return;
               }
-              mainWindow.loadURL(`${current.serverUrl}/pos`);
+              void loadClientPosApp(mainWindow, current);
             }
           },
         },
         {
-          label: 'Tables Floor Plan',
+          label: 'Export Local Database Backup (.json)...',
           enabled: Boolean(cfg),
-          click: () => {
+          click: async () => {
             const current = readDeviceConfig();
-            if (current && mainWindow) {
-              const check = evaluateLocalLicense(current);
-              if (check.locked) {
-                void showExpiredLockScreen(mainWindow, current, check, false);
-                return;
-              }
-              mainWindow.loadURL(`${current.serverUrl}/tables`);
+            if (!current || !mainWindow) return;
+            const dbData = readLocalRestaurantDb(current.restaurantCode);
+            if (!dbData) {
+              dialog.showMessageBox(mainWindow, {
+                type: 'info',
+                title: 'No Local Data Yet',
+                message: 'No restaurant billing records saved yet on this PC.',
+              });
+              return;
+            }
+            const dateStr = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+            const res = await dialog.showSaveDialog(mainWindow, {
+              title: 'Save Restaurant Local Backup',
+              defaultPath: `${current.restaurantCode}-backup-${dateStr}.json`,
+              filters: [{ name: 'JSON Backup', extensions: ['json'] }],
+            });
+            if (!res.canceled && res.filePath) {
+              fs.writeFileSync(res.filePath, JSON.stringify(dbData, null, 2), 'utf8');
             }
           },
         },
@@ -456,8 +545,8 @@ function buildAppMenu() {
           },
         },
         {
-          label: 'Print Receipt / KOT',
-          accelerator: 'CmdOrCtrl+P',
+          label: 'System Print Dialog',
+          accelerator: 'CmdOrCtrl+Shift+P',
           click: () => {
             if (mainWindow) mainWindow.webContents.print({ silent: false, printBackground: true });
           },
@@ -736,14 +825,20 @@ async function verifyTerminalAndBoot(win, cfg) {
     const updatedCfg = writeDeviceConfig({
       ...cfg,
       restaurantName: data.restaurant.name,
+      ownerName: data.restaurant.owner_name || cfg.ownerName || '',
+      ownerPhone: data.restaurant.owner_phone || cfg.ownerPhone || '',
       planTier: data.restaurant.plan_tier,
       outletName: data.outlet?.name || cfg.outletName,
+      outletAddress: data.outlet?.address || cfg.outletAddress || '',
+      outletCity: data.outlet?.city || cfg.outletCity || '',
+      outletPhone: data.outlet?.phone || cfg.outletPhone || '',
+      outletGstin: data.outlet?.gstin || cfg.outletGstin || '',
+      outletFooter: data.outlet?.receipt_footer || cfg.outletFooter || 'Thank you, Visit Again!',
       planExpiresAt: resolvedExpiry,
       suspendedLocally: Boolean(data.suspended),
       lastSeenUtcMs: Math.max(Number(cfg.lastSeenUtcMs || 0), serverNowMs),
     });
     buildAppMenu();
-    win.setTitle(`${updatedCfg.restaurantName} · Dominal Cloud POS`);
 
     const isExpired =
       Boolean(data.expired) ||
@@ -781,7 +876,7 @@ async function verifyTerminalAndBoot(win, cfg) {
       return;
     }
 
-    await win.loadURL(`${updatedCfg.serverUrl}/`);
+    await loadClientPosApp(win, updatedCfg);
   } catch (err) {
     // Offline fallback: verify cached expiry / 6:00 AM cutoff & anti-tamper guard immediately
     const localCheck = evaluateLocalLicense(cfg);
@@ -790,32 +885,9 @@ async function verifyTerminalAndBoot(win, cfg) {
       return;
     }
 
-    const choice = await dialog.showMessageBox(win, {
-      type: 'error',
-      title: 'Cannot Reach Dominal Cloud Server',
-      message: `Could not verify this terminal with ${cfg.serverUrl}`,
-      detail: `${err?.message || 'Network offline'}\n\nSubscription appears active locally, but the cloud server is unreachable.`,
-      buttons: ['Retry Verification', 'Open Unlock / Expiry Window', 'Developer: Reset Terminal'],
-      defaultId: 0,
-    });
-
-    if (choice.response === 0) {
-      await verifyTerminalAndBoot(win, cfg);
-    } else if (choice.response === 1) {
-      await showExpiredLockScreen(
-        win,
-        cfg,
-        {
-          reason: 'offline_unverified',
-          message: 'Offline mode: enter a Dominal Unlock Code or reconnect internet.',
-        },
-        false
-      );
-    } else {
-      await win.loadFile(path.join(__dirname, 'launcher.html'), {
-        query: { mode: 'reset' },
-      });
-    }
+    // Valid local subscription: boot straight into offline Local POS!
+    buildAppMenu();
+    await loadClientPosApp(win, cfg);
   }
 }
 
@@ -835,7 +907,7 @@ function createWindow() {
         ? `${cfg.restaurantName} · Dominal Cloud POS`
         : 'Dominal Cloud POS · Terminal Setup',
     icon: path.join(__dirname, 'assets', adminMode ? 'admin-icon.ico' : 'icon.ico'),
-    backgroundColor: '#0B1120',
+    backgroundColor: adminMode ? '#0B1120' : '#faf9f6',
     autoHideMenuBar: false,
     webPreferences: {
       partition: adminMode ? ADMIN_PARTITION : CLIENT_PARTITION,
@@ -920,8 +992,15 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
     restaurantId: data.restaurant.id,
     restaurantCode: data.restaurant.code,
     restaurantName: data.restaurant.name,
+    ownerName: data.restaurant.owner_name || '',
+    ownerPhone: data.restaurant.owner_phone || '',
     outletId: data.outlet.id,
     outletName: data.outlet.name,
+    outletAddress: data.outlet.address || '',
+    outletCity: data.outlet.city || '',
+    outletPhone: data.outlet.phone || '',
+    outletGstin: data.outlet.gstin || '',
+    outletFooter: data.outlet.receipt_footer || 'Thank you, Visit Again!',
     planTier: data.restaurant.plan_tier,
     planExpiresAt:
       data.planExpiresAt || data.restaurant.plan_expires_at || compute6AmExpiryAfterDays(30, serverNowMs),
@@ -939,13 +1018,7 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
   await ses.clearStorageData({ storages: ['cookies', 'localstorage'] });
 
   if (mainWindow) {
-    mainWindow.setTitle(`${nextConfig.restaurantName} · Dominal Cloud POS`);
-    const hashParams = new URLSearchParams({
-      access_token: data.session.access_token,
-      refresh_token: data.session.refresh_token,
-      next: '/',
-    });
-    await mainWindow.loadURL(`${serverUrl}/desktop-connect#${hashParams.toString()}`);
+    await loadClientPosApp(mainWindow, nextConfig);
   }
 
   return { ok: true, restaurant: data.restaurant };
@@ -998,7 +1071,7 @@ ipcMain.handle('desktop:cancel-reset', async () => {
       await showExpiredLockScreen(mainWindow, cfg, check, false);
       return;
     }
-    await mainWindow.loadURL(`${cfg.serverUrl}/pos`);
+    await loadClientPosApp(mainWindow, cfg);
   }
 });
 
@@ -1088,9 +1161,8 @@ ipcMain.handle('desktop:unlock-offline', async (_event, payload) => {
   });
   buildAppMenu();
 
-  if (serverSynced && mainWindow) {
-    mainWindow.setTitle(`${updated.restaurantName} · Dominal Cloud POS`);
-    await mainWindow.loadURL(`${updated.serverUrl}/`);
+  if (mainWindow) {
+    await loadClientPosApp(mainWindow, updated);
   }
 
   return {
@@ -1140,14 +1212,200 @@ ipcMain.handle('desktop:unlock-online', async (_event, payload) => {
   buildAppMenu();
 
   if (mainWindow) {
-    mainWindow.setTitle(`${updated.restaurantName} · Dominal Cloud POS`);
-    await mainWindow.loadURL(`${updated.serverUrl}/`);
+    await loadClientPosApp(mainWindow, updated);
   }
 
   return {
     ok: true,
     planExpiresAt: data.planExpiresAt,
   };
+});
+
+// ---------------------------------------------------------------------------
+// Local PC Database, Silent Printing & Hybrid Waiter Relay IPC
+// ---------------------------------------------------------------------------
+
+ipcMain.on('print-silent', (event) => {
+  event.sender.print(
+    { silent: true, printBackground: true, margins: { marginType: 'none' } },
+    (success, failureReason) => {
+      event.sender.send('print-done', { success, failureReason });
+    }
+  );
+});
+
+ipcMain.handle('desktop:open-reset', async () => {
+  if (mainWindow) {
+    await mainWindow.loadFile(path.join(__dirname, 'launcher.html'), {
+      query: { mode: 'reset' },
+    });
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('desktop:open-lock', async () => {
+  const cfg = readDeviceConfig();
+  if (cfg && mainWindow) {
+    const online = await checkServerReachable(cfg.serverUrl);
+    await showExpiredLockScreen(
+      mainWindow,
+      cfg,
+      {
+        reason: 'expired_6am',
+        message: 'Manual subscription unlock & validity status window.',
+      },
+      online
+    );
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('desktop:get-pos-context', () => {
+  const cfg = readDeviceConfig();
+  if (!cfg) return null;
+  return {
+    restaurantId: cfg.restaurantId,
+    restaurantCode: cfg.restaurantCode,
+    restaurantName: cfg.restaurantName || 'Dominal Restaurant',
+    outletName: cfg.outletName || 'Main Branch',
+    outletAddress: cfg.outletAddress || '',
+    outletCity: cfg.outletCity || '',
+    outletPhone: cfg.outletPhone || cfg.ownerPhone || '',
+    outletGstin: cfg.outletGstin || '',
+    outletFooter: cfg.outletFooter || 'Thank you, Visit Again!',
+    ownerName: cfg.ownerName || '',
+    ownerPhone: cfg.ownerPhone || '',
+    planTier: cfg.planTier || 'pos_only',
+    planExpiresAt: cfg.planExpiresAt || null,
+    deviceId: cfg.deviceId,
+    serverUrl: cfg.serverUrl,
+    dbFilePath: getRestaurantDbPath(cfg.restaurantCode),
+  };
+});
+
+ipcMain.handle('desktop:db-read', () => {
+  const cfg = readDeviceConfig();
+  if (!cfg) return null;
+  return readLocalRestaurantDb(cfg.restaurantCode);
+});
+
+ipcMain.handle('desktop:db-write', (_event, snapshot) => {
+  const cfg = readDeviceConfig();
+  if (!cfg) {
+    throw new Error('Terminal is not activated.');
+  }
+  const filePath = writeLocalRestaurantDb(cfg.restaurantCode, snapshot);
+  return { ok: true, filePath };
+});
+
+ipcMain.handle('desktop:db-export-backup', async () => {
+  const cfg = readDeviceConfig();
+  if (!cfg || !mainWindow) return { canceled: true };
+  const dbData = readLocalRestaurantDb(cfg.restaurantCode);
+  if (!dbData) return { canceled: true, empty: true };
+  const dateStr = new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export Restaurant Local Backup',
+    defaultPath: `${cfg.restaurantCode}-backup-${dateStr}.json`,
+    filters: [{ name: 'JSON Backup', extensions: ['json'] }],
+  });
+  if (res.canceled || !res.filePath) return { canceled: true };
+  fs.writeFileSync(res.filePath, JSON.stringify(dbData, null, 2), 'utf8');
+  return { canceled: false, filePath: res.filePath };
+});
+
+ipcMain.handle('desktop:db-import-backup', async () => {
+  const cfg = readDeviceConfig();
+  if (!cfg || !mainWindow) return { canceled: true };
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: 'Restore Restaurant Local Backup (.json)',
+    properties: ['openFile'],
+    filters: [{ name: 'JSON Backup', extensions: ['json'] }],
+  });
+  if (res.canceled || !res.filePaths?.[0]) return { canceled: true };
+  const raw = fs.readFileSync(res.filePaths[0], 'utf8');
+  const parsed = JSON.parse(raw);
+  writeLocalRestaurantDb(cfg.restaurantCode, parsed);
+  return { canceled: false, data: parsed };
+});
+
+async function callWaiterRelay(cfg, bodyPayload) {
+  const res = await fetchWithTimeout(
+    `${cfg.serverUrl}/api/desktop/waiter-relay`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: cfg.deviceId,
+        deviceSecret: cfg.deviceSecret,
+        ...bodyPayload,
+      }),
+    },
+    6500
+  );
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, data };
+}
+
+ipcMain.handle('desktop:waiter-sync', async (_event, payload) => {
+  const cfg = readDeviceConfig();
+  if (!cfg || cfg.planTier !== 'pos_waiter_kds') {
+    return { ok: false, planEnabled: false };
+  }
+  try {
+    const out = await callWaiterRelay(cfg, {
+      action: 'sync_catalog',
+      ...(payload || {}),
+    });
+    return { ok: out.ok, ...out.data };
+  } catch {
+    return { ok: false, offline: true };
+  }
+});
+
+ipcMain.handle('desktop:waiter-poll', async () => {
+  const cfg = readDeviceConfig();
+  if (!cfg || cfg.planTier !== 'pos_waiter_kds') {
+    return { ok: true, planEnabled: false, pendingOrders: [], activeRelayOrders: [] };
+  }
+  try {
+    const out = await callWaiterRelay(cfg, { action: 'poll' });
+    return { ok: out.ok, ...out.data };
+  } catch {
+    return { ok: false, offline: true, pendingOrders: [], activeRelayOrders: [] };
+  }
+});
+
+ipcMain.handle('desktop:waiter-update-status', async (_event, payload) => {
+  const cfg = readDeviceConfig();
+  if (!cfg || cfg.planTier !== 'pos_waiter_kds') {
+    return { ok: false, planEnabled: false };
+  }
+  try {
+    const out = await callWaiterRelay(cfg, {
+      action: 'update_status',
+      ...(payload || {}),
+    });
+    return { ok: out.ok, ...out.data };
+  } catch {
+    return { ok: false, offline: true };
+  }
+});
+
+ipcMain.handle('desktop:waiter-clear-settled', async (_event, payload) => {
+  const cfg = readDeviceConfig();
+  if (!cfg || cfg.planTier !== 'pos_waiter_kds') {
+    return { ok: false, planEnabled: false };
+  }
+  try {
+    const out = await callWaiterRelay(cfg, {
+      action: 'clear_settled',
+      ...(payload || {}),
+    });
+    return { ok: out.ok, ...out.data };
+  } catch {
+    return { ok: false, offline: true };
+  }
 });
 
 const gotLock = app.requestSingleInstanceLock();

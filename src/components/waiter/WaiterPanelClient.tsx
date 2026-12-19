@@ -1,845 +1,1481 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BellRing,
-  CheckCircle2,
+  ArrowLeftRight,
+  ArrowRight,
+  Check,
+  Download,
+  Eye,
+  EyeOff,
+  LogOut,
   Minus,
+  Move,
+  Package,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShoppingBag,
-  Users,
+  Star,
+  Trash2,
+  UtensilsCrossed,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import { createClient } from '@/lib/supabase/client';
-import { PosHeader } from '@/components/shared/PosHeader';
-import { FoodTypeBadge } from '@/components/shared/FoodTypeBadge';
-import { PwaInstallBanner } from '@/components/shared/PwaInstallBanner';
-import type {
-  AddonGroup,
-  AddonItem,
-  DiningArea,
-  DiningTable,
-  FoodType,
-  ItemVariant,
-  Kot,
-  MenuCategory,
-  MenuItem,
-  Order,
-  OrderItem,
-  Outlet,
-  Restaurant,
-  RestaurantStaff,
-  SelectedAddon,
-} from '@/types/pos';
+import type { WaiterRelaySessionPayload } from '@/lib/saas/waiter-session';
 
-interface DraftWaiterItem {
-  key: string;
-  menuItem: MenuItem;
-  variant: ItemVariant | null;
-  addons: SelectedAddon[];
-  quantity: number;
-  notes: string;
+interface SyncedProduct {
+  id: number | string;
+  name: string;
+  serial_number: string;
+  rate_full: number;
+  rate_half?: number | null;
+  is_best_selling?: boolean;
+  print_kot?: boolean;
 }
 
-const QUICK_NOTES = ['Less Spicy', 'Jain', 'No Onion/Garlic', 'Extra Crispy', 'Serve First'];
+interface SyncedActiveTable {
+  local_order_ref: string;
+  relay_id?: string | null;
+  token_number?: string | number | null;
+  table_number: string;
+  section?: string | null;
+  waiter_name?: string | null;
+  total_amount: number;
+  created_at?: string;
+  items?: Array<{
+    product_name: string;
+    variant?: string;
+    quantity: number;
+    rate: number;
+    subtotal: number;
+  }>;
+}
+
+interface WaiterRelayOrder {
+  id: string;
+  local_order_ref?: string | null;
+  action_type: 'new_order' | 'append_items' | 'move_table';
+  token_number?: string | null;
+  table_number: string;
+  section?: string | null;
+  order_type: 'dine-in' | 'parcel';
+  waiter_name: string;
+  status: 'pending' | 'accepted' | 'rejected';
+  items: Array<{
+    product_id: number | string;
+    product_name: string;
+    variant: 'Full' | 'Half';
+    quantity: number;
+    rate: number;
+    subtotal: number;
+  }>;
+  total_amount: number;
+  order_date: string;
+  created_at: string;
+}
+
+interface SnapshotData {
+  products?: SyncedProduct[];
+  tables?: string[];
+  sections?: string[];
+  table_sections?: Record<string, string>;
+  active_tables?: SyncedActiveTable[];
+  settings?: {
+    restaurant_name?: string;
+    restaurant_phone?: string;
+  };
+  updated_at?: string;
+}
+
+interface CartItem {
+  key: string;
+  product: SyncedProduct;
+  variant: 'Full' | 'Half';
+  rate: number;
+  quantity: number;
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+interface RelayApiResponse {
+  error?: string;
+  session?: WaiterRelaySessionPayload;
+  snapshot?: SnapshotData;
+  relayOrders?: WaiterRelayOrder[];
+}
+
+function getLocalIstDateString(): string {
+  return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function matchSearchQuery(product: SyncedProduct, query: string): boolean {
+  if (!query.trim()) return true;
+  const cleanQuery = query.trim().toLowerCase();
+  const name = String(product.name || '').toLowerCase();
+  const serial = String(product.serial_number || '').toLowerCase();
+  if (name.includes(cleanQuery) || serial.includes(cleanQuery)) return true;
+
+  const words = name.split(/\s+/).filter(Boolean);
+  const queryLetters = cleanQuery.replace(/\s+/g, '');
+  if (words.length >= queryLetters.length && queryLetters.length > 0) {
+    const initials = words.map((w) => w[0]).join('');
+    if (initials.includes(queryLetters)) return true;
+    let qIdx = 0;
+    for (let i = 0; i < words.length; i++) {
+      if (words[i][0] === queryLetters[qIdx]) {
+        qIdx++;
+        if (qIdx === queryLetters.length) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function playTone(freqA = 523.25, freqB = 783.99) {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const play = (freq: number, start: number, dur: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.14, start);
+      gain.gain.exponentialRampToValueAtTime(0.01, start + dur);
+      osc.start(start);
+      osc.stop(start + dur);
+    };
+    const now = ctx.currentTime;
+    play(freqA, now, 0.16);
+    play(freqB, now + 0.12, 0.28);
+  } catch {
+    // Ignore autoplay restriction
+  }
+}
 
 export function WaiterPanelClient({
-  restaurant,
-  outlet,
-  staff,
-  areas,
-  initialTables,
-  categories,
-  menuItems,
-  variants,
-  addonGroups,
-  addonItems,
-  itemAddonLinks,
-  initialReadyKots,
-  initialTableId = null,
+  initialSession,
+  initialRestaurantCode,
 }: {
-  restaurant: Restaurant;
-  outlet: Outlet;
-  staff: RestaurantStaff;
-  areas: DiningArea[];
-  initialTables: DiningTable[];
-  categories: MenuCategory[];
-  menuItems: MenuItem[];
-  variants: ItemVariant[];
-  addonGroups: AddonGroup[];
-  addonItems: AddonItem[];
-  itemAddonLinks: Array<{ menu_item_id: number; addon_group_id: number }>;
-  initialReadyKots: Kot[];
-  initialTableId?: number | null;
+  initialSession: WaiterRelaySessionPayload | null;
+  initialRestaurantCode: string;
 }) {
-  const supabase = useMemo(() => createClient(), []);
-  const curr = outlet.currency_symbol || '₹';
+  const [session, setSession] = useState<WaiterRelaySessionPayload | null>(initialSession);
+  const [loginForm, setLoginForm] = useState({
+    restaurantCode: initialRestaurantCode,
+    waiterName: '',
+    waiterMobile: '',
+    passkey: '',
+  });
+  const [showPasskey, setShowPasskey] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginLoading, setLoginLoading] = useState(false);
 
-  const [tables, setTables] = useState<DiningTable[]>(initialTables);
-  const [selectedTableId, setSelectedTableId] = useState<number | null>(
-    initialTableId ?? initialTables[0]?.id ?? null
-  );
-  const [pax, setPax] = useState(2);
-  const [activeOrder, setActiveOrder] = useState<Order | null>(null);
-  const [existingItems, setExistingItems] = useState<OrderItem[]>([]);
-  const [draftItems, setDraftItems] = useState<DraftWaiterItem[]>([]);
-  const [readyKots, setReadyKots] = useState<Kot[]>(initialReadyKots);
+  const [snapshot, setSnapshot] = useState<SnapshotData | null>(null);
+  const [relayOrders, setRelayOrders] = useState<WaiterRelayOrder[]>([]);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  const [categoryFilter, setCategoryFilter] = useState<'all' | number>('all');
-  const [foodFilter, setFoodFilter] = useState<'all' | FoodType>('all');
-  const [search, setSearch] = useState('');
+  const [isParcelMode, setIsParcelMode] = useState(false);
+  const [selectedSection, setSelectedSection] = useState('');
+  const [selectedTable, setSelectedTable] = useState('');
+  const [tableSuffix, setTableSuffix] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartExpanded, setCartExpanded] = useState(false);
+  const [ordersModalOpen, setOrdersModalOpen] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [clickFlash, setClickFlash] = useState<string | null>(null);
+  const [clockLabel, setClockLabel] = useState('');
 
-  // Modifier modal
-  const [modItem, setModItem] = useState<MenuItem | null>(null);
-  const [modVariantId, setModVariantId] = useState<number | null>(null);
-  const [modAddonIds, setModAddonIds] = useState<number[]>([]);
-  const [modNotes, setModNotes] = useState('');
-  const [modQty, setModQty] = useState(1);
+  const [isMoveMode, setIsMoveMode] = useState(false);
+  const [moveSource, setMoveSource] = useState<string | null>(null);
+  const [moveConfirm, setMoveConfirm] = useState<{
+    fromTable: string;
+    toTable: string;
+    fromSection: string;
+    toSection: string;
+    merged: boolean;
+    localOrderRef?: string | null;
+  } | null>(null);
 
-  const [busy, setBusy] = useState(false);
-  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const prevRelayStatusRef = useRef<Map<string, string>>(new Map());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const notify = (type: 'ok' | 'err', text: string) => {
-    setToast({ type, text });
-    setTimeout(() => setToast(null), 3500);
-  };
+  const showToast = useCallback((type: 'success' | 'error', message: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ type, message });
+    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
+  }, []);
 
-  const variantsByItem = useMemo(() => {
-    const map = new Map<number, ItemVariant[]>();
-    variants.forEach((v) => {
-      if (!v.is_available) return;
-      const list = map.get(v.menu_item_id) ?? [];
-      list.push(v);
-      map.set(v.menu_item_id, list);
-    });
-    return map;
-  }, [variants]);
+  useEffect(() => {
+    const tick = () => setClockLabel(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    tick();
+    const t = setInterval(tick, 15000);
+    return () => clearInterval(t);
+  }, []);
 
-  const addonGroupsByItem = useMemo(() => {
-    const grpMap = new Map<number, AddonGroup>();
-    addonGroups.forEach((g) => {
-      if (g.is_active) {
-        grpMap.set(g.id, {
-          ...g,
-          items: addonItems.filter((a) => a.addon_group_id === g.id && a.is_available),
-        });
-      }
-    });
-    const map = new Map<number, AddonGroup[]>();
-    itemAddonLinks.forEach((l) => {
-      const grp = grpMap.get(l.addon_group_id);
-      if (grp && grp.items && grp.items.length > 0) {
-        const list = map.get(l.menu_item_id) ?? [];
-        list.push(grp);
-        map.set(l.menu_item_id, list);
-      }
-    });
-    return map;
-  }, [addonGroups, addonItems, itemAddonLinks]);
+  useEffect(() => {
+    const handler = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
 
-  const reloadLive = useCallback(async () => {
-    const [{ data: tbls }, { data: kots }] = await Promise.all([
-      supabase
-        .from('dining_tables')
-        .select('*')
-        .eq('outlet_id', outlet.id)
-        .eq('is_active', true)
-        .order('sort_order', { ascending: true }),
-      supabase
-        .from('kots')
-        .select('*')
-        .eq('outlet_id', outlet.id)
-        .eq('status', 'ready')
-        .order('ready_at', { ascending: false }),
-    ]);
-    if (tbls) setTables(tbls as DiningTable[]);
-    if (kots) setReadyKots(kots as Kot[]);
-  }, [outlet.id, supabase]);
-
-  const loadTableOrder = useCallback(
-    async (tableId: number | null) => {
-      if (!tableId) return;
-      const tbl = tables.find((t) => t.id === tableId);
-      if (!tbl?.current_order_id) {
-        setActiveOrder(null);
-        setExistingItems([]);
+  const fetchRelayState = useCallback(async () => {
+    if (!session) return;
+    try {
+      const res = await fetch('/api/waiter/relay', { cache: 'no-store' });
+      if (res.status === 401) {
+        setSession(null);
         return;
       }
-      const [{ data: ord }, { data: items }] = await Promise.all([
-        supabase.from('orders').select('*').eq('id', tbl.current_order_id).single(),
-        supabase
-          .from('order_items')
-          .select('*')
-          .eq('order_id', tbl.current_order_id)
-          .eq('is_cancelled', false)
-          .order('id', { ascending: true }),
-      ]);
-      if (ord) {
-        setActiveOrder(ord as Order);
-        setPax((ord as Order).pax);
+      const data = (await res.json()) as RelayApiResponse;
+      if (!res.ok) {
+        setSyncError(data.error || 'Relay paused');
+        return;
       }
-      if (items) setExistingItems(items as OrderItem[]);
-    },
-    [supabase, tables]
+      setSyncError(null);
+      if (data.snapshot) setSnapshot(data.snapshot);
+      if (Array.isArray(data.relayOrders)) {
+        const nextList = data.relayOrders as WaiterRelayOrder[];
+        // Detect status changes on this waiter's own submitted orders
+        for (const order of nextList) {
+          const prev = prevRelayStatusRef.current.get(order.id);
+          if (prev === 'pending' && order.status === 'accepted') {
+            if (soundEnabled) playTone(587.33, 880);
+            showToast('success', `Accepted & KOT Printed: Table ${order.table_number}`);
+          } else if (prev === 'pending' && order.status === 'rejected') {
+            if (soundEnabled) playTone(320, 220);
+            showToast('error', `Rejected by Counter: Table ${order.table_number}`);
+          }
+          prevRelayStatusRef.current.set(order.id, order.status);
+        }
+        setRelayOrders(nextList);
+      }
+    } catch {
+      setSyncError('Offline or waiting for network...');
+    }
+  }, [session, soundEnabled, showToast]);
+
+  useEffect(() => {
+    if (!session) return;
+    const initTimer = setTimeout(() => {
+      void fetchRelayState();
+    }, 0);
+    const interval = setInterval(() => {
+      void fetchRelayState();
+    }, 3000);
+    return () => {
+      clearTimeout(initTimer);
+      clearInterval(interval);
+    };
+  }, [session, fetchRelayState]);
+
+  const sections = useMemo(() => {
+    const raw = snapshot?.sections;
+    return Array.isArray(raw) && raw.length > 0 ? raw : ['FAM', 'COM'];
+  }, [snapshot]);
+
+  const tables = useMemo(() => {
+    const raw = snapshot?.tables;
+    return Array.isArray(raw) && raw.length > 0 ? raw : ['1A', '1B', '2', '3', '4', '5'];
+  }, [snapshot]);
+
+  const tableSectionMap = useMemo(() => {
+    const map: Record<string, string> = { ...(snapshot?.table_sections || {}) };
+    tables.forEach((t) => {
+      if (!map[t]) map[t] = sections[0] || 'FAM';
+    });
+    return map;
+  }, [snapshot, tables, sections]);
+
+  const activeSection = selectedSection || sections[0] || 'FAM';
+
+  const visibleTables = useMemo(() => {
+    if (!activeSection) return tables;
+    const filtered = tables.filter((t) => tableSectionMap[t] === activeSection);
+    return filtered.length > 0 ? filtered : tables;
+  }, [tables, activeSection, tableSectionMap]);
+
+  const activeTable = selectedTable || visibleTables[0] || tables[0] || '';
+
+  const activeTableMap = useMemo(() => {
+    const map = new Map<string, SyncedActiveTable>();
+    for (const active of snapshot?.active_tables || []) {
+      map.set(active.table_number, active);
+    }
+    return map;
+  }, [snapshot]);
+
+  const pendingByTable = useMemo(() => {
+    const map = new Map<string, WaiterRelayOrder[]>();
+    for (const ro of relayOrders) {
+      if (ro.status === 'pending' && ro.action_type !== 'move_table') {
+        const list = map.get(ro.table_number) || [];
+        list.push(ro);
+        map.set(ro.table_number, list);
+      }
+    }
+    return map;
+  }, [relayOrders]);
+
+  const filteredProducts = useMemo(() => {
+    const list = snapshot?.products || [];
+    const sorted = [...list].sort((a, b) => {
+      if (Boolean(a.is_best_selling) !== Boolean(b.is_best_selling)) {
+        return a.is_best_selling ? -1 : 1;
+      }
+      return String(a.name).localeCompare(String(b.name));
+    });
+    return sorted.filter((p) => matchSearchQuery(p, searchQuery));
+  }, [snapshot, searchQuery]);
+
+  const cartTotal = useMemo(
+    () => cart.reduce((sum, item) => sum + item.rate * item.quantity, 0),
+    [cart]
   );
 
-  useEffect(() => {
-    if (!selectedTableId) return;
-    const tbl = tables.find((t) => t.id === selectedTableId);
-    if (!tbl?.current_order_id) return;
+  const addToCart = (product: SyncedProduct, variant: 'Full' | 'Half') => {
+    const rate = variant === 'Half' && product.rate_half ? Number(product.rate_half) : Number(product.rate_full);
+    const key = `${product.id}_${variant}`;
+    setClickFlash(key);
+    setTimeout(() => setClickFlash(null), 160);
 
-    let active = true;
-    Promise.all([
-      supabase.from('orders').select('*').eq('id', tbl.current_order_id).single(),
-      supabase
-        .from('order_items')
-        .select('*')
-        .eq('order_id', tbl.current_order_id)
-        .eq('is_cancelled', false)
-        .order('id', { ascending: true }),
-    ]).then(([{ data: ord }, { data: items }]) => {
-      if (!active) return;
-      if (ord) {
-        setActiveOrder(ord as Order);
-        setPax((ord as Order).pax);
-      }
-      if (items) setExistingItems(items as OrderItem[]);
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [selectedTableId, supabase, tables]);
-
-  useEffect(() => {
-    const channel = supabase
-      .channel(`waiter-sync-${outlet.id}`)
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'dining_tables',
-          filter: `outlet_id=eq.${outlet.id}`,
-        },
-        reloadLive
-      )
-      .on(
-        'postgres_changes',
-        {
-          event: '*',
-          schema: 'public',
-          table: 'kots',
-          filter: `outlet_id=eq.${outlet.id}`,
-        },
-        reloadLive
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [outlet.id, reloadLive, supabase]);
-
-  function addDraft(
-    menuItem: MenuItem,
-    variant: ItemVariant | null = null,
-    addons: SelectedAddon[] = [],
-    qty = 1,
-    notes = ''
-  ) {
-    const addonKey = addons
-      .map((a) => a.id)
-      .sort((a, b) => a - b)
-      .join(',');
-    const key = `${menuItem.id}|${variant?.id ?? 0}|${addonKey}|${notes.trim()}`;
-    setDraftItems((prev) => {
-      const idx = prev.findIndex((d) => d.key === key);
+    setCart((prev) => {
+      const idx = prev.findIndex((c) => c.key === key);
       if (idx >= 0) {
         const next = [...prev];
-        next[idx] = { ...next[idx], quantity: next[idx].quantity + qty };
+        next[idx] = { ...next[idx], quantity: next[idx].quantity + 1 };
         return next;
       }
-      return [...prev, { key, menuItem, variant, addons, quantity: qty, notes }];
+      return [...prev, { key, product, variant, rate, quantity: 1 }];
     });
-  }
+  };
 
-  function handleMenuTap(item: MenuItem) {
-    if (!item.is_available) return;
-    const itemVars = variantsByItem.get(item.id) ?? [];
-    const itemGrps = addonGroupsByItem.get(item.id) ?? [];
-    if (itemVars.length > 0 || itemGrps.length > 0) {
-      setModItem(item);
-      setModVariantId(itemVars.find((v) => v.is_default)?.id ?? itemVars[0]?.id ?? null);
-      setModAddonIds([]);
-      setModNotes('');
-      setModQty(1);
-    } else {
-      addDraft(item);
-    }
-  }
+  const updateCartQty = (key: string, delta: number) => {
+    setCart((prev) =>
+      prev
+        .map((c) => (c.key === key ? { ...c, quantity: c.quantity + delta } : c))
+        .filter((c) => c.quantity > 0)
+    );
+  };
 
-  async function handleFireKot() {
-    if (!selectedTableId) {
-      notify('err', 'Please select a dining table');
-      return;
-    }
-    if (draftItems.length === 0) {
-      notify('err', 'Add items to send a KOT to kitchen');
-      return;
-    }
-    setBusy(true);
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setLoginLoading(true);
     try {
-      const itemsPayload = draftItems.map((d) => ({
-        menu_item_id: d.menuItem.id,
-        variant_id: d.variant?.id ?? null,
-        addons: d.addons.map((a) => ({ id: a.id })),
-        quantity: d.quantity,
-        notes: d.notes || null,
-      }));
-
-      const { data, error } = await supabase.rpc('save_order_and_kot', {
-        p_outlet_id: outlet.id,
-        p_order_id: activeOrder?.id ?? null,
-        p_order_type: 'dine_in',
-        p_table_id: selectedTableId,
-        p_pax: pax,
-        p_items: itemsPayload,
-        p_send_kot: true,
-        p_is_hold: false,
-        p_acting_staff_id: staff.id,
+      const res = await fetch('/api/waiter/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'login',
+          ...loginForm,
+        }),
       });
-
-      if (error) {
-        notify('err', error.message);
+      const data = (await res.json()) as RelayApiResponse;
+      if (!res.ok) {
+        setLoginError(data.error || 'Could not sign in');
         return;
       }
-
-      const res = data as { order: Order; created_kots: Array<{ kot_number: number }> };
-      setDraftItems([]);
-      await reloadLive();
-      await loadTableOrder(selectedTableId);
-      const kotNums = (res.created_kots ?? []).map((k) => `#${k.kot_number}`).join(', ');
-      notify('ok', `KOT ${kotNums} sent to Kitchen Display!`);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function markKotServed(kotId: number) {
-    const { error } = await supabase.rpc('update_kot_status', {
-      p_kot_id: kotId,
-      p_status: 'served',
-    });
-    if (!error) {
-      await reloadLive();
-      notify('ok', 'Marked KOT as Served');
-    }
-  }
-
-  const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return menuItems.filter((m) => {
-      if (!m.is_available) return false;
-      if (foodFilter !== 'all' && m.food_type !== foodFilter) return false;
-      if (q) {
-        return (
-          m.name.toLowerCase().includes(q) ||
-          (m.shortcode ?? '').toLowerCase().includes(q)
-        );
+      if (data.session) {
+        setSession(data.session);
+        showToast('success', `Welcome ${data.session.waiterName}! Waiter Terminal ready.`);
       }
-      if (categoryFilter === 'all') return true;
-      return m.category_id === categoryFilter;
+      if (data.snapshot) setSnapshot(data.snapshot);
+      if (Array.isArray(data.relayOrders)) setRelayOrders(data.relayOrders);
+    } catch {
+      setLoginError('Network error reaching Dominal server.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/waiter/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'logout' }),
+    }).catch(() => null);
+    setSession(null);
+    setSnapshot(null);
+    setRelayOrders([]);
+    setCart([]);
+  };
+
+  const fullTargetTable = isParcelMode ? 'Parcel' : `${activeTable}${tableSuffix}`;
+  const targetSection = isParcelMode ? 'PARCEL' : tableSectionMap[activeTable] || activeSection || 'FAM';
+  const existingOccupiedForTarget = !isParcelMode ? activeTableMap.get(fullTargetTable) : undefined;
+
+  const handleSubmitOrder = async () => {
+    if (cart.length === 0 || submitting) return;
+    if (!isParcelMode && !activeTable) {
+      showToast('error', 'Select a table first.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/waiter/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'submit_order',
+          actionType: existingOccupiedForTarget ? 'append_items' : 'new_order',
+          localOrderRef: existingOccupiedForTarget?.local_order_ref ?? null,
+          tableNumber: fullTargetTable,
+          section: targetSection,
+          orderType: isParcelMode ? 'parcel' : 'dine-in',
+          orderDate: getLocalIstDateString(),
+          totalAmount: cartTotal,
+          items: cart.map((c) => ({
+            product_id: c.product.id,
+            product_name: c.product.name,
+            variant: c.variant,
+            quantity: c.quantity,
+            rate: c.rate,
+            subtotal: c.rate * c.quantity,
+          })),
+        }),
+      });
+      const data = (await res.json()) as RelayApiResponse;
+      if (!res.ok) {
+        showToast('error', data.error || 'Failed to send order to counter.');
+        return;
+      }
+      if (soundEnabled) playTone(523.25, 659.25);
+      setCart([]);
+      setCartExpanded(false);
+      showToast(
+        'success',
+        `Sent ${isParcelMode ? 'Parcel' : `Table ${fullTargetTable}`} order to Counter!`
+      );
+      void fetchRelayState();
+    } catch {
+      showToast('error', 'Network error sending order.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleTableCardClick = (tbl: string) => {
+    if (!isMoveMode) {
+      setSelectedTable(tbl);
+      return;
+    }
+    if (!moveSource) {
+      if (!activeTableMap.has(tbl)) {
+        showToast('error', `Table ${tbl} is free. Tap an Occupied table first.`);
+        return;
+      }
+      setMoveSource(tbl);
+      return;
+    }
+    if (moveSource === tbl) {
+      setMoveSource(null);
+      return;
+    }
+    const active = activeTableMap.get(moveSource);
+    setMoveConfirm({
+      fromTable: moveSource,
+      toTable: tbl,
+      fromSection: tableSectionMap[moveSource] || selectedSection,
+      toSection: tableSectionMap[tbl] || selectedSection,
+      merged: activeTableMap.has(tbl),
+      localOrderRef: active?.local_order_ref ?? null,
     });
-  }, [categoryFilter, foodFilter, menuItems, search]);
+  };
 
-  const draftTotal = useMemo(() => {
-    return draftItems.reduce((sum, d) => {
-      const unit =
-        (d.variant ? Number(d.variant.price) : Number(d.menuItem.base_price)) +
-        d.addons.reduce((s, a) => s + a.price, 0);
-      return sum + unit * d.quantity;
-    }, 0);
-  }, [draftItems]);
+  const confirmMoveTable = async () => {
+    if (!moveConfirm) return;
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/waiter/relay', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'move_table',
+          ...moveConfirm,
+          orderDate: getLocalIstDateString(),
+        }),
+      });
+      const data = (await res.json()) as RelayApiResponse;
+      if (!res.ok) {
+        showToast('error', data.error || 'Table move failed.');
+        return;
+      }
+      showToast('success', `Requested move: Table ${moveConfirm.fromTable} -> ${moveConfirm.toTable}`);
+      setMoveConfirm(null);
+      setMoveSource(null);
+      setIsMoveMode(false);
+      void fetchRelayState();
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
-  const selectedTable = tables.find((t) => t.id === selectedTableId) ?? null;
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    await installPrompt.userChoice;
+    setInstallPrompt(null);
+  };
 
-  return (
-    <div className="min-h-screen bg-[#F5F6FA] flex flex-col">
-      <PwaInstallBanner roleLabel="Dominal Waiter App" />
-      <PosHeader restaurant={restaurant} outlet={outlet} staff={staff} />
-
-      {toast && (
+  // -------------------- FIRST-TIME WAITER REGISTRATION SCREEN --------------------
+  if (!session) {
+    return (
+      <div
+        style={{
+          minHeight: '100vh',
+          background: 'linear-gradient(160deg, #faf9f6 0%, #f3efe4 100%)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '20px',
+          fontFamily: 'Inter, system-ui, sans-serif',
+        }}
+      >
         <div
-          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-5 py-3 rounded-2xl shadow-xl border text-xs font-semibold text-white backdrop-blur-md ${
-            toast.type === 'ok'
-              ? 'bg-emerald-600/95 border-emerald-400/40'
-              : 'bg-rose-600/95 border-rose-400/40'
-          }`}
+          style={{
+            width: '100%',
+            maxWidth: '420px',
+            background: '#ffffff',
+            borderRadius: '20px',
+            border: '1px solid #e7dcc8',
+            boxShadow: '0 20px 45px rgba(184, 124, 20, 0.12)',
+            padding: '28px 24px',
+          }}
         >
-          {toast.text}
-        </div>
-      )}
-
-      {/* Ready-to-Serve Kitchen Alerts */}
-      {readyKots.length > 0 && (
-        <div className="bg-gradient-to-r from-emerald-600 to-teal-600 text-white px-4 py-2.5 flex items-center gap-3 overflow-x-auto no-scrollbar shadow-sm">
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider shrink-0">
-            <BellRing className="w-4 h-4 animate-bounce" />
-            Ready at Kitchen
-          </span>
-          {readyKots.map((k) => (
+          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '18px' }}>
             <div
-              key={k.id}
-              className="inline-flex items-center gap-2 bg-white/15 backdrop-blur-sm border border-white/20 px-3 py-1 rounded-full text-xs shrink-0"
+              style={{
+                width: '44px',
+                height: '44px',
+                borderRadius: '12px',
+                background: 'linear-gradient(135deg, #b87c14, #d99b26)',
+                color: '#ffffff',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
             >
-              <span className="font-semibold">
-                {k.table_label ? `Table ${k.table_label}` : 'Takeaway'} · KOT #{k.kot_number} (
-                {k.station_name})
-              </span>
-              <button
-                type="button"
-                onClick={() => markKotServed(k.id)}
-                className="bg-white text-emerald-700 font-bold px-2.5 py-0.5 rounded-full text-[10px] hover:bg-emerald-50 active:scale-95 transition cursor-pointer"
-              >
-                Served
-              </button>
+              <UtensilsCrossed size={22} />
             </div>
-          ))}
-        </div>
-      )}
-
-      {/* Main Split iPadOS Waiter Workspace */}
-      <div className="flex-1 flex flex-col lg:flex-row gap-3 p-2.5 sm:p-3.5 min-h-0">
-        {/* Left: Table Strip + Touch Menu */}
-        <div className="flex-1 flex flex-col gap-3 min-w-0">
-          {/* Table Horizontal Bar */}
-          <div className="ios-card rounded-3xl p-3 space-y-2.5">
-            <div className="flex items-center justify-between px-1">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                1. Tap Dining Table
-              </span>
-              <div className="inline-flex items-center gap-1.5 bg-slate-100/90 border border-slate-200/70 rounded-xl px-2 py-1 text-xs">
-                <Users className="w-3.5 h-3.5 text-slate-400" />
-                <span className="text-[11px] font-medium text-slate-500">Pax</span>
-                <button
-                  type="button"
-                  onClick={() => setPax((p) => Math.max(1, p - 1))}
-                  className="px-1.5 py-0.5 hover:bg-white rounded-lg font-bold text-slate-700 cursor-pointer"
-                >
-                  -
-                </button>
-                <span className="font-bold w-4 text-center tabular-nums">{pax}</span>
-                <button
-                  type="button"
-                  onClick={() => setPax((p) => p + 1)}
-                  className="px-1.5 py-0.5 hover:bg-white rounded-lg font-bold text-slate-700 cursor-pointer"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
-              {tables.map((t) => {
-                const selected = t.id === selectedTableId;
-                const area = areas.find((a) => a.id === t.area_id);
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedTableId(t.id);
-                      setDraftItems([]);
-                      if (!t.current_order_id) {
-                        setActiveOrder(null);
-                        setExistingItems([]);
-                      }
-                    }}
-                    className={`px-3.5 py-2.5 rounded-2xl border text-left shrink-0 min-w-[90px] active:scale-[0.97] transition cursor-pointer ${
-                      selected
-                        ? 'border-rose-500 bg-rose-50 ring-2 ring-rose-500/20 shadow-xs'
-                        : t.status === 'running'
-                        ? 'border-rose-200 bg-rose-50/50 hover:border-rose-300'
-                        : t.status === 'printed'
-                        ? 'border-amber-300 bg-amber-50/70 hover:border-amber-400'
-                        : 'border-slate-200 bg-white hover:border-slate-300'
-                    }`}
-                  >
-                    <p className="font-bold text-xs text-slate-900">{t.table_number}</p>
-                    <p className="text-[10px] font-medium text-slate-500 truncate mt-0.5">
-                      {t.status === 'vacant' ? area?.name ?? 'Vacant' : t.status.toUpperCase()}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Search & Category Chips */}
-          <div className="ios-card rounded-2xl p-2.5 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[180px]">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search dish or shortcode..."
-                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-100/85 hover:bg-slate-100 focus:bg-white border border-transparent focus:border-rose-300 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/15 transition"
-                />
-              </div>
-              <div className="flex items-center gap-1 bg-slate-100/90 p-1 rounded-xl border border-slate-200/70">
-                {(['all', 'veg', 'non_veg', 'beverage'] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFoodFilter(f)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold active:scale-[0.97] transition cursor-pointer ${
-                      foodFilter === f
-                        ? 'bg-slate-900 text-white shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {f === 'all' ? 'All' : f === 'non_veg' ? 'Non-Veg' : f.toUpperCase()}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              <button
-                type="button"
-                onClick={() => setCategoryFilter('all')}
-                className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 active:scale-[0.97] transition cursor-pointer ${
-                  categoryFilter === 'all'
-                    ? 'bg-gradient-to-r from-rose-600 to-rose-500 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
-                }`}
-              >
-                All Dishes
-              </button>
-              {categories.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => setCategoryFilter(c.id)}
-                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold shrink-0 active:scale-[0.97] transition cursor-pointer ${
-                    categoryFilter === c.id
-                      ? 'bg-gradient-to-r from-rose-600 to-rose-500 text-white shadow-xs'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
-                  }`}
-                >
-                  {c.name}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Touch Menu Grid */}
-          <div className="flex-1 overflow-y-auto pr-0.5 pb-1">
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
-              {filteredItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleMenuTap(item)}
-                  className="bg-white rounded-2xl p-3.5 border border-slate-200/80 shadow-[0_1px_2px_rgba(15,23,42,0.03),0_4px_14px_-6px_rgba(15,23,42,0.07)] hover:border-rose-300/80 hover:shadow-md active:scale-[0.97] transition text-left flex flex-col justify-between min-h-[100px] cursor-pointer"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <span className="text-[13px] font-semibold tracking-tight text-slate-900 line-clamp-2">
-                      {item.name}
-                    </span>
-                    <FoodTypeBadge type={item.food_type} />
-                  </div>
-                  <div className="flex items-center justify-between pt-2.5 mt-2 border-t border-slate-100">
-                    <span className="text-sm font-bold text-slate-900 tabular-nums">
-                      <span className="text-slate-400 text-xs font-semibold mr-0.5">{curr}</span>
-                      {Number(item.base_price).toFixed(0)}
-                    </span>
-                    <span className="w-7 h-7 rounded-full bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center">
-                      <Plus className="w-3.5 h-3.5" />
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Floating Waiter KOT Drawer */}
-        <aside className="w-full lg:w-[390px] ios-card rounded-3xl flex flex-col shrink-0 overflow-hidden max-h-[calc(100vh-80px)]">
-          <div className="px-4 py-3.5 bg-slate-900 text-white flex items-center justify-between">
             <div>
-              <p className="text-xs font-bold tracking-tight">
-                {selectedTable
-                  ? `Table ${selectedTable.table_number} · Captain Order`
-                  : 'Select a Table'}
-              </p>
-              <p className="text-[11px] text-slate-300 tabular-nums">
-                {activeOrder
-                  ? `Running Order ${activeOrder.order_number} · ${curr}${Number(
-                      activeOrder.grand_total
-                    ).toFixed(0)}`
-                  : 'New Table Order'}
-              </p>
-            </div>
-            <div className="w-9 h-9 rounded-2xl bg-rose-500/20 border border-rose-400/30 flex items-center justify-center">
-              <ShoppingBag className="w-4 h-4 text-rose-400" />
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#b87c14', textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                Dominal Plan 2 · Captain PWA
+              </div>
+              <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 800, color: '#0f172a' }}>
+                Waiter Terminal Login
+              </h1>
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
-            {/* Already Sent Kitchen Items */}
-            {existingItems.length > 0 && (
-              <div className="p-3.5 bg-slate-50/80 space-y-2">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Already Sent to Kitchen ({existingItems.length})
-                </p>
-                {existingItems.map((ei) => (
-                  <div
-                    key={ei.id}
-                    className="flex items-center justify-between text-xs text-slate-700"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                      {ei.item_name}
-                      {ei.variant_name ? ` (${ei.variant_name})` : ''}
-                    </span>
-                    <span className="font-bold tabular-nums">x{ei.quantity}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* New KOT Draft Items */}
-            {draftItems.length === 0 ? (
-              <div className="p-10 text-center text-xs text-slate-400 space-y-1">
-                <p className="font-semibold text-slate-500">No items queued</p>
-                <p>Tap dishes from the menu to queue a new KOT for the kitchen.</p>
-              </div>
-            ) : (
-              draftItems.map((d) => (
-                <div key={d.key} className="p-3.5 space-y-2 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <p className="font-semibold text-slate-900">
-                        {d.menuItem.name}
-                        {d.variant ? ` (${d.variant.name})` : ''}
-                      </p>
-                      {d.addons.length > 0 && (
-                        <p className="text-[10px] text-slate-500">
-                          + {d.addons.map((a) => a.name).join(', ')}
-                        </p>
-                      )}
-                    </div>
-                    <div className="inline-flex items-center gap-1 bg-slate-100/90 border border-slate-200/80 rounded-xl p-0.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDraftItems((prev) =>
-                            prev
-                              .map((x) =>
-                                x.key === d.key ? { ...x, quantity: x.quantity - 1 } : x
-                              )
-                              .filter((x) => x.quantity > 0)
-                          )
-                        }
-                        className="p-1.5 hover:bg-white rounded-lg transition cursor-pointer"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="px-2 font-bold tabular-nums">{d.quantity}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDraftItems((prev) =>
-                            prev.map((x) =>
-                              x.key === d.key ? { ...x, quantity: x.quantity + 1 } : x
-                            )
-                          )
-                        }
-                        className="p-1.5 hover:bg-white rounded-lg transition cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    type="text"
-                    value={d.notes}
-                    onChange={(e) =>
-                      setDraftItems((prev) =>
-                        prev.map((x) => (x.key === d.key ? { ...x, notes: e.target.value } : x))
-                      )
-                    }
-                    placeholder="Kitchen note (e.g. Less spicy, Jain)..."
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-2.5 py-1.5 text-[11px] focus:outline-none focus:border-rose-400"
-                  />
-                </div>
-              ))
-            )}
-          </div>
-
-          <div className="p-3.5 border-t border-slate-200/80 bg-slate-50/80 space-y-3">
-            <div className="flex items-center justify-between text-xs font-bold">
-              <span className="text-slate-500">New KOT Est. Subtotal</span>
-              <span className="text-base font-extrabold text-slate-900 tabular-nums">
-                {curr}
-                {draftTotal.toFixed(0)}
-              </span>
-            </div>
+          {installPrompt && (
             <button
               type="button"
-              disabled={busy || draftItems.length === 0 || !selectedTableId}
-              onClick={handleFireKot}
-              className="w-full bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 disabled:opacity-50 text-white font-semibold py-3 rounded-2xl text-sm shadow-sm shadow-rose-500/25 inline-flex items-center justify-center gap-2 active:scale-[0.98] transition cursor-pointer"
+              onClick={handleInstallPwa}
+              style={{
+                width: '100%',
+                marginBottom: '14px',
+                padding: '10px 14px',
+                borderRadius: '12px',
+                background: '#0f766e',
+                color: '#ffffff',
+                fontWeight: 700,
+                fontSize: '0.85rem',
+                border: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: '8px',
+                cursor: 'pointer',
+              }}
             >
-              <Send className="w-4 h-4" />
-              {busy ? 'Sending KOT...' : 'Send KOT to Kitchen'}
+              <Download size={16} /> Install Waiter App on Phone
             </button>
-          </div>
-        </aside>
-      </div>
+          )}
 
-      {/* Modifier Modal */}
-      {modItem && (
-        <div className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full max-h-[88vh] overflow-y-auto p-6 shadow-2xl border border-slate-200/80 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <FoodTypeBadge type={modItem.food_type} />
-                <h3 className="font-bold text-slate-900 tracking-tight">{modItem.name}</h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setModItem(null)}
-                className="p-2 rounded-full hover:bg-slate-100 text-slate-500 transition cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
+          {loginError && (
+            <div
+              style={{
+                background: '#fef2f2',
+                border: '1px solid #fecaca',
+                color: '#b91c1c',
+                padding: '10px 12px',
+                borderRadius: '10px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                marginBottom: '14px',
+              }}
+            >
+              {loginError}
             </div>
+          )}
 
-            {(variantsByItem.get(modItem.id)?.length ?? 0) > 0 && (
-              <div className="grid grid-cols-2 gap-2">
-                {(variantsByItem.get(modItem.id) ?? []).map((v) => (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => setModVariantId(v.id)}
-                    className={`p-3 rounded-2xl border text-xs font-semibold flex justify-between active:scale-[0.98] transition cursor-pointer ${
-                      modVariantId === v.id
-                        ? 'border-rose-500 bg-rose-50 text-rose-700 ring-1 ring-rose-500/20'
-                        : 'border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span>{v.name}</span>
-                    <span className="tabular-nums font-bold">
-                      {curr}
-                      {Number(v.price).toFixed(0)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {(addonGroupsByItem.get(modItem.id) ?? []).map((grp) => (
-              <div key={grp.id}>
-                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                  {grp.name}
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {(grp.items ?? []).map((a) => {
-                    const active = modAddonIds.includes(a.id);
-                    return (
-                      <button
-                        key={a.id}
-                        type="button"
-                        onClick={() =>
-                          setModAddonIds((prev) =>
-                            active ? prev.filter((id) => id !== a.id) : [...prev, a.id]
-                          )
-                        }
-                        className={`p-2.5 rounded-xl border text-xs flex justify-between active:scale-[0.98] transition cursor-pointer ${
-                          active
-                            ? 'border-rose-500 bg-rose-50 font-semibold text-rose-700'
-                            : 'border-slate-200 hover:bg-slate-50'
-                        }`}
-                      >
-                        <span className="truncate">{a.name}</span>
-                        <span className="tabular-nums">
-                          +{curr}
-                          {Number(a.price).toFixed(0)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ))}
-
-            <div className="space-y-2.5">
-              <div className="flex flex-wrap gap-1.5">
-                {QUICK_NOTES.map((qn) => (
-                  <button
-                    key={qn}
-                    type="button"
-                    onClick={() => setModNotes((prev) => (prev ? `${prev}, ${qn}` : qn))}
-                    className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-slate-200 text-[11px] font-medium active:scale-95 transition cursor-pointer"
-                  >
-                    + {qn}
-                  </button>
-                ))}
-              </div>
+          <form onSubmit={handleLoginSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                Restaurant ID *
+              </label>
               <input
                 type="text"
-                value={modNotes}
-                onChange={(e) => setModNotes(e.target.value)}
-                placeholder="Custom kitchen instruction..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
+                required
+                placeholder="e.g. REST-23004"
+                value={loginForm.restaurantCode}
+                onChange={(e) => setLoginForm({ ...loginForm, restaurantCode: e.target.value.toUpperCase() })}
+                style={{
+                  width: '100%',
+                  padding: '11px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid #cbd5e1',
+                  fontSize: '0.95rem',
+                  fontWeight: 700,
+                  letterSpacing: '0.04em',
+                }}
               />
             </div>
 
-            <div className="flex items-center justify-between pt-3 border-t border-slate-100">
-              <div className="inline-flex items-center gap-2 bg-slate-100/90 border border-slate-200/80 rounded-2xl p-1">
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                Waiter / Captain Name *
+              </label>
+              <input
+                type="text"
+                required
+                placeholder="e.g. Raju"
+                value={loginForm.waiterName}
+                onChange={(e) => setLoginForm({ ...loginForm, waiterName: e.target.value })}
+                style={{
+                  width: '100%',
+                  padding: '11px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid #cbd5e1',
+                  fontSize: '0.95rem',
+                }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                Mobile Number (Optional)
+              </label>
+              <input
+                type="tel"
+                placeholder="9876543210"
+                value={loginForm.waiterMobile}
+                onChange={(e) => setLoginForm({ ...loginForm, waiterMobile: e.target.value })}
+                style={{
+                  width: '100%',
+                  padding: '11px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid #cbd5e1',
+                  fontSize: '0.95rem',
+                }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '0.78rem', fontWeight: 700, color: '#334155', marginBottom: '4px' }}>
+                Waiter Passcode / PIN *
+              </label>
+              <div style={{ position: 'relative' }}>
+                <input
+                  type={showPasskey ? 'text' : 'password'}
+                  required
+                  placeholder="Enter Waiter PIN or Owner Password"
+                  value={loginForm.passkey}
+                  onChange={(e) => setLoginForm({ ...loginForm, passkey: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: '11px 40px 11px 12px',
+                    borderRadius: '10px',
+                    border: '1px solid #cbd5e1',
+                    fontSize: '0.95rem',
+                  }}
+                />
                 <button
                   type="button"
-                  onClick={() => setModQty((q) => Math.max(1, q - 1))}
-                  className="p-1.5 hover:bg-white rounded-xl transition cursor-pointer"
+                  onClick={() => setShowPasskey((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    right: '10px',
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    background: 'none',
+                    border: 'none',
+                    color: '#64748b',
+                    cursor: 'pointer',
+                  }}
                 >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
-                <span className="font-bold text-sm px-2.5 tabular-nums">{modQty}</span>
-                <button
-                  type="button"
-                  onClick={() => setModQty((q) => q + 1)}
-                  className="p-1.5 hover:bg-white rounded-xl transition cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
+                  {showPasskey ? <EyeOff size={18} /> : <Eye size={18} />}
                 </button>
               </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loginLoading}
+              style={{
+                marginTop: '6px',
+                padding: '13px',
+                borderRadius: '12px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #b87c14, #d99b26)',
+                color: '#ffffff',
+                fontWeight: 800,
+                fontSize: '0.95rem',
+                cursor: 'pointer',
+                boxShadow: '0 8px 20px rgba(184, 124, 20, 0.25)',
+              }}
+            >
+              {loginLoading ? 'Verifying Restaurant...' : 'Register & Open Waiter POS'}
+            </button>
+          </form>
+
+          <p style={{ marginTop: '14px', fontSize: '0.74rem', color: '#64748b', textAlign: 'center', lineHeight: 1.5 }}>
+            Orders sent here go directly to the counter PC for instant KOT release and are automatically cleared from the cloud once the final bill settles.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // -------------------- CHOWPATI WAITER PANEL MOBILE UI --------------------
+  const pendingCount = relayOrders.filter((r) => r.status === 'pending').length;
+
+  return (
+    <div
+      style={{
+        minHeight: '100vh',
+        background: '#faf9f6',
+        color: '#0f172a',
+        fontFamily: 'Inter, system-ui, sans-serif',
+        paddingBottom: '120px',
+      }}
+    >
+      {/* Top Luxury Bar */}
+      <header
+        style={{
+          position: 'sticky',
+          top: 0,
+          zIndex: 40,
+          background: '#ffffff',
+          borderBottom: '1px solid #e7dcc8',
+          padding: '10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '8px',
+          boxShadow: '0 2px 10px rgba(0,0,0,0.04)',
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontWeight: 800, fontSize: '1rem', color: '#0f172a', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+            {snapshot?.settings?.restaurant_name || session.restaurantName}
+          </div>
+          <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#b87c14', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <span>{session.restaurantCode}</span>
+            <span>•</span>
+            <span>{session.waiterName}</span>
+            <span>•</span>
+            <span style={{ color: '#64748b' }}>{clockLabel}</span>
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          {installPrompt && (
+            <button
+              type="button"
+              onClick={handleInstallPwa}
+              title="Install PWA"
+              style={{
+                padding: '7px 9px',
+                borderRadius: '8px',
+                border: '1px solid #0f766e',
+                background: '#f0fdfa',
+                color: '#0f766e',
+                cursor: 'pointer',
+              }}
+            >
+              <Download size={16} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setSoundEnabled((s) => !s)}
+            style={{
+              padding: '7px 9px',
+              borderRadius: '8px',
+              border: '1px solid #e2e8f0',
+              background: '#f8fafc',
+              color: soundEnabled ? '#b87c14' : '#94a3b8',
+              cursor: 'pointer',
+            }}
+          >
+            {soundEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void fetchRelayState()}
+            style={{
+              padding: '7px 9px',
+              borderRadius: '8px',
+              border: '1px solid #e2e8f0',
+              background: '#f8fafc',
+              color: '#0f766e',
+              cursor: 'pointer',
+            }}
+          >
+            <RefreshCw size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setOrdersModalOpen(true)}
+            style={{
+              padding: '7px 10px',
+              borderRadius: '8px',
+              border: 'none',
+              background: '#b87c14',
+              color: '#ffffff',
+              fontWeight: 700,
+              fontSize: '0.78rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              cursor: 'pointer',
+            }}
+          >
+            <ShoppingBag size={14} />
+            Orders ({(snapshot?.active_tables?.length || 0) + pendingCount})
+          </button>
+          <button
+            type="button"
+            onClick={handleLogout}
+            title="Logout Waiter"
+            style={{
+              padding: '7px 9px',
+              borderRadius: '8px',
+              border: '1px solid #fecaca',
+              background: '#fef2f2',
+              color: '#dc2626',
+              cursor: 'pointer',
+            }}
+          >
+            <LogOut size={16} />
+          </button>
+        </div>
+      </header>
+
+      {syncError && (
+        <div style={{ background: '#fef3c7', color: '#92400e', padding: '8px 14px', fontSize: '0.8rem', fontWeight: 600 }}>
+          {syncError}
+        </div>
+      )}
+
+      <div style={{ maxWidth: '1040px', margin: '0 auto', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        {/* Order Mode + Sections + Table Selector */}
+        <section
+          style={{
+            background: '#ffffff',
+            borderRadius: '14px',
+            border: '1px solid #e7dcc8',
+            padding: '12px',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+            <div style={{ display: 'flex', gap: '6px' }}>
               <button
                 type="button"
-                onClick={() => {
-                  const itemVars = variantsByItem.get(modItem.id) ?? [];
-                  const chosenVar = itemVars.find((v) => v.id === modVariantId) ?? null;
-                  const allAddons = (addonGroupsByItem.get(modItem.id) ?? []).flatMap(
-                    (g) => g.items ?? []
-                  );
-                  const chosenAddons = allAddons
-                    .filter((a) => modAddonIds.includes(a.id))
-                    .map((a) => ({ id: a.id, name: a.name, price: Number(a.price) }));
-                  addDraft(modItem, chosenVar, chosenAddons, modQty, modNotes);
-                  setModItem(null);
+                onClick={() => { setIsParcelMode(false); setIsMoveMode(false); }}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '8px',
+                  fontWeight: 700,
+                  fontSize: '0.82rem',
+                  border: '1px solid #b87c14',
+                  background: !isParcelMode ? '#b87c14' : '#ffffff',
+                  color: !isParcelMode ? '#ffffff' : '#b87c14',
+                  cursor: 'pointer',
                 }}
-                className="bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 text-white text-xs font-semibold px-6 py-3 rounded-2xl shadow-sm shadow-rose-500/25 active:scale-[0.98] transition cursor-pointer"
               >
-                Add to Table KOT
+                Dine-In
+              </button>
+              <button
+                type="button"
+                onClick={() => { setIsParcelMode(true); setIsMoveMode(false); }}
+                style={{
+                  padding: '7px 14px',
+                  borderRadius: '8px',
+                  fontWeight: 700,
+                  fontSize: '0.82rem',
+                  border: '1px solid #0f766e',
+                  background: isParcelMode ? '#0f766e' : '#ffffff',
+                  color: isParcelMode ? '#ffffff' : '#0f766e',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  cursor: 'pointer',
+                }}
+              >
+                <Package size={14} /> Parcel
+              </button>
+            </div>
+
+            {!isParcelMode && (
+              <button
+                type="button"
+                onClick={() => { setIsMoveMode((m) => !m); setMoveSource(null); }}
+                style={{
+                  padding: '7px 12px',
+                  borderRadius: '8px',
+                  fontWeight: 700,
+                  fontSize: '0.8rem',
+                  border: '1px solid #d97706',
+                  background: isMoveMode ? '#f59e0b' : '#fffbeb',
+                  color: isMoveMode ? '#ffffff' : '#92400e',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  cursor: 'pointer',
+                }}
+              >
+                <Move size={14} /> {isMoveMode ? (moveSource ? `Select Target for ${moveSource}` : 'Tap Occupied Table') : 'Move Table'}
+              </button>
+            )}
+          </div>
+
+          {!isParcelMode && (
+            <>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '10px', alignItems: 'center' }}>
+                {sections.map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    onClick={() => setSelectedSection(sec)}
+                    style={{
+                      padding: '5px 12px',
+                      borderRadius: '20px',
+                      fontSize: '0.76rem',
+                      fontWeight: 700,
+                      border: activeSection === sec ? '1px solid #0f172a' : '1px solid #e2e8f0',
+                      background: activeSection === sec ? '#0f172a' : '#f8fafc',
+                      color: activeSection === sec ? '#ffffff' : '#475569',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {sec}
+                  </button>
+                ))}
+                <span style={{ marginLeft: 'auto', fontSize: '0.72rem', fontWeight: 700, color: '#64748b' }}>Split:</span>
+                {['', 'A', 'B', 'C', 'D'].map((suf) => (
+                  <button
+                    key={suf || 'none'}
+                    type="button"
+                    onClick={() => setTableSuffix(suf)}
+                    style={{
+                      padding: '4px 9px',
+                      borderRadius: '6px',
+                      fontSize: '0.74rem',
+                      fontWeight: 700,
+                      border: '1px solid #cbd5e1',
+                      background: tableSuffix === suf ? '#b87c14' : '#ffffff',
+                      color: tableSuffix === suf ? '#ffffff' : '#475569',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {suf || 'Main'}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(78px, 1fr))', gap: '8px' }}>
+                {visibleTables.map((tbl) => {
+                  const fullName = `${tbl}${tableSuffix}`;
+                  const active = activeTableMap.get(fullName) || activeTableMap.get(tbl);
+                  const pendingList = pendingByTable.get(fullName) || pendingByTable.get(tbl) || [];
+                  const isSelected = activeTable === tbl && !isMoveMode;
+                  const isMoveOrigin = moveSource === tbl;
+
+                  let bg = '#ffffff';
+                  let border = '1px solid #cbd5e1';
+                  let textColor = '#0f172a';
+                  if (isMoveOrigin) {
+                    bg = '#fef3c7';
+                    border = '2px solid #d97706';
+                  } else if (isSelected) {
+                    bg = '#b87c14';
+                    border = '2px solid #92400e';
+                    textColor = '#ffffff';
+                  } else if (active) {
+                    bg = '#fff7ed';
+                    border = '1.5px solid #f59e0b';
+                  } else if (pendingList.length > 0) {
+                    bg = '#ecfeff';
+                    border = '1.5px solid #0891b2';
+                  }
+
+                  return (
+                    <button
+                      key={tbl}
+                      type="button"
+                      onClick={() => handleTableCardClick(tbl)}
+                      style={{
+                        padding: '9px 6px',
+                        borderRadius: '10px',
+                        background: bg,
+                        border,
+                        color: textColor,
+                        cursor: 'pointer',
+                        textAlign: 'center',
+                      }}
+                    >
+                      <div style={{ fontWeight: 800, fontSize: '0.92rem' }}>{tbl}</div>
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, marginTop: '2px', opacity: 0.9 }}>
+                        {active
+                          ? `₹${active.total_amount}`
+                          : pendingList.length > 0
+                            ? 'Pending'
+                            : 'Free'}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </section>
+
+        {/* Dish Search Bar */}
+        <div style={{ position: 'relative' }}>
+          <Search
+            size={18}
+            style={{ position: 'absolute', left: '14px', top: '50%', transform: 'translateY(-50%)', color: '#94a3b8' }}
+          />
+          <input
+            type="text"
+            placeholder="Search dish, #serial code, or initials (e.g. ctm)..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            style={{
+              width: '100%',
+              padding: '12px 38px 12px 42px',
+              borderRadius: '12px',
+              border: '1px solid #e7dcc8',
+              background: '#ffffff',
+              fontSize: '0.95rem',
+              outline: 'none',
+            }}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              style={{
+                position: 'absolute',
+                right: '12px',
+                top: '50%',
+                transform: 'translateY(-50%)',
+                border: 'none',
+                background: 'none',
+                color: '#64748b',
+                cursor: 'pointer',
+              }}
+            >
+              <X size={18} />
+            </button>
+          )}
+        </div>
+
+        {/* Dish Cards Grid */}
+        {filteredProducts.length === 0 ? (
+          <div
+            style={{
+              background: '#ffffff',
+              border: '1px dashed #cbd5e1',
+              borderRadius: '14px',
+              padding: '32px 20px',
+              textAlign: 'center',
+              color: '#64748b',
+              fontSize: '0.9rem',
+            }}
+          >
+            {snapshot?.products?.length
+              ? `No dishes match "${searchQuery}".`
+              : 'Menu is empty — add or bulk-import dishes via Excel on the Restaurant PC Settings.'}
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))', gap: '10px' }}>
+            {filteredProducts.map((prod) => {
+              const fullKey = `${prod.id}_Full`;
+              const halfKey = `${prod.id}_Half`;
+              return (
+                <div
+                  key={prod.id}
+                  style={{
+                    background: '#ffffff',
+                    borderRadius: '12px',
+                    border: '1px solid #e7dcc8',
+                    padding: '12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    justifyContent: 'space-between',
+                    gap: '10px',
+                    boxShadow: '0 2px 6px rgba(0,0,0,0.03)',
+                  }}
+                >
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '4px' }}>
+                      <span style={{ fontSize: '0.7rem', fontWeight: 700, color: '#b87c14' }}>#{prod.serial_number}</span>
+                      {prod.is_best_selling && <Star size={13} fill="#b87c14" color="#b87c14" />}
+                    </div>
+                    <div style={{ fontWeight: 700, fontSize: '0.92rem', color: '#0f172a', marginTop: '3px' }}>
+                      {prod.name}
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => addToCart(prod, 'Full')}
+                      style={{
+                        flex: 1,
+                        padding: '8px 6px',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: clickFlash === fullKey ? '#92400e' : '#0f172a',
+                        color: '#ffffff',
+                        fontWeight: 700,
+                        fontSize: '0.78rem',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {prod.rate_half ? `Full ₹${prod.rate_full}` : `₹${prod.rate_full}`}
+                    </button>
+                    {prod.rate_half ? (
+                      <button
+                        type="button"
+                        onClick={() => addToCart(prod, 'Half')}
+                        style={{
+                          flex: 1,
+                          padding: '8px 6px',
+                          borderRadius: '8px',
+                          border: '1px solid #b87c14',
+                          background: clickFlash === halfKey ? '#b87c14' : '#fffbeb',
+                          color: clickFlash === halfKey ? '#ffffff' : '#92400e',
+                          fontWeight: 700,
+                          fontSize: '0.78rem',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Half ₹{prod.rate_half}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Sticky Order Cart Bar */}
+      {cart.length > 0 && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            zIndex: 50,
+            background: '#ffffff',
+            borderTop: '2px solid #b87c14',
+            boxShadow: '0 -8px 25px rgba(0,0,0,0.12)',
+            padding: '12px 16px',
+          }}
+        >
+          <div style={{ maxWidth: '1040px', margin: '0 auto' }}>
+            {cartExpanded && (
+              <div style={{ maxHeight: '220px', overflowY: 'auto', marginBottom: '10px', borderBottom: '1px solid #e2e8f0', paddingBottom: '8px' }}>
+                {cart.map((item) => (
+                  <div
+                    key={item.key}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '6px 0',
+                      fontSize: '0.86rem',
+                    }}
+                  >
+                    <div>
+                      <strong>{item.product.name}</strong> ({item.variant}) · ₹{item.rate}
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={() => updateCartQty(item.key, -1)}
+                        style={{ padding: '4px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc' }}
+                      >
+                        <Minus size={13} />
+                      </button>
+                      <strong>{item.quantity}</strong>
+                      <button
+                        type="button"
+                        onClick={() => updateCartQty(item.key, 1)}
+                        style={{ padding: '4px 7px', borderRadius: '6px', border: '1px solid #cbd5e1', background: '#f8fafc' }}
+                      >
+                        <Plus size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateCartQty(item.key, -item.quantity)}
+                        style={{ padding: '4px 6px', border: 'none', background: 'none', color: '#dc2626' }}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setCartExpanded((v) => !v)}
+                style={{
+                  background: '#f8fafc',
+                  border: '1px solid #e2e8f0',
+                  borderRadius: '10px',
+                  padding: '8px 12px',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#64748b' }}>
+                  {isParcelMode ? 'PARCEL' : `TABLE ${fullTargetTable} (${targetSection})`}
+                  {existingOccupiedForTarget ? ' · +APPEND' : ''}
+                </div>
+                <div style={{ fontSize: '0.98rem', fontWeight: 800, color: '#0f172a' }}>
+                  {cart.reduce((s, c) => s + c.quantity, 0)} Items · ₹{cartTotal} {cartExpanded ? '▼' : '▲'}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleSubmitOrder}
+                style={{
+                  padding: '12px 20px',
+                  borderRadius: '12px',
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #b87c14, #d99b26)',
+                  color: '#ffffff',
+                  fontWeight: 800,
+                  fontSize: '0.92rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '7px',
+                  cursor: 'pointer',
+                }}
+              >
+                <Send size={16} /> {submitting ? 'Sending...' : 'Send to Counter KOT'}
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Orders & Active Tables Overlay */}
+      {ordersModalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 60,
+            background: '#faf9f6',
+            display: 'flex',
+            flexDirection: 'column',
+            padding: '16px',
+            overflowY: 'auto',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
+            <button
+              type="button"
+              onClick={() => setOrdersModalOpen(false)}
+              style={{
+                padding: '8px 14px',
+                borderRadius: '8px',
+                border: '1px solid #cbd5e1',
+                background: '#ffffff',
+                fontWeight: 700,
+              }}
+            >
+              ← Back
+            </button>
+            <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>Active Tables & Pending Queue</h2>
+            <div style={{ width: '60px' }} />
+          </div>
+
+          <h4 style={{ margin: '8px 0', color: '#0f766e' }}>Currently Dining on Counter PC ({snapshot?.active_tables?.length || 0})</h4>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px', marginBottom: '20px' }}>
+            {(snapshot?.active_tables || []).map((t) => (
+              <div
+                key={t.local_order_ref}
+                style={{
+                  background: '#ffffff',
+                  border: '1px solid #e7dcc8',
+                  borderRadius: '12px',
+                  padding: '12px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 800 }}>Table {t.table_number} ({t.section})</div>
+                  <div style={{ fontSize: '0.8rem', color: '#64748b' }}>
+                    Token #{t.token_number} · ₹{t.total_amount}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const m = t.table_number.match(/[A-D]$/);
+                    setSelectedTable(m ? t.table_number.slice(0, -1) : t.table_number);
+                    setTableSuffix(m ? m[0] : '');
+                    setIsParcelMode(false);
+                    setOrdersModalOpen(false);
+                  }}
+                  style={{
+                    padding: '7px 12px',
+                    borderRadius: '8px',
+                    border: 'none',
+                    background: '#b87c14',
+                    color: '#ffffff',
+                    fontWeight: 700,
+                    fontSize: '0.8rem',
+                  }}
+                >
+                  Add Dishes
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <h4 style={{ margin: '8px 0', color: '#b87c14' }}>Recent Relay Queue (Cleared when bill settles)</h4>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px' }}>
+            {relayOrders.map((ro) => (
+              <div
+                key={ro.id}
+                style={{
+                  background: '#ffffff',
+                  border: '1px solid #e2e8f0',
+                  borderRadius: '12px',
+                  padding: '12px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 700 }}>
+                  <span>{ro.order_type === 'parcel' ? 'Parcel' : `Table ${ro.table_number}`}</span>
+                  <span
+                    style={{
+                      fontSize: '0.72rem',
+                      padding: '2px 8px',
+                      borderRadius: '20px',
+                      background: ro.status === 'accepted' ? '#dcfce7' : ro.status === 'rejected' ? '#fee2e2' : '#fef3c7',
+                      color: ro.status === 'accepted' ? '#166534' : ro.status === 'rejected' ? '#991b1b' : '#92400e',
+                    }}
+                  >
+                    {ro.status.toUpperCase()}
+                  </span>
+                </div>
+                <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '4px' }}>
+                  ₹{ro.total_amount} · {ro.items?.length || 0} items · {ro.action_type.replace('_', ' ')}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Move Table Confirmation */}
+      {moveConfirm && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 70,
+            background: 'rgba(15, 23, 42, 0.55)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+        >
+          <div style={{ background: '#ffffff', borderRadius: '16px', padding: '22px', maxWidth: '380px', width: '100%', textAlign: 'center' }}>
+            <ArrowLeftRight size={28} color="#b87c14" style={{ margin: '0 auto 10px auto' }} />
+            <h3 style={{ margin: '0 0 12px 0' }}>Move Table Order?</h3>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-around', background: '#faf9f6', padding: '12px', borderRadius: '10px', marginBottom: '16px' }}>
+              <strong>Table {moveConfirm.fromTable}</strong>
+              <ArrowRight size={18} />
+              <strong>Table {moveConfirm.toTable} {moveConfirm.merged ? '(Merge)' : ''}</strong>
+            </div>
+            <div style={{ display: 'flex', gap: '10px' }}>
+              <button
+                type="button"
+                onClick={() => setMoveConfirm(null)}
+                style={{ flex: 1, padding: '10px', borderRadius: '8px', border: '1px solid #cbd5e1', background: '#fff', fontWeight: 700 }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={confirmMoveTable}
+                style={{ flex: 1, padding: '10px', borderRadius: '8px', border: 'none', background: '#b87c14', color: '#fff', fontWeight: 700 }}
+              >
+                Confirm Move
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
+        <div
+          style={{
+            position: 'fixed',
+            bottom: cart.length > 0 ? '90px' : '20px',
+            right: '16px',
+            zIndex: 80,
+            background: toast.type === 'error' ? '#dc2626' : '#0f766e',
+            color: '#ffffff',
+            padding: '10px 14px',
+            borderRadius: '10px',
+            fontWeight: 700,
+            fontSize: '0.84rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '6px',
+            boxShadow: '0 10px 25px rgba(0,0,0,0.2)',
+          }}
+        >
+          <Check size={15} /> {toast.message}
         </div>
       )}
     </div>

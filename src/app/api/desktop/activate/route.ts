@@ -70,7 +70,7 @@ export async function POST(req: Request) {
     const { data: restaurant, error: restErr } = await admin
       .from('restaurants')
       .select(
-        'id, code, name, owner_name, owner_email, plan_tier, subscription_status, service_stopped_reason, plan_expires_at'
+        'id, code, name, owner_name, owner_email, owner_phone, plan_tier, subscription_status, service_stopped_reason, plan_expires_at'
       )
       .ilike('code', normalizedCode)
       .maybeSingle();
@@ -133,7 +133,7 @@ export async function POST(req: Request) {
     const [{ data: outlet }, { data: staffRow }, { data: primaryAdmin }] = await Promise.all([
       admin
         .from('outlets')
-        .select('id, name')
+        .select('id, name, address, city, state, phone, gstin, fssai_no, default_tax_rate, tax_inclusive, receipt_footer')
         .eq('restaurant_id', restaurant.id)
         .eq('is_active', true)
         .order('id', { ascending: true })
@@ -216,6 +216,8 @@ export async function POST(req: Request) {
         id: restaurant.id,
         code: restaurant.code,
         name: restaurant.name,
+        owner_name: restaurant.owner_name,
+        owner_phone: restaurant.owner_phone,
         plan_tier: restaurant.plan_tier,
         plan_expires_at: restaurant.plan_expires_at,
       },
