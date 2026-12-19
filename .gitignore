@@ -45,6 +45,7 @@ next-env.d.ts
 # desktop electron build artifacts
 /desktop/node_modules
 /desktop/dist
+/release
 
 # supabase CLI temp state
 /supabase/.temp

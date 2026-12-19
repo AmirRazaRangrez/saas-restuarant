@@ -73,7 +73,21 @@ try {
   console.log('\n==> [2/2] Building Developer Admin Setup (.exe)...');
   runBuilder('--win nsis');
 
-  console.log('\n==> All Dominal Windows installers built cleanly in desktop/dist/!\n');
+  const releaseDir = path.resolve(__dirname, '..', 'release');
+  const distDir = path.join(__dirname, 'dist');
+  fs.mkdirSync(releaseDir, { recursive: true });
+  for (const name of [
+    `Dominal-Admin-Setup-${clientPkg.version}.exe`,
+    `Dominal-POS-Setup-${clientPkg.version}.exe`,
+    `Dominal-POS-Portable-${clientPkg.version}.exe`,
+  ]) {
+    const src = path.join(distDir, name);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(releaseDir, name));
+    }
+  }
+
+  console.log('\n==> All Dominal Windows installers built in desktop/dist/ and copied to release/!\n');
 } finally {
   fs.writeFileSync(pkgPath, originalPkgRaw, 'utf8');
   fs.writeFileSync(cfgPath, `${JSON.stringify({ defaultServerUrl: targetServerUrl, appFlavor: 'client' }, null, 2)}\n`, 'utf8');
