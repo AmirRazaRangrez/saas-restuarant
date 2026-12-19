@@ -1,6 +1,10 @@
-import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { createAdminClient } from '@/lib/supabase/admin';
+import {
+  timingSafeTextEqual,
+  verifyDeveloperPassword,
+} from '@/lib/saas/developer-settings';
 import {
   addDaysAt6AmIstIso,
   dateInputTo6AmIstIso,
@@ -11,6 +15,7 @@ import { verifyAdminCredentials, verifyDeviceSecretHash } from '@/lib/saas/deskt
 const unlockSchema = z.object({
   adminEmail: z.string().email().optional(),
   adminPassword: z.string().min(6).max(72).optional(),
+  developerPassword: z.string().min(4).max(72).optional(),
   unlockToken: z.string().min(12).max(1024).optional(),
   masterKey: z.string().min(4).max(128).optional(),
   deviceId: z.string().min(8).max(128),
@@ -18,13 +23,6 @@ const unlockSchema = z.object({
   extendDays: z.number().int().min(1).max(3650).optional().default(30),
   expiryDate: z.string().max(40).optional(),
 });
-
-function timingSafeTextEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
-}
 
 export async function POST(req: Request) {
   try {
@@ -38,7 +36,6 @@ export async function POST(req: Request) {
     }
 
     const input = parsed.data;
-    const { createAdminClient } = await import('@/lib/supabase/admin');
     const admin = createAdminClient();
 
     const { data: terminal } = await admin
@@ -75,9 +72,23 @@ export async function POST(req: Request) {
       }
       nextExpiry = check.expiresAtIso;
       reasonText = `Dominal Signed Unlock Code verified (valid until ${nextExpiry})`;
+    } else if (input.developerPassword) {
+      const ok = await verifyDeveloperPassword(admin, input.developerPassword);
+      if (!ok) {
+        return NextResponse.json(
+          { error: 'Invalid Developer Password.' },
+          { status: 403 }
+        );
+      }
+      nextExpiry =
+        (input.expiryDate?.trim() ? dateInputTo6AmIstIso(input.expiryDate) : null) ||
+        addDaysAt6AmIstIso(input.extendDays, Date.now());
+      reasonText = `Developer Password unlocked & extended subscription until ${nextExpiry}`;
     } else if (input.masterKey) {
       const envMaster = process.env.DOMINAL_OFFLINE_MASTER_KEY?.trim();
-      if (!envMaster || !timingSafeTextEqual(input.masterKey.trim(), envMaster)) {
+      const devMatches = await verifyDeveloperPassword(admin, input.masterKey);
+      const envMatches = Boolean(envMaster && timingSafeTextEqual(input.masterKey.trim(), envMaster));
+      if (!devMatches && !envMatches) {
         return NextResponse.json({ error: 'Invalid Dominal Master Password.' }, { status: 403 });
       }
       nextExpiry = addDaysAt6AmIstIso(input.extendDays, Date.now());
@@ -94,7 +105,7 @@ export async function POST(req: Request) {
       reasonText = `Dominal Admin (${input.adminEmail}) unlocked & extended subscription until ${nextExpiry}`;
     } else {
       return NextResponse.json(
-        { error: 'Provide admin credentials, a signed unlock token, or master password.' },
+        { error: 'Provide Developer Password or a Signed Unlock Code.' },
         { status: 400 }
       );
     }

@@ -1,29 +1,33 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { assertPlatformAdmin } from '@/lib/saas/admin-auth';
+import {
+  encryptVaultSecret,
+  isMissingVaultTableError,
+} from '@/lib/saas/developer-settings';
 import { isMissingTerminalsTableError } from '@/lib/saas/desktop-terminal';
 import { addDaysAt6AmIstIso, dateInputTo6AmIstIso } from '@/lib/saas/licensing';
 import { seedStarterRestaurantCatalog } from '@/lib/saas/starter-seed';
 
 const createRestaurantSchema = z.object({
-  restaurantName: z.string().min(2).max(100),
-  ownerName: z.string().min(2).max(80),
-  ownerEmail: z.string().email(),
+  restaurantName: z.string().trim().min(2).max(100),
+  ownerName: z.string().trim().min(2).max(80),
+  ownerEmail: z.string().trim().email().optional().or(z.literal('')),
   ownerPassword: z
     .string()
     .trim()
-    .min(6, 'Owner password must be at least 6 characters (or leave blank to auto-generate)')
+    .min(6, 'Owner password must be at least 6 characters')
     .max(72)
     .optional()
     .or(z.literal('')),
-  ownerPhone: z.string().max(20).optional().or(z.literal('')),
+  ownerPhone: z.string().trim().max(20).optional().or(z.literal('')),
   planTier: z.enum(['pos_only', 'pos_waiter_kds']),
   subscriptionStatus: z.enum(['active', 'trial']).default('active'),
   planExpiresDate: z.string().max(40).optional().or(z.literal('')),
   validityDays: z.number().int().min(0).max(3650).optional(),
-  monthlyPrice: z.number().min(0).default(0),
-  outletName: z.string().min(2).max(100).default('Main Branch'),
+  monthlyPrice: z.number().min(0).optional(),
+  outletName: z.string().trim().min(2).max(100).default('Main Branch'),
   city: z.string().max(60).optional().or(z.literal('')),
   gstin: z.string().max(30).optional().or(z.literal('')),
   fssaiNo: z.string().max(30).optional().or(z.literal('')),
@@ -33,9 +37,9 @@ const createRestaurantSchema = z.object({
 });
 
 function generatePassword(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
   let out = '';
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 8; i++) {
     out += chars[Math.floor(Math.random() * chars.length)];
   }
   return out;
@@ -53,27 +57,6 @@ function slugify(input: string): string {
   );
 }
 
-async function assertPlatformAdmin() {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error,
-  } = await supabase.auth.getUser();
-
-  if (error || !user) {
-    return null;
-  }
-
-  const admin = createAdminClient();
-  const { data: adminRow } = await admin
-    .from('platform_admins')
-    .select('user_id')
-    .eq('user_id', user.id)
-    .maybeSingle();
-
-  return adminRow ? user : null;
-}
-
 export async function GET() {
   const adminUser = await assertPlatformAdmin();
   if (!adminUser) {
@@ -87,12 +70,13 @@ export async function GET() {
     { data: staff },
     { data: logs },
     terminalsResult,
+    vaultResult,
   ] = await Promise.all([
     admin.from('restaurants').select('*').order('created_at', { ascending: false }),
     admin.from('outlets').select('*').order('id', { ascending: true }),
     admin
       .from('restaurant_staff')
-      .select('id, restaurant_id, outlet_id, full_name, email, role, is_active'),
+      .select('id, restaurant_id, outlet_id, full_name, email, phone, role, is_active'),
     admin
       .from('service_audit_logs')
       .select('*')
@@ -104,6 +88,7 @@ export async function GET() {
         'id, restaurant_id, outlet_id, staff_id, device_id, terminal_name, machine_hostname, os_platform, app_version, bound_email, is_active, revoked_reason, last_seen_at, created_at'
       )
       .order('last_seen_at', { ascending: false }),
+    admin.from('saas_developer_settings').select('id', { count: 'exact', head: true }),
   ]);
 
   if (restErr) {
@@ -111,6 +96,7 @@ export async function GET() {
   }
 
   const terminalsSchemaReady = !isMissingTerminalsTableError(terminalsResult.error);
+  const vaultSchemaReady = !isMissingVaultTableError(vaultResult.error);
 
   return NextResponse.json({
     restaurants: restaurants ?? [],
@@ -119,6 +105,7 @@ export async function GET() {
     auditLogs: logs ?? [],
     terminals: terminalsSchemaReady ? (terminalsResult.data ?? []) : [],
     terminalsSchemaReady,
+    vaultSchemaReady,
   });
 }
 
@@ -145,9 +132,24 @@ export async function POST(req: Request) {
   let createdRestaurantId: number | null = null;
 
   try {
+    // Generate unique Restaurant ID upfront so email can derive cleanly when omitted
+    let code = `REST-${Math.floor(10000 + Math.random() * 89999)}`;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { data: clash } = await admin
+        .from('restaurants')
+        .select('id')
+        .eq('code', code)
+        .maybeSingle();
+      if (!clash) break;
+      code = `REST-${Math.floor(10000 + Math.random() * 89999)}`;
+    }
+
+    const resolvedOwnerEmail =
+      input.ownerEmail?.trim().toLowerCase() || `${code.toLowerCase()}@owner.dominal.in`;
+
     // 1. Create Auth User for restaurant owner
     const { data: authData, error: authErr } = await admin.auth.admin.createUser({
-      email: input.ownerEmail.trim().toLowerCase(),
+      email: resolvedOwnerEmail,
       password,
       email_confirm: true,
       app_metadata: { role: 'owner' },
@@ -162,8 +164,8 @@ export async function POST(req: Request) {
     createdAuthUserId = authData.user.id;
 
     // 2. Create Restaurant Tenant
-    const code = `REST-${Math.floor(10000 + Math.random() * 89999)}`;
     const slug = slugify(input.restaurantName);
+    const defaultPrice = input.planTier === 'pos_only' ? 999 : 1499;
 
     const planExpiresAt =
       (input.planExpiresDate?.trim() ? dateInputTo6AmIstIso(input.planExpiresDate) : null) ??
@@ -178,12 +180,12 @@ export async function POST(req: Request) {
         name: input.restaurantName.trim(),
         slug,
         owner_name: input.ownerName.trim(),
-        owner_email: input.ownerEmail.trim().toLowerCase(),
+        owner_email: resolvedOwnerEmail,
         owner_phone: input.ownerPhone?.trim() || null,
         plan_tier: input.planTier,
         subscription_status: input.subscriptionStatus,
         plan_expires_at: planExpiresAt,
-        monthly_price: input.monthlyPrice,
+        monthly_price: input.monthlyPrice ?? defaultPrice,
       })
       .select()
       .single();
@@ -198,7 +200,7 @@ export async function POST(req: Request) {
       .from('outlets')
       .insert({
         restaurant_id: restaurant.id,
-        name: input.outletName.trim(),
+        name: input.outletName.trim() || 'Main Branch',
         code: 'MAIN-01',
         city: input.city?.trim() || null,
         phone: input.ownerPhone?.trim() || null,
@@ -220,7 +222,7 @@ export async function POST(req: Request) {
       outlet_id: outlet.id,
       user_id: createdAuthUserId,
       full_name: input.ownerName.trim(),
-      email: input.ownerEmail.trim().toLowerCase(),
+      email: resolvedOwnerEmail,
       phone: input.ownerPhone?.trim() || null,
       role: 'owner',
       pin_code: '1111',
@@ -230,19 +232,30 @@ export async function POST(req: Request) {
       throw new Error(staffErr.message);
     }
 
-    // 5. Optionally seed starter Petpooja menu, stations & tables
+    // 5. Save encrypted Owner Password in server-only vault (non-fatal if Migration 9 not run yet)
+    await admin
+      .from('restaurant_owner_secrets')
+      .upsert(
+        {
+          restaurant_id: restaurant.id,
+          owner_password_enc: encryptVaultSecret(password),
+        },
+        { onConflict: 'restaurant_id' }
+      );
+
+    // 6. Seed starter menu, stations & tables
     if (input.seedDemoData) {
       await seedStarterRestaurantCatalog(admin, restaurant.id, outlet.id);
     }
 
-    // 6. Write service audit log
+    // 7. Write service audit log
     await admin.from('service_audit_logs').insert({
       restaurant_id: restaurant.id,
       actor_user_id: adminUser.id,
       action: 'created',
       new_status: input.subscriptionStatus,
       new_plan: input.planTier,
-      reason: 'Account provisioned by SaaS Admin',
+      reason: 'Account provisioned by Developer Admin',
     });
 
     return NextResponse.json(
@@ -250,7 +263,10 @@ export async function POST(req: Request) {
         restaurant,
         outlet,
         credentials: {
-          email: input.ownerEmail.trim().toLowerCase(),
+          restaurantName: restaurant.name,
+          code: restaurant.code,
+          ownerPhone: restaurant.owner_phone,
+          email: resolvedOwnerEmail,
           password,
           pinCode: '1111',
         },

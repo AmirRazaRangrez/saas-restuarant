@@ -1,27 +1,23 @@
 import { NextResponse } from 'next/server';
+import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
+import { createAdminClient } from '@/lib/supabase/admin';
+import { getSupabaseEnv } from '@/lib/supabase/env';
+import { verifyDeveloperPassword } from '@/lib/saas/developer-settings';
 import {
   generateDeviceSecret,
   hashDeviceSecret,
   isMissingTerminalsTableError,
-  verifyAdminCredentials,
 } from '@/lib/saas/desktop-terminal';
 
 const activateSchema = z.object({
-  adminEmail: z.string().email(),
-  adminPassword: z.string().min(6).max(72),
-  restaurantCode: z.string().min(3).max(32),
+  restaurantCode: z.string().trim().min(3, 'Restaurant ID is required').max(32),
+  ownerPassword: z.string().trim().min(6, 'Owner password is required').max(72),
+  developerPassword: z.string().trim().min(4, 'Developer password is required').max(72),
   deviceId: z.string().min(8).max(128),
   machineHostname: z.string().max(120).optional().default('Windows POS'),
   osPlatform: z.string().max(60).optional().default('win32'),
   appVersion: z.string().max(32).optional().default('1.0.0'),
-  deviceMode: z.enum(['existing_staff', 'new_terminal_login']).default('new_terminal_login'),
-  terminalEmail: z.string().email(),
-  terminalPassword: z.string().min(6).max(72),
-  terminalName: z.string().max(60).optional().default('Main POS Terminal'),
-  terminalFullName: z.string().max(80).optional().default('POS Counter Terminal'),
-  terminalRole: z.enum(['cashier', 'manager']).optional().default('cashier'),
-  terminalPin: z.string().min(4).max(8).optional().default('1234'),
 });
 
 export async function POST(req: Request) {
@@ -30,21 +26,32 @@ export async function POST(req: Request) {
     const parsed = activateSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: parsed.error.issues[0]?.message ?? 'Invalid activation payload' },
+        { error: parsed.error.issues[0]?.message ?? 'Invalid activation details' },
         { status: 400 }
       );
     }
 
     const input = parsed.data;
-
-    // 1. Verify SaaS Platform Admin exists in Supabase Auth + platform_admins
-    const adminCheck = await verifyAdminCredentials(input.adminEmail, input.adminPassword);
-    if (!adminCheck.ok) {
-      return NextResponse.json({ error: adminCheck.error }, { status: adminCheck.status });
+    const { url, publishableKey, isConfigured } = getSupabaseEnv();
+    if (!isConfigured) {
+      return NextResponse.json(
+        { error: 'Supabase environment variables are missing on server.' },
+        { status: 500 }
+      );
     }
-    const { user: adminUser, authVerifier, admin } = adminCheck;
 
-    // 2. Confirm pos_terminals table exists in Supabase before mutating anything
+    const admin = createAdminClient();
+
+    // 1. Verify Developer Password (checks Developer Settings vault or default fallback)
+    const devOk = await verifyDeveloperPassword(admin, input.developerPassword);
+    if (!devOk) {
+      return NextResponse.json(
+        { error: 'Invalid Developer Password. Check Developer Settings in Dominal Admin.' },
+        { status: 401 }
+      );
+    }
+
+    // 2. Confirm pos_terminals table exists in Supabase
     const { error: schemaCheckErr } = await admin
       .from('pos_terminals')
       .select('id', { count: 'exact', head: true });
@@ -52,7 +59,7 @@ export async function POST(req: Request) {
       return NextResponse.json(
         {
           error:
-            'Database table pos_terminals is missing in Supabase. Run Migration 8 SQL inside Supabase SQL Editor first.',
+            'Database table pos_terminals is missing in Supabase. Run Migration 8 SQL first.',
         },
         { status: 503 }
       );
@@ -62,14 +69,16 @@ export async function POST(req: Request) {
     const normalizedCode = input.restaurantCode.trim().toUpperCase();
     const { data: restaurant, error: restErr } = await admin
       .from('restaurants')
-      .select('id, code, name, plan_tier, subscription_status, service_stopped_reason, plan_expires_at')
+      .select(
+        'id, code, name, owner_name, owner_email, plan_tier, subscription_status, service_stopped_reason, plan_expires_at'
+      )
       .ilike('code', normalizedCode)
       .maybeSingle();
 
     if (restErr || !restaurant) {
       return NextResponse.json(
         {
-          error: `Restaurant code "${normalizedCode}" does not exist in Supabase. Create it first in /admin.`,
+          error: `Restaurant ID "${normalizedCode}" not found. Register it first in Dominal Admin.`,
         },
         { status: 404 }
       );
@@ -83,186 +92,85 @@ export async function POST(req: Request) {
         {
           error:
             restaurant.service_stopped_reason ||
-            'This restaurant account is suspended in Supabase. Resume service in /admin first.',
+            'This restaurant account is paused. Resume service in Dominal Admin first.',
         },
         { status: 403 }
       );
     }
 
-    if (restaurant.plan_expires_at && new Date(restaurant.plan_expires_at).getTime() <= Date.now()) {
+    if (
+      restaurant.plan_expires_at &&
+      new Date(restaurant.plan_expires_at).getTime() <= Date.now()
+    ) {
       return NextResponse.json(
         {
-          error: `Subscription for ${restaurant.name} (${restaurant.code}) expired at ${new Date(restaurant.plan_expires_at).toLocaleString()}. Extend validity in /admin first.`,
+          error: `Subscription for ${restaurant.name} (${restaurant.code}) expired at ${new Date(
+            restaurant.plan_expires_at
+          ).toLocaleString()}. Extend validity in Dominal Admin first.`,
         },
         { status: 403 }
       );
     }
 
-    const { data: outlet } = await admin
-      .from('outlets')
-      .select('id, name')
-      .eq('restaurant_id', restaurant.id)
-      .eq('is_active', true)
-      .order('id', { ascending: true })
-      .limit(1)
-      .maybeSingle();
+    // 4. Verify Owner Password against the restaurant's owner login in Supabase Auth
+    const authVerifier = createSupabaseClient(url, publishableKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+    });
+
+    const { data: ownerLogin, error: ownerLoginErr } =
+      await authVerifier.auth.signInWithPassword({
+        email: restaurant.owner_email.trim().toLowerCase(),
+        password: input.ownerPassword,
+      });
+
+    if (ownerLoginErr || !ownerLogin.session || !ownerLogin.user) {
+      return NextResponse.json(
+        { error: `Invalid Owner Password for Restaurant ID ${restaurant.code}.` },
+        { status: 401 }
+      );
+    }
+
+    const [{ data: outlet }, { data: staffRow }, { data: primaryAdmin }] = await Promise.all([
+      admin
+        .from('outlets')
+        .select('id, name')
+        .eq('restaurant_id', restaurant.id)
+        .eq('is_active', true)
+        .order('id', { ascending: true })
+        .limit(1)
+        .maybeSingle(),
+      admin
+        .from('restaurant_staff')
+        .select('id, role, full_name, is_active')
+        .eq('restaurant_id', restaurant.id)
+        .eq('user_id', ownerLogin.user.id)
+        .maybeSingle(),
+      admin
+        .from('platform_admins')
+        .select('user_id')
+        .order('created_at', { ascending: true })
+        .limit(1)
+        .maybeSingle(),
+    ]);
 
     if (!outlet) {
       return NextResponse.json(
-        { error: 'No active outlet exists in Supabase for this restaurant.' },
+        { error: `No active outlet found for ${restaurant.name} (${restaurant.code}).` },
         { status: 400 }
       );
     }
 
-    // 4. Resolve or provision terminal staff credentials in Supabase
-    const cleanTerminalEmail = input.terminalEmail.trim().toLowerCase();
-    let staffId: number | null = null;
-    let staffRole = 'cashier';
-    let staffName = input.terminalFullName.trim() || 'POS Counter Terminal';
-    let sessionTokens: { access_token: string; refresh_token: string } | null = null;
-
-    if (input.deviceMode === 'existing_staff') {
-      const { data: staffLogin, error: staffLoginErr } =
-        await authVerifier.auth.signInWithPassword({
-          email: cleanTerminalEmail,
-          password: input.terminalPassword,
-        });
-
-      if (staffLoginErr || !staffLogin.user || !staffLogin.session) {
-        return NextResponse.json(
-          { error: 'Terminal staff email or password does not match Supabase Auth.' },
-          { status: 401 }
-        );
-      }
-
-      const { data: staffRow } = await admin
-        .from('restaurant_staff')
-        .select('id, restaurant_id, role, full_name, is_active')
-        .eq('user_id', staffLogin.user.id)
-        .eq('restaurant_id', restaurant.id)
-        .maybeSingle();
-
-      if (!staffRow || !staffRow.is_active) {
-        return NextResponse.json(
-          {
-            error: `Account ${cleanTerminalEmail} is not an active staff member of ${restaurant.name} (${restaurant.code}) in Supabase.`,
-          },
-          { status: 403 }
-        );
-      }
-
-      staffId = staffRow.id;
-      staffRole = staffRow.role;
-      staffName = staffRow.full_name;
-      sessionTokens = {
-        access_token: staffLogin.session.access_token,
-        refresh_token: staffLogin.session.refresh_token,
-      };
-    } else {
-      const { data: existingStaffRows } = await admin
-        .from('restaurant_staff')
-        .select('id, restaurant_id, user_id, role, full_name, is_active')
-        .ilike('email', cleanTerminalEmail)
-        .limit(1);
-
-      const existingStaff = existingStaffRows?.[0] ?? null;
-
-      if (existingStaff) {
-        if (existingStaff.restaurant_id !== restaurant.id) {
-          return NextResponse.json(
-            { error: 'This terminal email already belongs to another restaurant in Supabase.' },
-            { status: 409 }
-          );
-        }
-        if (existingStaff.role === 'owner') {
-          return NextResponse.json(
-            {
-              error:
-                'This email is the Owner account. Switch to "Use Existing Owner / Staff Login" or use a separate counter email.',
-            },
-            { status: 400 }
-          );
-        }
-        if (!existingStaff.is_active) {
-          return NextResponse.json(
-            { error: 'This staff account is deactivated in Supabase.' },
-            { status: 403 }
-          );
-        }
-        if (existingStaff.user_id) {
-          const { error: updErr } = await admin.auth.admin.updateUserById(existingStaff.user_id, {
-            password: input.terminalPassword,
-          });
-          if (updErr) {
-            return NextResponse.json({ error: updErr.message }, { status: 400 });
-          }
-        }
-        staffId = existingStaff.id;
-        staffRole = existingStaff.role;
-        staffName = existingStaff.full_name;
-      } else {
-        const { data: createdUser, error: userCreateErr } = await admin.auth.admin.createUser({
-          email: cleanTerminalEmail,
-          password: input.terminalPassword,
-          email_confirm: true,
-          app_metadata: { role: input.terminalRole, restaurant_id: restaurant.id },
-        });
-
-        if (userCreateErr || !createdUser.user) {
-          return NextResponse.json(
-            { error: userCreateErr?.message ?? 'Could not create terminal user in Supabase Auth.' },
-            { status: 400 }
-          );
-        }
-
-        const { data: insertedStaff, error: insertStaffErr } = await admin
-          .from('restaurant_staff')
-          .insert({
-            restaurant_id: restaurant.id,
-            outlet_id: outlet.id,
-            user_id: createdUser.user.id,
-            full_name: staffName,
-            email: cleanTerminalEmail,
-            role: input.terminalRole,
-            pin_code: input.terminalPin,
-          })
-          .select('id')
-          .single();
-
-        if (insertStaffErr || !insertedStaff) {
-          await admin.auth.admin.deleteUser(createdUser.user.id);
-          return NextResponse.json(
-            { error: insertStaffErr?.message ?? 'Could not save staff row in Supabase.' },
-            { status: 500 }
-          );
-        }
-
-        staffId = insertedStaff.id;
-        staffRole = input.terminalRole;
-      }
-
-      const { data: boundSessionData, error: boundSessionErr } =
-        await authVerifier.auth.signInWithPassword({
-          email: cleanTerminalEmail,
-          password: input.terminalPassword,
-        });
-
-      if (boundSessionErr || !boundSessionData.session) {
-        return NextResponse.json(
-          { error: boundSessionErr?.message ?? 'Terminal created, but sign-in verification failed.' },
-          { status: 500 }
-        );
-      }
-
-      sessionTokens = {
-        access_token: boundSessionData.session.access_token,
-        refresh_token: boundSessionData.session.refresh_token,
-      };
+    if (!staffRow || !staffRow.is_active) {
+      return NextResponse.json(
+        { error: `Owner login is inactive for ${restaurant.name} (${restaurant.code}).` },
+        { status: 403 }
+      );
     }
 
     // 5. Persist desktop terminal hardware registration in Supabase pos_terminals
     const deviceSecret = generateDeviceSecret();
     const deviceSecretHash = hashDeviceSecret(deviceSecret);
+    const terminalLabel = input.machineHostname.trim() || 'Billing Counter';
 
     const { data: terminalRow, error: termErr } = await admin
       .from('pos_terminals')
@@ -270,15 +178,15 @@ export async function POST(req: Request) {
         {
           restaurant_id: restaurant.id,
           outlet_id: outlet.id,
-          staff_id: staffId,
+          staff_id: staffRow.id,
           device_id: input.deviceId.trim(),
           device_secret_hash: deviceSecretHash,
-          terminal_name: input.terminalName.trim() || 'Main POS Terminal',
+          terminal_name: terminalLabel,
           machine_hostname: input.machineHostname.trim() || null,
           os_platform: input.osPlatform,
           app_version: input.appVersion,
-          bound_email: cleanTerminalEmail,
-          registered_by_admin_id: adminUser.id,
+          bound_email: restaurant.owner_email,
+          registered_by_admin_id: primaryAdmin?.user_id ?? null,
           is_active: true,
           revoked_reason: null,
           last_seen_at: new Date().toISOString(),
@@ -297,9 +205,9 @@ export async function POST(req: Request) {
 
     await admin.from('service_audit_logs').insert({
       restaurant_id: restaurant.id,
-      actor_user_id: adminUser.id,
+      actor_user_id: primaryAdmin?.user_id ?? null,
       action: 'terminal_activated',
-      reason: `Registered terminal "${terminalRow.terminal_name}" (${input.machineHostname}) bound to ${cleanTerminalEmail}`,
+      reason: `Registered terminal "${terminalRow.terminal_name}" (${input.machineHostname}) via Developer Password`,
     });
 
     return NextResponse.json({
@@ -316,10 +224,13 @@ export async function POST(req: Request) {
       terminalId: terminalRow.id,
       deviceId: terminalRow.device_id,
       deviceSecret,
-      terminalEmail: cleanTerminalEmail,
-      staffRole,
-      staffName,
-      session: sessionTokens,
+      terminalEmail: restaurant.owner_email,
+      staffRole: staffRow.role,
+      staffName: staffRow.full_name,
+      session: {
+        access_token: ownerLogin.session.access_token,
+        refresh_token: ownerLogin.session.refresh_token,
+      },
     });
   } catch (err) {
     return NextResponse.json(

@@ -647,7 +647,7 @@ function attachNavigationGuards(win) {
           title: 'Cannot Reach Dominal Server (Offline)',
           message: `Unable to connect to ${validatedUrl}`,
           detail: `${errorDesc}\n\nCheck internet connection or verify that the Dominal server is online.`,
-          buttons: ['Retry', 'Subscription / Unlock Window', 'Admin: Change Server URL'],
+          buttons: ['Retry', 'Subscription / Unlock Window', 'Developer: Reset Terminal'],
           defaultId: 0,
         })
         .then(async ({ response }) => {
@@ -795,7 +795,7 @@ async function verifyTerminalAndBoot(win, cfg) {
       title: 'Cannot Reach Dominal Cloud Server',
       message: `Could not verify this terminal with ${cfg.serverUrl}`,
       detail: `${err?.message || 'Network offline'}\n\nSubscription appears active locally, but the cloud server is unreachable.`,
-      buttons: ['Retry Verification', 'Open Unlock / Expiry Window', 'Admin: Change Server / Reset'],
+      buttons: ['Retry Verification', 'Open Unlock / Expiry Window', 'Developer: Reset Terminal'],
       defaultId: 0,
     });
 
@@ -879,7 +879,8 @@ ipcMain.handle('desktop:get-defaults', () => {
 });
 
 ipcMain.handle('desktop:activate', async (_event, payload) => {
-  const serverUrl = normalizeServerUrl(payload.serverUrl);
+  const defaults = readBundleDefaults();
+  const serverUrl = normalizeServerUrl(payload?.serverUrl || defaults.defaultServerUrl);
   const deviceId = getOrCreateDeviceId();
   const machineHostname = os.hostname();
   const osPlatform = `${process.platform}-${process.arch}`;
@@ -891,20 +892,13 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        adminEmail: payload.adminEmail,
-        adminPassword: payload.adminPassword,
-        restaurantCode: payload.restaurantCode,
+        restaurantCode: payload?.restaurantCode,
+        ownerPassword: payload?.ownerPassword,
+        developerPassword: payload?.developerPassword,
         deviceId,
         machineHostname,
         osPlatform,
         appVersion,
-        deviceMode: payload.deviceMode,
-        terminalEmail: payload.terminalEmail,
-        terminalPassword: payload.terminalPassword,
-        terminalName: payload.terminalName,
-        terminalFullName: payload.terminalFullName,
-        terminalRole: payload.terminalRole,
-        terminalPin: payload.terminalPin,
       }),
     },
     10000
@@ -934,7 +928,7 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
     suspendedLocally: false,
     lastSeenUtcMs: serverNowMs,
     terminalEmail: data.terminalEmail,
-    terminalName: payload.terminalName || 'Main POS Terminal',
+    terminalName: payload?.terminalName || machineHostname || 'Billing Counter',
     staffRole: data.staffRole,
     activatedAt: new Date().toISOString(),
   });
@@ -959,15 +953,18 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
 
 ipcMain.handle('desktop:reset', async (_event, payload) => {
   const cfg = readDeviceConfig();
-  const serverUrl = normalizeServerUrl(payload.serverUrl || cfg?.serverUrl || readBundleDefaults().defaultServerUrl);
+  const serverUrl = normalizeServerUrl(
+    payload?.serverUrl || cfg?.serverUrl || readBundleDefaults().defaultServerUrl
+  );
   const res = await fetchWithTimeout(
     `${serverUrl}/api/desktop/verify-admin`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        adminEmail: payload.adminEmail,
-        adminPassword: payload.adminPassword,
+        developerPassword: payload?.developerPassword,
+        adminEmail: payload?.adminEmail,
+        adminPassword: payload?.adminPassword,
         deviceId: cfg?.deviceId,
         deviceSecret: cfg?.deviceSecret,
       }),
@@ -1115,6 +1112,7 @@ ipcMain.handle('desktop:unlock-online', async (_event, payload) => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
+        developerPassword: payload?.developerPassword,
         adminEmail: payload?.adminEmail,
         adminPassword: payload?.adminPassword,
         deviceId: cfg.deviceId,

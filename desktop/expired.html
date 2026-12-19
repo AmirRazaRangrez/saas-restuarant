@@ -453,24 +453,15 @@
           </button>
         </form>
 
-        <!-- TAB 2: Online Admin Credentials -->
+        <!-- TAB 2: Online Developer Password Unlock -->
         <form id="onlineForm" class="hidden">
           <div class="field" style="margin-bottom: 12px">
-            <label for="adminEmailInput">Dominal Super Admin Email</label>
-            <input
-              id="adminEmailInput"
-              type="email"
-              placeholder="admin@dominal.in"
-              required
-            />
-          </div>
-          <div class="field" style="margin-bottom: 12px">
-            <label for="adminPasswordInput">Super Admin Password</label>
+            <label for="developerPasswordInput">Dominal Developer Password</label>
             <div class="input-wrap">
               <input
-                id="adminPasswordInput"
+                id="developerPasswordInput"
                 type="password"
-                placeholder="Enter SaaS Super Admin password"
+                placeholder="Enter Dominal Developer Password"
                 required
               />
               <button type="button" class="eye-btn" id="toggleOnlineVisBtn">Show</button>
@@ -486,7 +477,7 @@
             </select>
           </div>
           <button type="submit" class="primary-btn" id="onlineSubmitBtn">
-            Verify Admin Online &amp; Renew Subscription
+            Verify Developer &amp; Renew Subscription
           </button>
         </form>
 
@@ -517,8 +508,7 @@
       const offlineForm = document.getElementById('offlineForm');
       const onlineForm = document.getElementById('onlineForm');
       const unlockTokenInput = document.getElementById('unlockTokenInput');
-      const adminEmailInput = document.getElementById('adminEmailInput');
-      const adminPasswordInput = document.getElementById('adminPasswordInput');
+      const developerPasswordInput = document.getElementById('developerPasswordInput');
       const extendDaysSelect = document.getElementById('extendDaysSelect');
       const offlineSubmitBtn = document.getElementById('offlineSubmitBtn');
       const onlineSubmitBtn = document.getElementById('onlineSubmitBtn');
@@ -621,8 +611,8 @@
       });
 
       document.getElementById('toggleOnlineVisBtn').addEventListener('click', (e) => {
-        const show = adminPasswordInput.type === 'password';
-        adminPasswordInput.type = show ? 'text' : 'password';
+        const show = developerPasswordInput.type === 'password';
+        developerPasswordInput.type = show ? 'text' : 'password';
         e.target.textContent = show ? 'Hide' : 'Show';
       });
 
@@ -674,8 +664,7 @@
         onlineSubmitBtn.textContent = 'Contacting Dominal Cloud...';
         try {
           const res = await api.unlockOnline({
-            adminEmail: adminEmailInput.value.trim(),
-            adminPassword: adminPasswordInput.value,
+            developerPassword: developerPasswordInput.value,
             extendDays: Number(extendDaysSelect.value || 30),
           });
           setBanner(
@@ -683,9 +672,9 @@
             `Renewed online until ${formatIst(res.planExpiresAt)}! Launching POS terminal...`
           );
         } catch (err) {
-          setBanner('error', err?.message || 'Online Admin unlock failed.');
+          setBanner('error', err?.message || 'Online Developer unlock failed.');
           onlineSubmitBtn.disabled = false;
-          onlineSubmitBtn.textContent = 'Verify Admin Online & Renew Subscription';
+          onlineSubmitBtn.textContent = 'Verify Developer & Renew Subscription';
         }
       });
 

@@ -1,19 +1,26 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Building2,
   CalendarClock,
   Check,
+  ChevronRight,
   Copy,
+  Eye,
+  EyeOff,
   History,
   KeyRound,
+  Lock,
   Monitor,
   PauseCircle,
+  Phone,
   PlayCircle,
   Plus,
   RefreshCw,
   Search,
+  Settings,
   ShieldCheck,
   Trash2,
   UtensilsCrossed,
@@ -37,6 +44,7 @@ interface AdminTenantsPayload {
   auditLogs?: ServiceAuditLog[];
   terminals?: PosTerminal[];
   terminalsSchemaReady?: boolean;
+  vaultSchemaReady?: boolean;
 }
 
 async function readJson<T = Record<string, unknown>>(
@@ -59,44 +67,55 @@ interface ProvisionedCredentials {
   restaurantName: string;
   code: string;
   planTier: PlanTier;
+  ownerName: string;
+  ownerPhone: string;
   email: string;
   password: string;
   pinCode: string;
 }
 
 export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
+  const router = useRouter();
   const [restaurants, setRestaurants] = useState<Restaurant[]>([]);
   const [outlets, setOutlets] = useState<Outlet[]>([]);
   const [staff, setStaff] = useState<StaffSummary[]>([]);
   const [auditLogs, setAuditLogs] = useState<ServiceAuditLog[]>([]);
   const [terminals, setTerminals] = useState<PosTerminal[]>([]);
   const [terminalsSchemaReady, setTerminalsSchemaReady] = useState(true);
+  const [vaultSchemaReady, setVaultSchemaReady] = useState(true);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [planFilter, setPlanFilter] = useState<'all' | PlanTier>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus>('all');
   const [error, setError] = useState<string | null>(null);
 
-  // Create restaurant modal
+  // Create restaurant modal (7 core fields)
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
   const [restaurantName, setRestaurantName] = useState('');
-  const [ownerName, setOwnerName] = useState('');
-  const [ownerEmail, setOwnerEmail] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
-  const [ownerPhone, setOwnerPhone] = useState('');
-  const [planTier, setPlanTier] = useState<PlanTier>('pos_waiter_kds');
-  const [subscriptionStatus, setSubscriptionStatus] = useState<'active' | 'trial'>('active');
-  const [monthlyPrice, setMonthlyPrice] = useState('1499');
   const [outletName, setOutletName] = useState('Main Branch');
-  const [city, setCity] = useState('');
-  const [gstin, setGstin] = useState('');
-  const [taxRate, setTaxRate] = useState('5');
-  const [taxInclusive, setTaxInclusive] = useState(false);
-  const [seedDemoData, setSeedDemoData] = useState(true);
+  const [ownerName, setOwnerName] = useState('');
+  const [ownerPhone, setOwnerPhone] = useState('');
+  const [ownerPassword, setOwnerPassword] = useState('');
+  const [showCreateOwnerPass, setShowCreateOwnerPass] = useState(false);
+  const [planTier, setPlanTier] = useState<PlanTier>('pos_waiter_kds');
   const [validityPreset, setValidityPreset] = useState<'30' | '90' | '365' | 'custom' | 'unlimited'>('30');
   const [planExpiresDate, setPlanExpiresDate] = useState('');
   const [nowMs, setNowMs] = useState<number>(0);
+
+  // Developer Settings modal
+  const [showDevSettings, setShowDevSettings] = useState(false);
+  const [devPassword, setDevPassword] = useState('');
+  const [devPasswordUpdatedAt, setDevPasswordUpdatedAt] = useState<string | null>(null);
+  const [devPasswordSource, setDevPasswordSource] = useState<'database' | 'env'>('env');
+  const [devPasswordSchemaReady, setDevPasswordSchemaReady] = useState(true);
+  const [offlineFallbackKey, setOfflineFallbackKey] = useState('');
+  const [showCurrentDevPass, setShowCurrentDevPass] = useState(false);
+  const [newDevPassword, setNewDevPassword] = useState('');
+  const [showNewDevPass, setShowNewDevPass] = useState(false);
+  const [devSettingsBusy, setDevSettingsBusy] = useState(false);
+  const [devSettingsNotice, setDevSettingsNotice] = useState<string | null>(null);
+  const [copiedDevPass, setCopiedDevPass] = useState(false);
 
   // Expiry & Offline Unlock modal
   const [licenseTarget, setLicenseTarget] = useState<Restaurant | null>(null);
@@ -140,6 +159,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         setAuditLogs(data.auditLogs ?? []);
         setTerminals(data.terminals ?? []);
         setTerminalsSchemaReady(data.terminalsSchemaReady !== false);
+        setVaultSchemaReady(data.vaultSchemaReady !== false);
         setNowMs(Date.now());
       }
     } catch {
@@ -164,6 +184,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           setAuditLogs(data.auditLogs ?? []);
           setTerminals(data.terminals ?? []);
           setTerminalsSchemaReady(data.terminalsSchemaReady !== false);
+          setVaultSchemaReady(data.vaultSchemaReady !== false);
           setNowMs(Date.now());
         }
       })
@@ -188,6 +209,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         r.name.toLowerCase().includes(q) ||
         r.code.toLowerCase().includes(q) ||
         r.owner_name.toLowerCase().includes(q) ||
+        (r.owner_phone ?? '').toLowerCase().includes(q) ||
         r.owner_email.toLowerCase().includes(q)
       );
     });
@@ -214,8 +236,8 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   async function handleCreateRestaurant(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (ownerPassword.trim().length > 0 && ownerPassword.trim().length < 6) {
-      setError('Login Password must be at least 6 characters (or leave blank to auto-generate).');
+    if (ownerPassword.trim().length < 6) {
+      setError('Owner Password must be at least 6 characters.');
       return;
     }
     setCreating(true);
@@ -224,30 +246,32 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          restaurantName,
-          ownerName,
-          ownerEmail,
-          ownerPassword,
-          ownerPhone,
           planTier,
-          subscriptionStatus,
+          restaurantName,
+          outletName: outletName.trim() || 'Main Branch',
+          ownerName,
+          ownerPhone,
+          ownerPassword: ownerPassword.trim(),
+          subscriptionStatus: 'active',
           ...(validityPreset === 'custom' && planExpiresDate
             ? { planExpiresDate }
             : validityPreset !== 'unlimited'
             ? { validityDays: Number(validityPreset) }
             : {}),
-          monthlyPrice: Number(monthlyPrice) || 0,
-          outletName,
-          city,
-          gstin,
-          taxRate: Number(taxRate) || 5,
-          taxInclusive,
-          seedDemoData,
+          monthlyPrice: planTier === 'pos_only' ? 999 : 1499,
+          taxRate: 5,
+          taxInclusive: false,
+          seedDemoData: true,
         }),
       });
       const json = await readJson<{
         restaurant: Restaurant;
-        credentials: { email: string; password: string; pinCode: string };
+        credentials: {
+          ownerPhone?: string | null;
+          email: string;
+          password: string;
+          pinCode: string;
+        };
       }>(res);
       if (!res.ok) {
         setError(json.error ?? 'Failed to create restaurant');
@@ -259,6 +283,8 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         restaurantName: json.restaurant.name,
         code: json.restaurant.code,
         planTier: json.restaurant.plan_tier,
+        ownerName: json.restaurant.owner_name,
+        ownerPhone: json.credentials.ownerPhone || json.restaurant.owner_phone || '',
         email: json.credentials.email,
         password: json.credentials.password,
         pinCode: json.credentials.pinCode,
@@ -266,17 +292,81 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
 
       setShowCreate(false);
       setRestaurantName('');
+      setOutletName('Main Branch');
       setOwnerName('');
-      setOwnerEmail('');
-      setOwnerPassword('');
       setOwnerPhone('');
-      setCity('');
-      setGstin('');
+      setOwnerPassword('');
+      setShowCreateOwnerPass(false);
+      setValidityPreset('30');
+      setPlanExpiresDate('');
       await loadData();
     } catch {
       setError('Failed to provision restaurant');
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function openDeveloperSettings() {
+    setShowDevSettings(true);
+    setDevSettingsNotice(null);
+    setNewDevPassword('');
+    setShowCurrentDevPass(false);
+    setShowNewDevPass(false);
+    setCopiedDevPass(false);
+    setDevSettingsBusy(true);
+    try {
+      const res = await fetch('/api/admin/developer-settings');
+      const json = await readJson<{
+        developerPassword: string;
+        updatedAt: string | null;
+        source: 'database' | 'env';
+        schemaReady: boolean;
+        offlineFallbackKey: string;
+      }>(res);
+      if (!res.ok) {
+        setDevSettingsNotice(json.error ?? 'Unable to load developer password.');
+      } else {
+        setDevPassword(json.developerPassword ?? '');
+        setDevPasswordUpdatedAt(json.updatedAt ?? null);
+        setDevPasswordSource(json.source ?? 'env');
+        setDevPasswordSchemaReady(json.schemaReady !== false);
+        setOfflineFallbackKey(json.offlineFallbackKey ?? '');
+      }
+    } catch {
+      setDevSettingsNotice('Network error loading Developer Settings.');
+    } finally {
+      setDevSettingsBusy(false);
+    }
+  }
+
+  async function handleSaveDeveloperPassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (newDevPassword.trim().length < 6) {
+      setDevSettingsNotice('New Developer Password must be at least 6 characters.');
+      return;
+    }
+    setDevSettingsBusy(true);
+    setDevSettingsNotice(null);
+    try {
+      const res = await fetch('/api/admin/developer-settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ developerPassword: newDevPassword.trim() }),
+      });
+      const json = await readJson<{ developerPassword: string; updatedAt: string }>(res);
+      if (!res.ok) {
+        setDevSettingsNotice(json.error ?? 'Failed to update Developer Password.');
+      } else {
+        setDevPassword(json.developerPassword);
+        setDevPasswordUpdatedAt(json.updatedAt);
+        setDevPasswordSource('database');
+        setNewDevPassword('');
+        setDevSettingsNotice('Developer Password updated! All online POS terminals will use it right away.');
+        await loadData();
+      }
+    } finally {
+      setDevSettingsBusy(false);
     }
   }
 
@@ -446,12 +536,11 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   function copyCredentials() {
     if (!credentials) return;
     const text = [
-      `Restaurant: ${credentials.restaurantName} (${credentials.code})`,
+      `Restaurant: ${credentials.restaurantName}`,
+      `Restaurant ID: ${credentials.code}`,
+      `Owner: ${credentials.ownerName} (${credentials.ownerPhone})`,
+      `Owner Password: ${credentials.password}`,
       `Plan: ${PLAN_LABELS[credentials.planTier].title}`,
-      `Login URL: ${window.location.origin}/login`,
-      `Email: ${credentials.email}`,
-      `Password: ${credentials.password}`,
-      `Counter Quick PIN: ${credentials.pinCode}`,
     ].join('\n');
     navigator.clipboard.writeText(text);
     setCopied(true);
@@ -480,7 +569,15 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openDeveloperSettings}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 text-slate-700 border border-slate-200/90 active:scale-[0.97] transition cursor-pointer"
+            >
+              <Settings className="w-3.5 h-3.5 text-rose-500" />
+              Developer Settings
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -522,6 +619,15 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+        {!vaultSchemaReady && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong>One DB step pending:</strong> Vault tables (<code className="font-mono">saas_developer_settings</code> / <code className="font-mono">restaurant_owner_secrets</code>) are not in Supabase yet. Run{' '}
+              <code className="font-mono">supabase/migrations/20261219094500_developer_settings_vault.sql</code> inside Supabase SQL Editor so changing Developer Password and revealing Owner Passwords persist across sessions.
+            </div>
+          </div>
+        )}
+
         {!terminalsSchemaReady && (
           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -661,28 +767,44 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                     );
 
                     return (
-                      <tr key={rest.id} className="hover:bg-slate-50/75 transition">
+                      <tr
+                        key={rest.id}
+                        onClick={() => router.push(`/admin/restaurants/${rest.id}`)}
+                        title="Click to view & edit all restaurant details"
+                        className="hover:bg-slate-50/90 transition cursor-pointer group"
+                      >
                         <td className="py-4 px-5">
                           <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center shrink-0">
+                            <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 border border-rose-100 flex items-center justify-center shrink-0 group-hover:bg-rose-600 group-hover:text-white transition">
                               <Building2 className="w-4 h-4" />
                             </div>
-                            <div>
-                              <p className="font-bold text-slate-900 tracking-tight">{rest.name}</p>
-                              <p className="text-[11px] font-mono text-slate-400">{rest.code}</p>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <p className="font-bold text-slate-900 tracking-tight truncate">
+                                  {rest.name}
+                                </p>
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-300 group-hover:text-rose-500 transition shrink-0" />
+                              </div>
+                              <p className="text-[11px] font-mono font-semibold text-slate-500">
+                                {rest.code}
+                              </p>
                             </div>
                           </div>
                         </td>
                         <td className="py-4 px-4 text-xs">
                           <p className="font-semibold text-slate-800">{rest.owner_name}</p>
-                          <p className="text-slate-500">{rest.owner_email}</p>
+                          <p className="text-slate-500 flex items-center gap-1 mt-0.5">
+                            <Phone className="w-3 h-3 text-slate-400" />
+                            {rest.owner_phone || rest.owner_email}
+                          </p>
                           <div className="flex flex-wrap items-center gap-2 mt-1">
                             <span className="text-[11px] text-slate-400">
                               {restOutlets[0]?.name ?? 'Outlet'} · {restStaff.length} staff
                             </span>
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={(e) => {
+                                e.stopPropagation();
                                 setTerminalRestaurantFilter(rest.id);
                                 setShowTerminals(true);
                               }}
@@ -693,7 +815,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                             </button>
                           </div>
                         </td>
-                        <td className="py-4 px-4">
+                        <td className="py-4 px-4" onClick={(e) => e.stopPropagation()}>
                           <select
                             disabled={busyId === rest.id}
                             value={rest.plan_tier}
@@ -754,7 +876,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                             )}
                           </div>
                         </td>
-                        <td className="py-4 px-5 text-right">
+                        <td className="py-4 px-5 text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
@@ -852,20 +974,17 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                 </div>
               )}
 
-              {/* Plan Selection Cards */}
+              {/* 1. Select SaaS Plan */}
               <div>
                 <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
-                  Select SaaS Plan
+                  1. Select SaaS Plan *
                 </label>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {(['pos_only', 'pos_waiter_kds'] as PlanTier[]).map((tier) => (
                     <button
                       key={tier}
                       type="button"
-                      onClick={() => {
-                        setPlanTier(tier);
-                        setMonthlyPrice(tier === 'pos_only' ? '999' : '1499');
-                      }}
+                      onClick={() => setPlanTier(tier)}
                       className={`text-left p-4 rounded-2xl border active:scale-[0.98] transition cursor-pointer ${
                         planTier === tier
                           ? 'border-rose-500 bg-rose-50/70 ring-1 ring-rose-500/20'
@@ -889,9 +1008,10 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* 2. Restaurant Name * */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Restaurant Name *
+                    2. Restaurant Name *
                   </label>
                   <input
                     type="text"
@@ -902,22 +1022,26 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
                   />
                 </div>
+
+                {/* 3. Outlet Name */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Primary Outlet Name *
+                    3. Outlet Name *
                   </label>
                   <input
                     type="text"
                     required
                     value={outletName}
                     onChange={(e) => setOutletName(e.target.value)}
+                    placeholder="Main Branch"
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
                   />
                 </div>
 
+                {/* 4. Owner Full Name */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Owner Full Name *
+                    4. Owner Full Name *
                   </label>
                   <input
                     type="text"
@@ -928,39 +1052,16 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Owner Login Email *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={ownerEmail}
-                    onChange={(e) => setOwnerEmail(e.target.value)}
-                    placeholder="rahul@spicegarden.in"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
-                  />
-                </div>
 
+                {/* 5. Owner Mobile Number */}
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Login Password (min 6 chars · blank = auto)
+                    5. Owner Mobile Number *
                   </label>
                   <input
-                    type="text"
+                    type="tel"
+                    required
                     minLength={6}
-                    value={ownerPassword}
-                    onChange={(e) => setOwnerPassword(e.target.value)}
-                    placeholder="Min 6 chars or leave blank"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Owner Phone
-                  </label>
-                  <input
-                    type="text"
                     value={ownerPhone}
                     onChange={(e) => setOwnerPhone(e.target.value)}
                     placeholder="+91 98765 43210"
@@ -968,73 +1069,35 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                   />
                 </div>
 
-                <div>
+                {/* 6. Owner Password */}
+                <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    City
+                    6. Owner Password * <span className="font-normal text-slate-400">(Same password will be entered on Restaurant PC)</span>
                   </label>
-                  <input
-                    type="text"
-                    value={city}
-                    onChange={(e) => setCity(e.target.value)}
-                    placeholder="Ahmedabad"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    GSTIN (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={gstin}
-                    onChange={(e) => setGstin(e.target.value)}
-                    placeholder="24ABCDE1234F1Z5"
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Initial Status
-                  </label>
-                  <select
-                    value={subscriptionStatus}
-                    onChange={(e) =>
-                      setSubscriptionStatus(e.target.value as 'active' | 'trial')
-                    }
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm"
-                  >
-                    <option value="active">Active</option>
-                    <option value="trial">Trial</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Monthly Price (₹) & Default GST (%)
-                  </label>
-                  <div className="grid grid-cols-2 gap-2">
+                  <div className="relative">
                     <input
-                      type="number"
-                      min={0}
-                      value={monthlyPrice}
-                      onChange={(e) => setMonthlyPrice(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm tabular-nums"
+                      type={showCreateOwnerPass ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={ownerPassword}
+                      onChange={(e) => setOwnerPassword(e.target.value)}
+                      placeholder="Min 6 characters"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white pl-3.5 pr-10 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
                     />
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      step="0.5"
-                      value={taxRate}
-                      onChange={(e) => setTaxRate(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm tabular-nums"
-                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCreateOwnerPass((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showCreateOwnerPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
+                {/* 7. Subscription Validity */}
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Subscription Validity (Locks at 6:00 AM on End Date)
+                    7. Subscription Validity (Locks at 6:00 AM on End Date)
                   </label>
                   <div className="flex flex-wrap items-center gap-2">
                     {(
@@ -1072,27 +1135,8 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-6 pt-1 text-xs">
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={seedDemoData}
-                    onChange={(e) => setSeedDemoData(e.target.checked)}
-                    className="rounded border-slate-300 accent-rose-600"
-                  />
-                  <span className="font-medium text-slate-700">
-                    Seed starter Indian menu (23 items), 4 kitchen stations & 12 tables
-                  </span>
-                </label>
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={taxInclusive}
-                    onChange={(e) => setTaxInclusive(e.target.checked)}
-                    className="rounded border-slate-300 accent-rose-600"
-                  />
-                  <span className="font-medium text-slate-700">Menu prices tax-inclusive</span>
-                </label>
+              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200/80 text-[11px] text-slate-500">
+                Restaurant ID (<span className="font-mono font-semibold text-slate-700">REST-XXXXX</span>) and starter menu/tables are created automatically. Click the restaurant row anytime afterwards to edit GSTIN, City, Price, Email, or Terminals.
               </div>
 
               <div className="flex justify-end gap-2.5 pt-3 border-t border-slate-100">
@@ -1108,7 +1152,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                   disabled={creating}
                   className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 text-white text-xs font-semibold shadow-sm shadow-rose-500/25 active:scale-[0.98] transition cursor-pointer disabled:opacity-60"
                 >
-                  {creating ? 'Provisioning Account...' : 'Create Restaurant Account'}
+                  {creating ? 'Registering Restaurant...' : 'Register Restaurant & Generate ID'}
                 </button>
               </div>
             </form>
@@ -1134,29 +1178,25 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
               </div>
             </div>
 
-            <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-4 space-y-2 text-xs font-mono">
-              <p>
-                <span className="text-slate-500">Code:</span>{' '}
-                <strong className="text-slate-900">{credentials.code}</strong>
-              </p>
-              <p>
-                <span className="text-slate-500">Plan:</span>{' '}
+            <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-200/80">
+                <span className="text-slate-500 font-semibold">Restaurant ID (Enter on POS PC)</span>
+                <strong className="font-mono text-base text-rose-600">{credentials.code}</strong>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Owner Password</span>
+                <strong className="font-mono text-slate-900">{credentials.password}</strong>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Owner &amp; Mobile</span>
                 <strong className="text-slate-900">
-                  {PLAN_LABELS[credentials.planTier].title}
+                  {credentials.ownerName} {credentials.ownerPhone ? `· ${credentials.ownerPhone}` : ''}
                 </strong>
-              </p>
-              <p>
-                <span className="text-slate-500">Email:</span>{' '}
-                <strong className="text-slate-900">{credentials.email}</strong>
-              </p>
-              <p>
-                <span className="text-slate-500">Password:</span>{' '}
-                <strong className="text-slate-900">{credentials.password}</strong>
-              </p>
-              <p>
-                <span className="text-slate-500">Counter PIN:</span>{' '}
-                <strong className="text-slate-900">{credentials.pinCode}</strong>
-              </p>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Plan</span>
+                <strong className="text-slate-900">{PLAN_LABELS[credentials.planTier].title}</strong>
+              </div>
             </div>
 
             <div className="flex items-center gap-2.5">
@@ -1540,6 +1580,138 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                 })
               )}
             </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Developer Settings */}
+      {showDevSettings && (
+        <div className="fixed inset-0 z-50 bg-slate-950/45 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200/80 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900 tracking-tight">
+                    Developer Settings
+                  </h3>
+                  <p className="text-xs text-slate-500">{adminEmail}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDevSettings(false)}
+                className="p-2 rounded-full hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {!devPasswordSchemaReady && (
+              <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                Vault migration pending (`saas_developer_settings`). Using fallback key until Migration 9 SQL is run in Supabase.
+              </div>
+            )}
+
+            {devSettingsNotice && (
+              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                {devSettingsNotice}
+              </div>
+            )}
+
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-slate-600">Current Developer Password</span>
+                <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700">
+                  {devPasswordSource === 'database' ? 'Custom Saved' : 'Default'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type={showCurrentDevPass ? 'text' : 'password'}
+                  readOnly
+                  value={devPassword || 'Loading...'}
+                  className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono font-bold text-slate-900"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCurrentDevPass((v) => !v)}
+                  title="Show / Hide Developer Password"
+                  className="p-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                >
+                  {showCurrentDevPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!devPassword) return;
+                    navigator.clipboard.writeText(devPassword);
+                    setCopiedDevPass(true);
+                    setTimeout(() => setCopiedDevPass(false), 1800);
+                  }}
+                  title="Copy Developer Password"
+                  className="p-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                >
+                  {copiedDevPass ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                </button>
+              </div>
+              {devPasswordUpdatedAt && (
+                <p className="text-[11px] text-slate-400">
+                  Last changed: {new Date(devPasswordUpdatedAt).toLocaleString()}
+                </p>
+              )}
+              {offlineFallbackKey && offlineFallbackKey !== devPassword && (
+                <p className="text-[11px] text-slate-500">
+                  Offline `.exe` emergency fallback key: <code className="font-mono font-semibold">{offlineFallbackKey}</code>
+                </p>
+              )}
+            </div>
+
+            <form onSubmit={handleSaveDeveloperPassword} className="space-y-3 pt-1">
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                  Change Developer Password (min 6 chars)
+                </label>
+                <div className="relative">
+                  <input
+                    type={showNewDevPass ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={newDevPassword}
+                    onChange={(e) => setNewDevPassword(e.target.value)}
+                    placeholder="Enter new developer password"
+                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white pl-3.5 pr-10 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/15 focus:border-rose-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewDevPass((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showNewDevPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                This Developer Password is required alongside Restaurant ID &amp; Owner Password when activating any new client POS `.exe`, unbinding a PC, or unlocking expired terminals online.
+              </p>
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setShowDevSettings(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={devSettingsBusy}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-rose-600 to-rose-500 hover:from-rose-700 hover:to-rose-600 text-white text-xs font-semibold active:scale-[0.98] transition cursor-pointer disabled:opacity-50"
+                >
+                  {devSettingsBusy ? 'Saving...' : 'Save New Password'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
