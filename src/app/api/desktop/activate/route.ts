@@ -3,7 +3,7 @@ import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getSupabaseEnv } from '@/lib/supabase/env';
-import { verifyDeveloperPassword } from '@/lib/saas/developer-settings';
+import { decryptVaultSecret, encryptVaultSecret, verifyDeveloperPassword } from '@/lib/saas/developer-settings';
 import {
   generateDeviceSecret,
   hashDeviceSecret,
@@ -130,7 +130,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const [{ data: outlet }, { data: staffRow }, { data: primaryAdmin }] = await Promise.all([
+    const [{ data: outlet }, { data: staffRow }, { data: primaryAdmin }, { data: ownerSecret }] = await Promise.all([
       admin
         .from('outlets')
         .select('id, name, address, city, state, phone, gstin, fssai_no, default_tax_rate, tax_inclusive, receipt_footer')
@@ -150,6 +150,11 @@ export async function POST(req: Request) {
         .select('user_id')
         .order('created_at', { ascending: true })
         .limit(1)
+        .maybeSingle(),
+      admin
+        .from('restaurant_owner_secrets')
+        .select('owner_password_enc, pos_owner_password_enc, pos_admin_password_enc, pos_password_updated_at, pos_password_source')
+        .eq('restaurant_id', restaurant.id)
         .maybeSingle(),
     ]);
 
@@ -210,6 +215,24 @@ export async function POST(req: Request) {
       reason: `Registered terminal "${terminalRow.terminal_name}" (${input.machineHostname}) via Developer Password`,
     });
 
+    // Backfill owner_password_enc / pos_owner_password_enc quietly on successful activation when missing
+    const existingOwnerEnc = ownerSecret?.owner_password_enc;
+    const existingPosOwnerPlain = decryptVaultSecret(ownerSecret?.pos_owner_password_enc);
+    const existingPosAdminPlain = decryptVaultSecret(ownerSecret?.pos_admin_password_enc);
+    if (!existingOwnerEnc) {
+      const enc = encryptVaultSecret(input.ownerPassword);
+      await admin
+        .from('restaurant_owner_secrets')
+        .upsert(
+          {
+            restaurant_id: restaurant.id,
+            owner_password_enc: enc,
+            ...(existingPosOwnerPlain ? {} : { pos_owner_password_enc: enc, pos_password_updated_at: new Date().toISOString(), pos_password_source: 'developer' }),
+          },
+          { onConflict: 'restaurant_id' }
+        );
+    }
+
     return NextResponse.json({
       ok: true,
       restaurant: {
@@ -223,6 +246,10 @@ export async function POST(req: Request) {
       },
       serverNowMs: Date.now(),
       outlet,
+      posOwnerPassword: existingPosOwnerPlain || input.ownerPassword,
+      posAdminPassword: existingPosAdminPlain || null,
+      posPasswordUpdatedAt: ownerSecret?.pos_password_updated_at ?? null,
+      posPasswordSource: ownerSecret?.pos_password_source ?? null,
       terminalId: terminalRow.id,
       deviceId: terminalRow.device_id,
       deviceSecret,

@@ -73,9 +73,11 @@ function buildDefaultDatabase(ctx) {
         sections: ['FAM', 'COM'],
         table_sections: ['1A:FAM', '1B:FAM', '2:FAM', '3:COM', '4:COM', '5:COM'],
         grocery_groups: ['Bakery', 'Dairy', 'Vegetables', 'Grocery'],
-        admin_password: '1234',
-        owner_password: '1234',
+        admin_password: ctx?.initialPosAdminPassword || '1234',
+        owner_password: ctx?.initialPosOwnerPassword || '1234',
         waiter_password: '1234',
+        pos_password_updated_at: ctx?.posPasswordUpdatedAt || null,
+        pending_password_sync: false,
         auto_reset_orders: true,
         restaurant_name: restName,
         restaurant_phone: restPhone,
@@ -367,6 +369,26 @@ export function refreshDbFromRestore(restoredData) {
   schedulePlan2CatalogSync(['products', 'settings', 'waiters', 'orders']);
 }
 
+export async function syncLocalPasswordsToCloud(payload = {}) {
+  if (!dbCache || !window.localPosDb?.syncPasswords) return { ok: false };
+  const s0 = dbCache.settings?.[0] || {};
+  const posOwnerPassword = payload.posOwnerPassword ?? s0.owner_password;
+  const posAdminPassword = payload.posAdminPassword ?? s0.admin_password;
+  try {
+    const res = await window.localPosDb.syncPasswords({ posOwnerPassword, posAdminPassword });
+    if (res?.ok && dbCache.settings?.[0]) {
+      dbCache.settings[0].pending_password_sync = false;
+      if (res.posPasswordUpdatedAt) {
+        dbCache.settings[0].pos_password_updated_at = res.posPasswordUpdatedAt;
+      }
+      scheduleDiskFlush();
+    }
+    return res;
+  } catch {
+    return { ok: false, offline: true };
+  }
+}
+
 export async function initLocalDatabase() {
   if (dbCache) return { context: posContextCache, db: dbCache };
 
@@ -389,6 +411,28 @@ export async function initLocalDatabase() {
   } catch (err) {
     console.error('[localSupabase] Init fallback:', err);
     dbCache = buildDefaultDatabase(posContextCache);
+  }
+
+  // Subscribe to cloud-pushed password updates (Developer Console -> Client PC)
+  if (window.localPosDb?.onPasswordsSynced) {
+    window.localPosDb.onPasswordsSynced((synced) => {
+      if (dbCache?.settings?.[0]) {
+        const oldRow = { ...dbCache.settings[0] };
+        if (synced?.owner_password) dbCache.settings[0].owner_password = synced.owner_password;
+        if (synced?.admin_password) dbCache.settings[0].admin_password = synced.admin_password;
+        if (synced?.pos_password_updated_at) {
+          dbCache.settings[0].pos_password_updated_at = synced.pos_password_updated_at;
+        }
+        dbCache.settings[0].pending_password_sync = false;
+        emitEvent('settings', 'UPDATE', dbCache.settings[0], oldRow);
+      }
+    });
+  }
+
+  // Initial sync up to cloud vault if PC hasn't uploaded its local passwords yet or had pending offline edits
+  const s0 = dbCache.settings?.[0];
+  if (s0 && (!posContextCache?.posPasswordUpdatedAt || s0.pending_password_sync)) {
+    void syncLocalPasswordsToCloud();
   }
 
   // Sync Waiter catalog immediately & start Plan 2 background relay poller

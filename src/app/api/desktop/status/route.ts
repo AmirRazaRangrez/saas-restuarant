@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
+import { decryptVaultSecret } from '@/lib/saas/developer-settings';
 import {
   isMissingTerminalsTableError,
   verifyDeviceSecretHash,
@@ -117,11 +118,21 @@ export async function POST(req: Request) {
       }
     }
 
-    const { data: outlet } = await admin
-      .from('outlets')
-      .select('id, name, address, city, state, phone, gstin, fssai_no, default_tax_rate, tax_inclusive, receipt_footer')
-      .eq('id', terminal.outlet_id)
-      .maybeSingle();
+    const [{ data: outlet }, { data: ownerSecret }] = await Promise.all([
+      admin
+        .from('outlets')
+        .select('id, name, address, city, state, phone, gstin, fssai_no, default_tax_rate, tax_inclusive, receipt_footer')
+        .eq('id', terminal.outlet_id)
+        .maybeSingle(),
+      admin
+        .from('restaurant_owner_secrets')
+        .select('pos_owner_password_enc, pos_admin_password_enc, pos_password_updated_at, pos_password_source')
+        .eq('restaurant_id', restaurant.id)
+        .maybeSingle(),
+    ]);
+
+    const posOwnerPassword = decryptVaultSecret(ownerSecret?.pos_owner_password_enc);
+    const posAdminPassword = decryptVaultSecret(ownerSecret?.pos_admin_password_enc);
 
     await admin
       .from('pos_terminals')
@@ -149,6 +160,10 @@ export async function POST(req: Request) {
       suspendedReason: restaurant.service_stopped_reason,
       restaurant,
       outlet,
+      posOwnerPassword,
+      posAdminPassword,
+      posPasswordUpdatedAt: ownerSecret?.pos_password_updated_at ?? null,
+      posPasswordSource: ownerSecret?.pos_password_source ?? null,
       terminal: {
         id: terminal.id,
         deviceId: terminal.device_id,

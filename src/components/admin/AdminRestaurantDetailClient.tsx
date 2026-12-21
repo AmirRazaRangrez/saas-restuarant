@@ -46,6 +46,10 @@ interface DetailPayload {
   auditLogs: ServiceAuditLog[];
   terminals: PosTerminal[];
   ownerPassword: string | null;
+  posOwnerPassword: string | null;
+  posAdminPassword: string | null;
+  posPasswordUpdatedAt: string | null;
+  posPasswordSource: string | null;
   vaultSchemaReady: boolean;
   terminalsSchemaReady: boolean;
   error?: string;
@@ -91,6 +95,17 @@ export function AdminRestaurantDetailClient({
   const [showSavedPass, setShowSavedPass] = useState(false);
   const [newOwnerPassword, setNewOwnerPassword] = useState('');
   const [showNewPass, setShowNewPass] = useState(false);
+  const [posOwnerPassword, setPosOwnerPassword] = useState<string | null>(null);
+  const [showPosOwnerPass, setShowPosOwnerPass] = useState(false);
+  const [newPosOwnerPassword, setNewPosOwnerPassword] = useState('');
+  const [posAdminPassword, setPosAdminPassword] = useState<string | null>(null);
+  const [showPosAdminPass, setShowPosAdminPass] = useState(false);
+  const [newPosAdminPassword, setNewPosAdminPassword] = useState('');
+  const [posPasswordUpdatedAt, setPosPasswordUpdatedAt] = useState<string | null>(null);
+  const [posPasswordSource, setPosPasswordSource] = useState<string | null>(null);
+  const [vaultSchemaReady, setVaultSchemaReady] = useState(true);
+  const [copiedPosPass, setCopiedPosPass] = useState(false);
+  const [savingPasswords, setSavingPasswords] = useState(false);
   const [planTier, setPlanTier] = useState<PlanTier>('pos_waiter_kds');
   const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionStatus>('active');
   const [monthlyPrice, setMonthlyPrice] = useState('1499');
@@ -125,6 +140,11 @@ export function AdminRestaurantDetailClient({
     setTerminals(data.terminals ?? []);
     setAuditLogs(data.auditLogs ?? []);
     setSavedOwnerPassword(data.ownerPassword ?? null);
+    setPosOwnerPassword(data.posOwnerPassword ?? null);
+    setPosAdminPassword(data.posAdminPassword ?? null);
+    setPosPasswordUpdatedAt(data.posPasswordUpdatedAt ?? null);
+    setPosPasswordSource(data.posPasswordSource ?? null);
+    setVaultSchemaReady(data.vaultSchemaReady !== false);
     setNowMs(Date.now());
 
     setName(r.name);
@@ -233,6 +253,12 @@ export function AdminRestaurantDetailClient({
       if (newOwnerPassword.trim()) {
         payload.ownerPassword = newOwnerPassword.trim();
       }
+      if (newPosOwnerPassword.trim()) {
+        payload.posOwnerPassword = newPosOwnerPassword.trim();
+      }
+      if (newPosAdminPassword.trim()) {
+        payload.posAdminPassword = newPosAdminPassword.trim();
+      }
 
       const res = await fetch(`/api/admin/restaurants/${restaurantId}`, {
         method: 'PATCH',
@@ -246,10 +272,50 @@ export function AdminRestaurantDetailClient({
       }
 
       setNewOwnerPassword('');
+      setNewPosOwnerPassword('');
+      setNewPosAdminPassword('');
       setNotice('Saved all restaurant, owner, and outlet details cleanly!');
       await loadDetail();
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleSavePasswordsNow() {
+    if (newOwnerPassword.trim().length > 0 && newOwnerPassword.trim().length < 6) {
+      setError('Terminal Activation Owner Password must be at least 6 characters.');
+      return;
+    }
+    if (!newOwnerPassword.trim() && !newPosOwnerPassword.trim() && !newPosAdminPassword.trim()) {
+      setError('Enter a new Owner Password, POS Counter Password, or Waiter PIN first.');
+      return;
+    }
+    setSavingPasswords(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const body: Record<string, unknown> = {};
+      if (newOwnerPassword.trim()) body.ownerPassword = newOwnerPassword.trim();
+      if (newPosOwnerPassword.trim()) body.posOwnerPassword = newPosOwnerPassword.trim();
+      if (newPosAdminPassword.trim()) body.posAdminPassword = newPosAdminPassword.trim();
+
+      const res = await fetch(`/api/admin/restaurants/${restaurantId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const json = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        setError(json.error ?? 'Failed to save password');
+        return;
+      }
+      setNewOwnerPassword('');
+      setNewPosOwnerPassword('');
+      setNewPosAdminPassword('');
+      setNotice('Password saved cleanly! Active POS PC will sync automatically.');
+      await loadDetail();
+    } finally {
+      setSavingPasswords(false);
     }
   }
 
@@ -597,20 +663,25 @@ export function AdminRestaurantDetailClient({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Current Owner Password (On POS PC)
+                    Current Owner Activation Password
                   </label>
                   <div className="flex items-center gap-1.5">
                     <input
-                      type={showSavedPass ? 'text' : 'password'}
+                      type={savedOwnerPassword ? (showSavedPass ? 'text' : 'password') : 'text'}
                       readOnly
-                      value={savedOwnerPassword ?? 'Not recorded (set a new one →)'}
-                      className="flex-1 rounded-xl border border-slate-200 bg-slate-100 px-3 py-2.5 text-sm font-mono text-slate-800"
+                      value={savedOwnerPassword ?? 'Not recorded yet (set a new one →)'}
+                      className={`flex-1 rounded-xl border px-3 py-2.5 text-sm font-mono ${
+                        savedOwnerPassword
+                          ? 'border-slate-200 bg-slate-100 text-slate-800'
+                          : 'border-amber-200 bg-amber-50 text-amber-800 text-xs'
+                      }`}
                     />
                     {savedOwnerPassword && (
                       <>
                         <button
                           type="button"
                           onClick={() => setShowSavedPass((v) => !v)}
+                          title="Show / Hide Owner Password"
                           className="p-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
                         >
                           {showSavedPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -622,6 +693,7 @@ export function AdminRestaurantDetailClient({
                             setCopiedPass(true);
                             setTimeout(() => setCopiedPass(false), 1500);
                           }}
+                          title="Copy Owner Password"
                           className="p-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
                         >
                           {copiedPass ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
@@ -632,24 +704,163 @@ export function AdminRestaurantDetailClient({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1.5">
-                    Change Owner Password (Optional)
+                    Change Owner Activation Password (min 6 chars)
                   </label>
-                  <div className="relative">
-                    <input
-                      type={showNewPass ? 'text' : 'password'}
-                      minLength={6}
-                      value={newOwnerPassword}
-                      onChange={(e) => setNewOwnerPassword(e.target.value)}
-                      placeholder="Leave blank to keep existing"
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white pl-3.5 pr-10 py-2.5 text-sm"
-                    />
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showNewPass ? 'text' : 'password'}
+                        minLength={6}
+                        value={newOwnerPassword}
+                        onChange={(e) => setNewOwnerPassword(e.target.value)}
+                        placeholder="New password (also syncs to POS PC)"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white pl-3.5 pr-10 py-2.5 text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewPass((v) => !v)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setShowNewPass((v) => !v)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      disabled={savingPasswords || saving}
+                      onClick={handleSavePasswordsNow}
+                      className="px-3.5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
-                      {showNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {savingPasswords ? 'Saving...' : 'Save Password'}
                     </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Live POS PC Device Passwords (Two-Way Synced with Counter PC) */}
+              <div className="mt-4 pt-4 border-t border-slate-100 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">
+                      POS PC Lock &amp; Waiter Passwords (Synced from Client Device)
+                    </div>
+                    <p className="text-[11px] text-slate-500">
+                      Shows the exact Owner / Waiter password active on the restaurant&apos;s PC — even if changed locally by the owner.
+                    </p>
+                  </div>
+                  {posPasswordUpdatedAt && (
+                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700">
+                      {posPasswordSource === 'client_pc' ? 'Changed on Client PC' : 'Set by Developer'} ·{' '}
+                      {formatIst(posPasswordUpdatedAt)}
+                    </span>
+                  )}
+                </div>
+
+                {!vaultSchemaReady && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold">
+                    Vault table (`restaurant_owner_secrets`) is missing in Supabase. Run the Vault SQL migration so passwords save and sync across devices.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      POS Counter Owner Password (Protected Tabs)
+                    </label>
+                    <div className="flex items-center gap-1.5 mb-2">
+                      <input
+                        type={posOwnerPassword ? (showPosOwnerPass ? 'text' : 'password') : 'text'}
+                        readOnly
+                        value={posOwnerPassword ?? 'Not synced from PC yet (default 1234)'}
+                        className={`flex-1 rounded-xl border px-3 py-2 text-sm font-mono ${
+                          posOwnerPassword
+                            ? 'border-emerald-200 bg-emerald-50/50 text-slate-900 font-bold'
+                            : 'border-slate-200 bg-slate-50 text-slate-500 text-xs'
+                        }`}
+                      />
+                      {posOwnerPassword && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setShowPosOwnerPass((v) => !v)}
+                            className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                          >
+                            {showPosOwnerPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(posOwnerPassword);
+                              setCopiedPosPass(true);
+                              setTimeout(() => setCopiedPosPass(false), 1500);
+                            }}
+                            className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                          >
+                            {copiedPosPass ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={newPosOwnerPassword}
+                        onChange={(e) => setNewPosOwnerPassword(e.target.value)}
+                        placeholder="Set new POS Owner PIN/Password"
+                        className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingPasswords || saving}
+                        onClick={handleSavePasswordsNow}
+                        className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Push to PC
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      POS Waiter Access Password / PIN
+                    </label>
+                    <div className="flex items-center gap-1.5 mb-2">
+                      <input
+                        type={posAdminPassword ? (showPosAdminPass ? 'text' : 'password') : 'text'}
+                        readOnly
+                        value={posAdminPassword ?? 'Not synced from PC yet (default 1234)'}
+                        className={`flex-1 rounded-xl border px-3 py-2 text-sm font-mono ${
+                          posAdminPassword
+                            ? 'border-slate-200 bg-slate-100 text-slate-900 font-bold'
+                            : 'border-slate-200 bg-slate-50 text-slate-500 text-xs'
+                        }`}
+                      />
+                      {posAdminPassword && (
+                        <button
+                          type="button"
+                          onClick={() => setShowPosAdminPass((v) => !v)}
+                          className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 cursor-pointer"
+                        >
+                          {showPosAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={newPosAdminPassword}
+                        onChange={(e) => setNewPosAdminPassword(e.target.value)}
+                        placeholder="Set new POS Waiter PIN"
+                        className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingPasswords || saving}
+                        onClick={handleSavePasswordsNow}
+                        className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        Push to PC
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>

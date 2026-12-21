@@ -72,6 +72,41 @@ function writeLocalRestaurantDb(restaurantCode, payload) {
   return filePath;
 }
 
+function syncRemotePasswordsToLocalDb(cfg, statusData, win) {
+  if (!cfg?.restaurantCode || !statusData) return;
+  if (statusData.posPasswordSource !== 'developer' || !statusData.posPasswordUpdatedAt) return;
+
+  const db = readLocalRestaurantDb(cfg.restaurantCode);
+  if (!db || !Array.isArray(db.settings) || !db.settings[0]) return;
+
+  const serverMs = Date.parse(statusData.posPasswordUpdatedAt);
+  const localMs = db.settings[0].pos_password_updated_at
+    ? Date.parse(db.settings[0].pos_password_updated_at)
+    : 0;
+  if (Number.isNaN(serverMs) || serverMs <= (Number.isNaN(localMs) ? 0 : localMs)) return;
+
+  let changed = false;
+  if (statusData.posOwnerPassword && db.settings[0].owner_password !== statusData.posOwnerPassword) {
+    db.settings[0].owner_password = statusData.posOwnerPassword;
+    changed = true;
+  }
+  if (statusData.posAdminPassword && db.settings[0].admin_password !== statusData.posAdminPassword) {
+    db.settings[0].admin_password = statusData.posAdminPassword;
+    changed = true;
+  }
+  db.settings[0].pos_password_updated_at = statusData.posPasswordUpdatedAt;
+  db.settings[0].pending_password_sync = false;
+  writeLocalRestaurantDb(cfg.restaurantCode, db);
+
+  if (changed && win && !win.isDestroyed()) {
+    win.webContents.send('passwords-synced-from-cloud', {
+      owner_password: db.settings[0].owner_password,
+      admin_password: db.settings[0].admin_password,
+      pos_password_updated_at: statusData.posPasswordUpdatedAt,
+    });
+  }
+}
+
 async function loadClientPosApp(win, cfg) {
   if (!win) return;
   const distHtml = path.join(__dirname, 'pos-dist', 'index.html');
@@ -420,12 +455,73 @@ function startExpiryWatcher(win) {
     }
 
     ticks += 1;
-    // Persist monotonic timestamp roughly every 60s
+    // Every ~60s: persist monotonic timestamp + check cloud status / push or pull password changes
     if (ticks % 3 === 0) {
       try {
         writeDeviceConfig(cfg);
       } catch {
         // ignore disk write glitch
+      }
+      try {
+        const localDb = readLocalRestaurantDb(cfg.restaurantCode);
+        const s0 = localDb?.settings?.[0];
+        if (s0?.pending_password_sync) {
+          const syncRes = await fetchWithTimeout(
+            `${cfg.serverUrl}/api/desktop/sync-passwords`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                deviceId: cfg.deviceId,
+                deviceSecret: cfg.deviceSecret,
+                posOwnerPassword: s0.owner_password,
+                posAdminPassword: s0.admin_password,
+              }),
+            },
+            4500
+          );
+          if (syncRes.ok) {
+            const syncJson = await syncRes.json().catch(() => ({}));
+            s0.pending_password_sync = false;
+            if (syncJson.posPasswordUpdatedAt) s0.pos_password_updated_at = syncJson.posPasswordUpdatedAt;
+            writeLocalRestaurantDb(cfg.restaurantCode, localDb);
+          }
+        }
+        const statusRes = await fetchWithTimeout(
+          `${cfg.serverUrl}/api/desktop/status`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              deviceId: cfg.deviceId,
+              deviceSecret: cfg.deviceSecret,
+              appVersion: app.getVersion(),
+              machineHostname: os.hostname(),
+            }),
+          },
+          4500
+        );
+        if (statusRes.ok) {
+          const sData = await statusRes.json().catch(() => ({}));
+          if (sData.suspended || sData.expired) {
+            await verifyTerminalAndBoot(win, cfg);
+            return;
+          }
+          if (sData.valid) {
+            writeDeviceConfig({
+              ...cfg,
+              planTier: sData.restaurant?.plan_tier || cfg.planTier,
+              planExpiresAt: sData.planExpiresAt || cfg.planExpiresAt,
+              posOwnerPassword: sData.posOwnerPassword || cfg.posOwnerPassword,
+              posAdminPassword: sData.posAdminPassword || cfg.posAdminPassword,
+              posPasswordUpdatedAt: sData.posPasswordUpdatedAt || cfg.posPasswordUpdatedAt,
+              lastSeenUtcMs: Math.max(Number(cfg.lastSeenUtcMs || 0), Number(sData.serverNowMs) || Date.now()),
+            });
+            syncRemotePasswordsToLocalDb(cfg, sData, win);
+          }
+        }
+      } catch {
+        // Offline or background heartbeat deferred
       }
     }
   }, 20 * 1000);
@@ -834,10 +930,14 @@ async function verifyTerminalAndBoot(win, cfg) {
       outletPhone: data.outlet?.phone || cfg.outletPhone || '',
       outletGstin: data.outlet?.gstin || cfg.outletGstin || '',
       outletFooter: data.outlet?.receipt_footer || cfg.outletFooter || 'Thank you, Visit Again!',
+      posOwnerPassword: data.posOwnerPassword || cfg.posOwnerPassword || '',
+      posAdminPassword: data.posAdminPassword || cfg.posAdminPassword || '',
+      posPasswordUpdatedAt: data.posPasswordUpdatedAt || cfg.posPasswordUpdatedAt || null,
       planExpiresAt: resolvedExpiry,
       suspendedLocally: Boolean(data.suspended),
       lastSeenUtcMs: Math.max(Number(cfg.lastSeenUtcMs || 0), serverNowMs),
     });
+    syncRemotePasswordsToLocalDb(updatedCfg, data, win);
     buildAppMenu();
 
     const isExpired =
@@ -1001,6 +1101,9 @@ ipcMain.handle('desktop:activate', async (_event, payload) => {
     outletPhone: data.outlet.phone || '',
     outletGstin: data.outlet.gstin || '',
     outletFooter: data.outlet.receipt_footer || 'Thank you, Visit Again!',
+    posOwnerPassword: data.posOwnerPassword || payload?.ownerPassword || '',
+    posAdminPassword: data.posAdminPassword || '',
+    posPasswordUpdatedAt: data.posPasswordUpdatedAt || new Date().toISOString(),
     planTier: data.restaurant.plan_tier,
     planExpiresAt:
       data.planExpiresAt || data.restaurant.plan_expires_at || compute6AmExpiryAfterDays(30, serverNowMs),
@@ -1275,6 +1378,9 @@ ipcMain.handle('desktop:get-pos-context', () => {
     outletFooter: cfg.outletFooter || 'Thank you, Visit Again!',
     ownerName: cfg.ownerName || '',
     ownerPhone: cfg.ownerPhone || '',
+    initialPosOwnerPassword: cfg.posOwnerPassword || '',
+    initialPosAdminPassword: cfg.posAdminPassword || '',
+    posPasswordUpdatedAt: cfg.posPasswordUpdatedAt || null,
     planTier: cfg.planTier || 'pos_only',
     planExpiresAt: cfg.planExpiresAt || null,
     deviceId: cfg.deviceId,
@@ -1403,6 +1509,41 @@ ipcMain.handle('desktop:waiter-clear-settled', async (_event, payload) => {
       ...(payload || {}),
     });
     return { ok: out.ok, ...out.data };
+  } catch {
+    return { ok: false, offline: true };
+  }
+});
+
+ipcMain.handle('desktop:sync-passwords', async (_event, payload) => {
+  const cfg = readDeviceConfig();
+  if (!cfg) {
+    return { ok: false, error: 'Not activated' };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${cfg.serverUrl}/api/desktop/sync-passwords`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: cfg.deviceId,
+          deviceSecret: cfg.deviceSecret,
+          posOwnerPassword: payload?.posOwnerPassword,
+          posAdminPassword: payload?.posAdminPassword,
+        }),
+      },
+      6500
+    );
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      writeDeviceConfig({
+        ...cfg,
+        ...(payload?.posOwnerPassword ? { posOwnerPassword: payload.posOwnerPassword } : {}),
+        ...(payload?.posAdminPassword ? { posAdminPassword: payload.posAdminPassword } : {}),
+        posPasswordUpdatedAt: data.posPasswordUpdatedAt || new Date().toISOString(),
+      });
+    }
+    return { ok: res.ok, ...data };
   } catch {
     return { ok: false, offline: true };
   }

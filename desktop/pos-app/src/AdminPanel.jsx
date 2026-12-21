@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMemo } from 'react';
 import { supabase } from './supabaseClient';
-import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync } from './localSupabase';
+import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import logoImg from './assets/logo.png';
 import {
@@ -765,6 +765,13 @@ export default function AdminPanel({ onLogout }) {
         (payload) => {
           fetchPendingOrders();
           fetchOngoingOrders();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'settings' },
+        () => {
+          fetchSettings();
         }
       )
       .subscribe();
@@ -7858,8 +7865,13 @@ export default function AdminPanel({ onLogout }) {
                                 triggerNetworkAlert('error', 'Security Alert: Unsafe input detected! Avoid quotes or SQL keywords.');
                                 return;
                               }
-                              await supabase.from('settings').update({ admin_password: adminPassword }).eq('id', 1);
-                              triggerNetworkAlert('success', 'Admin password updated successfully!');
+                              await supabase.from('settings').update({
+                                admin_password: adminPassword,
+                                pos_password_updated_at: new Date().toISOString(),
+                                pending_password_sync: true,
+                              }).eq('id', 1);
+                              void syncLocalPasswordsToCloud({ posAdminPassword: adminPassword });
+                              triggerNetworkAlert('success', 'Admin password updated & synced!');
                               setShowAdminPass(false);
                             }}
                           >
@@ -7917,8 +7929,13 @@ export default function AdminPanel({ onLogout }) {
                                 triggerNetworkAlert('error', 'Security Alert: Unsafe input detected! Avoid quotes or SQL keywords.');
                                 return;
                               }
-                              await supabase.from('settings').update({ owner_password: ownerPassword }).eq('id', 1);
-                              triggerNetworkAlert('success', 'Owner password updated successfully!');
+                              await supabase.from('settings').update({
+                                owner_password: ownerPassword,
+                                pos_password_updated_at: new Date().toISOString(),
+                                pending_password_sync: true,
+                              }).eq('id', 1);
+                              void syncLocalPasswordsToCloud({ posOwnerPassword: ownerPassword });
+                              triggerNetworkAlert('success', 'Owner password updated & synced!');
                               setShowOwnerPass(false);
                             }}
                           >

@@ -22,6 +22,9 @@ const patchRestaurantSchema = z.object({
   ownerPhone: z.string().trim().max(20).nullable().optional(),
   ownerEmail: z.string().trim().email().optional(),
   ownerPassword: z.string().trim().min(6).max(72).optional(),
+  syncPosOwnerPassword: z.boolean().optional(),
+  posOwnerPassword: z.string().trim().min(1).max(72).optional(),
+  posAdminPassword: z.string().trim().min(1).max(72).optional(),
   outletName: z.string().trim().min(2).max(100).optional(),
   city: z.string().trim().max(60).nullable().optional(),
   state: z.string().trim().max(60).nullable().optional(),
@@ -87,7 +90,9 @@ export async function GET(
       .order('last_seen_at', { ascending: false }),
     admin
       .from('restaurant_owner_secrets')
-      .select('owner_password_enc, updated_at')
+      .select(
+        'owner_password_enc, pos_owner_password_enc, pos_admin_password_enc, pos_password_updated_at, pos_password_source, updated_at'
+      )
       .eq('restaurant_id', restaurantId)
       .maybeSingle(),
   ]);
@@ -101,6 +106,12 @@ export async function GET(
   const ownerPassword = vaultSchemaReady
     ? decryptVaultSecret(secretResult.data?.owner_password_enc)
     : null;
+  const posOwnerPassword = vaultSchemaReady
+    ? decryptVaultSecret(secretResult.data?.pos_owner_password_enc)
+    : null;
+  const posAdminPassword = vaultSchemaReady
+    ? decryptVaultSecret(secretResult.data?.pos_admin_password_enc)
+    : null;
 
   return NextResponse.json({
     restaurant,
@@ -109,6 +120,10 @@ export async function GET(
     auditLogs: auditLogs ?? [],
     terminals: terminalsSchemaReady ? (terminalsResult.data ?? []) : [],
     ownerPassword,
+    posOwnerPassword,
+    posAdminPassword,
+    posPasswordUpdatedAt: secretResult.data?.pos_password_updated_at ?? null,
+    posPasswordSource: secretResult.data?.pos_password_source ?? null,
     vaultSchemaReady,
     terminalsSchemaReady,
   });
@@ -212,16 +227,81 @@ export async function PATCH(
       }
     }
 
+    const vaultUpsert: Record<string, unknown> = {
+      restaurant_id: restaurantId,
+    };
+    let touchVault = false;
+
     if (input.ownerPassword !== undefined) {
-      await admin
+      const encOwner = encryptVaultSecret(input.ownerPassword);
+      vaultUpsert.owner_password_enc = encOwner;
+      if (input.syncPosOwnerPassword !== false) {
+        vaultUpsert.pos_owner_password_enc = encOwner;
+        vaultUpsert.pos_password_updated_at = new Date().toISOString();
+        vaultUpsert.pos_password_source = 'developer';
+      }
+      touchVault = true;
+    }
+
+    if (input.posOwnerPassword !== undefined) {
+      vaultUpsert.pos_owner_password_enc = encryptVaultSecret(input.posOwnerPassword);
+      vaultUpsert.pos_password_updated_at = new Date().toISOString();
+      vaultUpsert.pos_password_source = 'developer';
+      touchVault = true;
+    }
+
+    if (input.posAdminPassword !== undefined) {
+      vaultUpsert.pos_admin_password_enc = encryptVaultSecret(input.posAdminPassword);
+      vaultUpsert.pos_password_updated_at = new Date().toISOString();
+      vaultUpsert.pos_password_source = 'developer';
+      touchVault = true;
+    }
+
+    if (touchVault) {
+      const { error: vaultErr } = await admin
         .from('restaurant_owner_secrets')
-        .upsert(
+        .upsert(vaultUpsert, { onConflict: 'restaurant_id' });
+
+      if (vaultErr) {
+        if (isMissingVaultTableError(vaultErr)) {
+          return NextResponse.json(
+            {
+              error:
+                'Password vault table (restaurant_owner_secrets) is missing in Supabase. Run the Vault SQL migration first.',
+            },
+            { status: 503 }
+          );
+        }
+        return NextResponse.json({ error: vaultErr.message }, { status: 500 });
+      }
+    }
+  } else if (input.posOwnerPassword !== undefined || input.posAdminPassword !== undefined) {
+    const vaultUpsert: Record<string, unknown> = {
+      restaurant_id: restaurantId,
+      pos_password_updated_at: new Date().toISOString(),
+      pos_password_source: 'developer',
+    };
+    if (input.posOwnerPassword !== undefined) {
+      vaultUpsert.pos_owner_password_enc = encryptVaultSecret(input.posOwnerPassword);
+    }
+    if (input.posAdminPassword !== undefined) {
+      vaultUpsert.pos_admin_password_enc = encryptVaultSecret(input.posAdminPassword);
+    }
+    const { error: vaultErr } = await admin
+      .from('restaurant_owner_secrets')
+      .upsert(vaultUpsert, { onConflict: 'restaurant_id' });
+
+    if (vaultErr) {
+      if (isMissingVaultTableError(vaultErr)) {
+        return NextResponse.json(
           {
-            restaurant_id: restaurantId,
-            owner_password_enc: encryptVaultSecret(input.ownerPassword),
+            error:
+              'Password vault table (restaurant_owner_secrets) is missing in Supabase. Run the Vault SQL migration first.',
           },
-          { onConflict: 'restaurant_id' }
+          { status: 503 }
         );
+      }
+      return NextResponse.json({ error: vaultErr.message }, { status: 500 });
     }
   }
 
@@ -306,7 +386,11 @@ export async function PATCH(
         : 'activated';
   } else if (input.planTier && input.planTier !== current.plan_tier) {
     action = 'plan_changed';
-  } else if (input.ownerPassword !== undefined) {
+  } else if (
+    input.ownerPassword !== undefined ||
+    input.posOwnerPassword !== undefined ||
+    input.posAdminPassword !== undefined
+  ) {
     action = 'owner_password_updated';
   }
 

@@ -232,13 +232,17 @@ export async function POST(req: Request) {
       throw new Error(staffErr.message);
     }
 
-    // 5. Save encrypted Owner Password in server-only vault (non-fatal if Migration 9 not run yet)
+    // 5. Save encrypted Owner Password + initial POS Counter Password in server-only vault
+    const encPassword = encryptVaultSecret(password);
     await admin
       .from('restaurant_owner_secrets')
       .upsert(
         {
           restaurant_id: restaurant.id,
-          owner_password_enc: encryptVaultSecret(password),
+          owner_password_enc: encPassword,
+          pos_owner_password_enc: encPassword,
+          pos_password_updated_at: new Date().toISOString(),
+          pos_password_source: 'developer',
         },
         { onConflict: 'restaurant_id' }
       );

@@ -114,7 +114,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   const [newDevPassword, setNewDevPassword] = useState('');
   const [showNewDevPass, setShowNewDevPass] = useState(false);
   const [devSettingsBusy, setDevSettingsBusy] = useState(false);
-  const [devSettingsNotice, setDevSettingsNotice] = useState<string | null>(null);
+  const [devSettingsNotice, setDevSettingsNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [copiedDevPass, setCopiedDevPass] = useState(false);
 
   // Expiry & Offline Unlock modal
@@ -325,7 +325,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         offlineFallbackKey: string;
       }>(res);
       if (!res.ok) {
-        setDevSettingsNotice(json.error ?? 'Unable to load developer password.');
+        setDevSettingsNotice({ type: 'error', text: json.error ?? 'Unable to load developer password.' });
       } else {
         setDevPassword(json.developerPassword ?? '');
         setDevPasswordUpdatedAt(json.updatedAt ?? null);
@@ -334,7 +334,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         setOfflineFallbackKey(json.offlineFallbackKey ?? '');
       }
     } catch {
-      setDevSettingsNotice('Network error loading Developer Settings.');
+      setDevSettingsNotice({ type: 'error', text: 'Network error loading Developer Settings.' });
     } finally {
       setDevSettingsBusy(false);
     }
@@ -343,7 +343,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   async function handleSaveDeveloperPassword(e: React.FormEvent) {
     e.preventDefault();
     if (newDevPassword.trim().length < 6) {
-      setDevSettingsNotice('New Developer Password must be at least 6 characters.');
+      setDevSettingsNotice({ type: 'error', text: 'New Developer Password must be at least 6 characters.' });
       return;
     }
     setDevSettingsBusy(true);
@@ -356,13 +356,17 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
       });
       const json = await readJson<{ developerPassword: string; updatedAt: string }>(res);
       if (!res.ok) {
-        setDevSettingsNotice(json.error ?? 'Failed to update Developer Password.');
+        setDevSettingsNotice({ type: 'error', text: json.error ?? 'Failed to update Developer Password.' });
       } else {
         setDevPassword(json.developerPassword);
         setDevPasswordUpdatedAt(json.updatedAt);
         setDevPasswordSource('database');
+        setDevPasswordSchemaReady(true);
         setNewDevPassword('');
-        setDevSettingsNotice('Developer Password updated! All online POS terminals will use it right away.');
+        setDevSettingsNotice({
+          type: 'success',
+          text: 'Developer Password updated! All online POS terminals will use it right away.',
+        });
         await loadData();
       }
     } finally {
@@ -1615,8 +1619,14 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
             )}
 
             {devSettingsNotice && (
-              <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
-                {devSettingsNotice}
+              <div
+                className={`p-3 rounded-2xl text-xs font-semibold border ${
+                  devSettingsNotice.type === 'error'
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                }`}
+              >
+                {devSettingsNotice.text}
               </div>
             )}
 

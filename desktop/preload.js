@@ -35,6 +35,11 @@ const localPosDbBridge = {
   pollWaiterRelay: () => ipcRenderer.invoke('desktop:waiter-poll'),
   updateWaiterRelayStatus: (payload) => ipcRenderer.invoke('desktop:waiter-update-status', payload),
   clearSettledWaiterRelay: (payload) => ipcRenderer.invoke('desktop:waiter-clear-settled', payload),
+  syncPasswords: (payload) => ipcRenderer.invoke('desktop:sync-passwords', payload),
+  onPasswordsSynced: (callback) => {
+    ipcRenderer.removeAllListeners('passwords-synced-from-cloud');
+    ipcRenderer.on('passwords-synced-from-cloud', (_event, payload) => callback(payload));
+  },
 };
 
 contextBridge.exposeInMainWorld('petpoojaDesktop', desktopBridge);
