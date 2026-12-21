@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { getSupabaseEnv } from '@/lib/supabase/env';
 import { decryptVaultSecret, encryptVaultSecret, verifyDeveloperPassword } from '@/lib/saas/developer-settings';
+import { formatIstDateTime } from '@/lib/saas/licensing';
 import {
   generateDeviceSecret,
   hashDeviceSecret,
@@ -104,9 +105,9 @@ export async function POST(req: Request) {
     ) {
       return NextResponse.json(
         {
-          error: `Subscription for ${restaurant.name} (${restaurant.code}) expired at ${new Date(
+          error: `Subscription for ${restaurant.name} (${restaurant.code}) expired on ${formatIstDateTime(
             restaurant.plan_expires_at
-          ).toLocaleString()}. Extend validity in Dominal Admin first.`,
+          )}. Extend validity in Dominal Admin first.`,
         },
         { status: 403 }
       );

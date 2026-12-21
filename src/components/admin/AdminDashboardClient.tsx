@@ -86,7 +86,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [planFilter, setPlanFilter] = useState<'all' | PlanTier>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | SubscriptionStatus | 'expired'>('all');
   const [error, setError] = useState<string | null>(null);
 
   // Create restaurant modal (7 core fields)
@@ -200,9 +200,20 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
   }, []);
 
   const filteredRestaurants = useMemo(() => {
+    const isRowExpired = (r: Restaurant) =>
+      Boolean(r.plan_expires_at && new Date(r.plan_expires_at).getTime() <= nowMs);
+
     return restaurants.filter((r) => {
       if (planFilter !== 'all' && r.plan_tier !== planFilter) return false;
-      if (statusFilter !== 'all' && r.subscription_status !== statusFilter) return false;
+      const expired = isRowExpired(r);
+      const stopped = r.subscription_status === 'suspended' || r.subscription_status === 'cancelled';
+      if (statusFilter === 'expired') {
+        if (!expired || stopped) return false;
+      } else if (statusFilter === 'active') {
+        if (r.subscription_status !== 'active' || expired) return false;
+      } else if (statusFilter !== 'all' && r.subscription_status !== statusFilter) {
+        return false;
+      }
       if (!search.trim()) return true;
       const q = search.toLowerCase();
       return (
@@ -213,14 +224,22 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
         r.owner_email.toLowerCase().includes(q)
       );
     });
-  }, [restaurants, planFilter, statusFilter, search]);
+  }, [restaurants, planFilter, statusFilter, search, nowMs]);
 
   const stats = useMemo(() => {
+    const isRowExpired = (r: Restaurant) =>
+      Boolean(r.plan_expires_at && new Date(r.plan_expires_at).getTime() <= nowMs);
     const activeCount = restaurants.filter(
-      (r) => r.subscription_status === 'active' || r.subscription_status === 'trial'
+      (r) => (r.subscription_status === 'active' || r.subscription_status === 'trial') && !isRowExpired(r)
     ).length;
     const suspendedCount = restaurants.filter(
       (r) => r.subscription_status === 'suspended' || r.subscription_status === 'cancelled'
+    ).length;
+    const expiredCount = restaurants.filter(
+      (r) =>
+        isRowExpired(r) &&
+        r.subscription_status !== 'suspended' &&
+        r.subscription_status !== 'cancelled'
     ).length;
     const plan1Count = restaurants.filter((r) => r.plan_tier === 'pos_only').length;
     const plan2Count = restaurants.filter((r) => r.plan_tier === 'pos_waiter_kds').length;
@@ -228,10 +247,11 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
       total: restaurants.length,
       activeCount,
       suspendedCount,
+      expiredCount,
       plan1Count,
       plan2Count,
     };
-  }, [restaurants]);
+  }, [restaurants, nowMs]);
 
   async function handleCreateRestaurant(e: React.FormEvent) {
     e.preventDefault();
@@ -537,6 +557,30 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
     }
   }
 
+  async function handleQuickExtendDays(restaurant: Restaurant, days = 30) {
+    setBusyId(restaurant.id);
+    setError(null);
+    try {
+      const res = await fetch('/api/admin/license-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          restaurantId: restaurant.id,
+          extendDays: days,
+          updateOnlineExpiry: true,
+        }),
+      });
+      const json = await readJson(res);
+      if (!res.ok) {
+        setError(json.error ?? `Failed to extend ${restaurant.code}`);
+      } else {
+        await loadData();
+      }
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   function copyCredentials() {
     if (!credentials) return;
     const text = [
@@ -670,11 +714,18 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
           </div>
           <div className="ios-card rounded-3xl p-4 sm:p-5 border-rose-200/80 bg-gradient-to-br from-rose-50/50 to-white">
             <p className="text-[11px] font-bold text-rose-700 uppercase tracking-wider">
-              Stopped / Suspended
+              Stopped / Expired
             </p>
-            <p className="text-3xl font-extrabold tracking-tight text-rose-600 mt-1.5 tabular-nums">
-              {stats.suspendedCount}
-            </p>
+            <div className="flex items-baseline gap-2 mt-1.5">
+              <p className="text-3xl font-extrabold tracking-tight text-rose-600 tabular-nums">
+                {stats.suspendedCount + stats.expiredCount}
+              </p>
+              {stats.expiredCount > 0 && (
+                <span className="text-[11px] font-bold text-rose-600">
+                  ({stats.expiredCount} expired)
+                </span>
+              )}
+            </div>
           </div>
           <div className="ios-card rounded-3xl p-4 sm:p-5">
             <p className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
@@ -718,11 +769,12 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
             </select>
             <select
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | SubscriptionStatus)}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | SubscriptionStatus | 'expired')}
               className="rounded-xl border border-slate-200/90 px-3 py-2 text-xs font-semibold bg-slate-50/80 hover:bg-white cursor-pointer"
             >
               <option value="all">All Statuses</option>
-              <option value="active">Active</option>
+              <option value="active">Active (Live)</option>
+              <option value="expired">Expired (Needs Renewal)</option>
               <option value="trial">Trial</option>
               <option value="suspended">Suspended (Stopped)</option>
               <option value="cancelled">Cancelled</option>
@@ -864,8 +916,9 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                                   day: '2-digit',
                                   month: 'short',
                                   year: 'numeric',
+                                  timeZone: 'Asia/Kolkata',
                                 })}{' '}
-                                · 6:00 AM
+                                · 6:00 AM IST
                               </span>
                             ) : (
                               <span className="text-[11px] text-slate-400">No expiry set</span>
@@ -882,6 +935,17 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                         </td>
                         <td className="py-4 px-5 text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center gap-2">
+                            {isExpired && !isStopped && (
+                              <button
+                                type="button"
+                                disabled={busyId === rest.id}
+                                onClick={() => handleQuickExtendDays(rest, 30)}
+                                title="Extend validity +30 days (6:00 AM IST) right away"
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold active:scale-[0.97] transition cursor-pointer disabled:opacity-50"
+                              >
+                                +30d Extend
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -1508,7 +1572,9 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                       {new Date(generatedExpiryIso).toLocaleString('en-IN', {
                         dateStyle: 'medium',
                         timeStyle: 'short',
-                      })}
+                        timeZone: 'Asia/Kolkata',
+                      })}{' '}
+                      IST
                     </p>
                   )}
                 </div>

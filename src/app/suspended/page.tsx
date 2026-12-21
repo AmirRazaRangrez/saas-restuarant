@@ -4,6 +4,7 @@ import { ShieldAlert, PhoneCall } from 'lucide-react';
 import { requireAuthenticatedContext } from '@/lib/auth/session';
 import { SignOutButton } from '@/components/shared/SignOutButton';
 import { RefreshStatusButton } from '@/components/shared/RefreshStatusButton';
+import { formatIstDateTime } from '@/lib/saas/licensing';
 
 async function SuspendedContent() {
   const session = await requireAuthenticatedContext();
@@ -21,10 +22,7 @@ async function SuspendedContent() {
       new Date(session.restaurant.plan_expires_at).getTime() <= session.serverNowMs
   );
   const expiryLabel = session.restaurant?.plan_expires_at
-    ? new Date(session.restaurant.plan_expires_at).toLocaleString('en-IN', {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      })
+    ? formatIstDateTime(session.restaurant.plan_expires_at)
     : null;
 
   return (

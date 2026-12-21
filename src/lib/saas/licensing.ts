@@ -29,6 +29,16 @@ export function addDaysAt6AmIstIso(days: number, nowMs = Date.now()): string {
   return new Date(`${y}-${m}-${d}T06:00:00+05:30`).toISOString();
 }
 
+export function formatIstDateTime(value: string | Date | number): string {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value);
+  return `${d.toLocaleString('en-IN', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'Asia/Kolkata',
+  })} IST`;
+}
+
 export function signDominalUnlockCode(input: {
   restaurantCode: string;
   deviceId?: string;
