@@ -4,13 +4,14 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
+import KdsWaiterPanel from './KdsWaiterPanel';
 import { computeBillTotals, formatSplitPaymentLabel, PAYMENT_MODES, round2, parseOrderPaymentBuckets } from './billingMath';
 import logoImg from './assets/logo.png';
 import {
   ShoppingBag, FolderMinus, CreditCard, BarChart2, History, Settings as SettingsIcon,
   Search, Plus, Minus, Trash2, ShieldAlert, Check, X, Printer, Filter, Calendar,
   ArrowRight, Download, Upload, FileSpreadsheet, RefreshCw, KeyRound, AlertTriangle, Layers, Carrot,
-  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive
+  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive, ChefHat
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -238,6 +239,7 @@ export default function AdminPanel({ onLogout }) {
   const [showAdminPass, setShowAdminPass] = useState(false);
   const [showOwnerPass, setShowOwnerPass] = useState(false);
   const [isOwnerUnlocked, setIsOwnerUnlocked] = useState(false);
+  const [reportsOpenNonce, setReportsOpenNonce] = useState(0);
 
   // Custom visual table layout states
   const [tableSections, setTableSections] = useState([]);
@@ -839,17 +841,32 @@ export default function AdminPanel({ onLogout }) {
       setActiveTab(tabName);
       if (tabName === 'ongoing') {
         fetchOngoingOrders();
+      } else if (tabName === 'kds') {
+        fetchOngoingOrders();
+        fetchPendingOrders();
+        fetchWaiters();
       } else if (tabName === 'grocery') {
         fetchGrocery();
       } else if (tabName === 'history') {
         fetchHistoryData();
       } else if (tabName === 'revenue') {
+        setReportsOpenNonce(n => n + 1);
         fetchRevenueData();
       } else if (tabName === 'expenses') {
         fetchExpenses();
       } else if (tabName === 'settings') {
         fetchSettings();
       }
+    }
+  };
+
+  const handleUpdateKdsStatus = async (orderId, kdsStatus) => {
+    try {
+      const { error } = await supabase.from('orders').update({ kds_status: kdsStatus }).eq('id', orderId);
+      if (error) throw error;
+      fetchOngoingOrders();
+    } catch (err) {
+      triggerNetworkAlert('error', 'Failed to update KDS status: ' + err.message);
     }
   };
 
@@ -4842,6 +4859,16 @@ export default function AdminPanel({ onLogout }) {
           </li>
 
           <li
+            className={`sidebar-item ${activeTab === 'kds' ? 'active' : ''}`}
+            onClick={() => handleTabSwitchProtected('kds')}
+          >
+            <ChefHat size={20} />
+            <span className="sidebar-item-text">
+              Waiter &amp; KDS{pendingOrders.length > 0 ? ` (${pendingOrders.length})` : ''}
+            </span>
+          </li>
+
+          <li
             className={`sidebar-item ${activeTab === 'grocery' ? 'active' : ''}`}
             onClick={() => handleTabSwitchProtected('grocery')}
           >
@@ -4916,135 +4943,129 @@ export default function AdminPanel({ onLogout }) {
 
       {/* Main Admin Workspace content */}
       <main className="admin-workspace">
-        <div className="workspace-header">
-          <div>
-            <h2 className="workspace-title" style={{ textTransform: 'capitalize', marginBottom: '4px' }}>
-              {activeTab} Dashboard
-            </h2>
-          </div>
+        {['billing', 'parcel', 'ongoing'].includes(activeTab) && (
+          <div className="workspace-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              <h2 className="workspace-title" style={{ textTransform: 'capitalize', marginBottom: '4px' }}>
+                {activeTab === 'ongoing' ? 'Completed Orders' : activeTab === 'parcel' ? 'Parcel Dashboard' : 'Billing Dashboard'}
+              </h2>
 
-          {isOwnerUnlocked && (
-            <div
-              className="owner-lock-banner"
-              onClick={() => {
-                setIsOwnerUnlocked(false);
-                const ownerTabs = ['expenses', 'revenue', 'history', 'settings'];
-                if (ownerTabs.includes(activeTab)) {
-                  setActiveTab('billing');
-                }
-              }}
-              title="Click to lock Owner Tabs"
-              style={{
-                position: 'absolute',
-                left: '32%',
-                top: '50%',
-                transform: 'translate(-50%, -50%)',
-                width: 'auto',
-                height: 'auto',
-                padding: '8px 16px',
-                fontSize: '0.85rem',
-                borderRadius: '6px',
-                boxShadow: '0 4px 12px rgba(239, 68, 68, 0.25)',
-                margin: 0,
-                animation: 'lockBannerShakeInline 4s ease-in-out infinite'
-              }}
-            >
-              <div className="lock-banner-content">
-                <Lock size={15} style={{ marginRight: '6px' }} />
-                <span>OWNER SECTION UNLOCKED - CLICK TO LOCK</span>
-              </div>
+              {isOwnerUnlocked && !['expenses', 'revenue', 'history', 'settings'].includes(activeTab) && (
+                <div
+                  className="owner-lock-banner"
+                  onClick={() => setIsOwnerUnlocked(false)}
+                  title="Owner sections are unlocked. Click to lock."
+                  style={{
+                    position: 'static',
+                    transform: 'none',
+                    width: 'auto',
+                    height: 'auto',
+                    padding: '6px 12px',
+                    fontSize: '0.78rem',
+                    borderRadius: '8px',
+                    boxShadow: '0 4px 12px rgba(239, 68, 68, 0.25)',
+                    margin: 0,
+                    animation: 'lockBannerShakeInline 4s ease-in-out infinite'
+                  }}
+                >
+                  <div className="lock-banner-content">
+                    <Lock size={13} style={{ marginRight: '5px' }} />
+                    <span>OWNER UNLOCKED · CLICK TO LOCK</span>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
 
-          {/* Centered Restaurant Brand Title in Header */}
-          <div style={{
-            position: 'absolute',
-            left: '50%',
-            top: '50%',
-            transform: 'translate(-50%, -50%)',
-            pointerEvents: 'none',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            flexDirection: 'column'
-          }}>
+            {/* Centered Restaurant Brand Title in Header */}
             <div style={{
-              fontFamily: 'Outfit, sans-serif',
-              fontWeight: 800,
-              fontSize: '1.25rem',
-              letterSpacing: '-0.02em',
-              color: 'var(--text-main)'
-            }}>
-              {restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal POS'}
-            </div>
-            <div style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
-              {posContext?.outletName || 'Main Branch'} · {posContext?.restaurantCode || 'LOCAL'}
-            </div>
-          </div>
-
-          {/* Dynamic Date, Clock & Local PC Storage Bar */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.85rem' }}>
-            <div style={{
+              position: 'absolute',
+              left: '50%',
+              top: '50%',
+              transform: 'translate(-50%, -50%)',
+              pointerEvents: 'none',
               display: 'flex',
               alignItems: 'center',
-              gap: '6px',
-              background: 'var(--bg-input)',
-              padding: '4px 10px',
-              borderRadius: '20px',
-              border: '1px solid var(--border)',
-              boxShadow: 'var(--shadow-sm)'
+              justifyContent: 'center',
+              flexDirection: 'column'
             }}>
-              <HardDrive size={13} color="#0f766e" />
-              <span style={{ fontSize: '0.78rem', fontWeight: '700', color: '#0f766e' }}>
-                Local PC DB
-              </span>
+              <div style={{
+                fontFamily: 'Outfit, sans-serif',
+                fontWeight: 800,
+                fontSize: '1.25rem',
+                letterSpacing: '-0.02em',
+                color: 'var(--text-main)'
+              }}>
+                {restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal POS'}
+              </div>
+              <div style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--accent)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>
+                {posContext?.outletName || 'Main Branch'} · {posContext?.restaurantCode || 'LOCAL'}
+              </div>
             </div>
 
-            <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-              Date: {new Date().toLocaleDateString()}
-            </span>
-            <div style={{ fontWeight: '600', color: 'var(--text-main)', fontFamily: 'monospace' }}>
-              {clockRef.current}
+            {/* Dynamic Date, Clock & Local PC Storage Bar */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.85rem' }}>
+              <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+                background: 'var(--bg-input)',
+                padding: '4px 10px',
+                borderRadius: '20px',
+                border: '1px solid var(--border)',
+                boxShadow: 'var(--shadow-sm)'
+              }}>
+                <HardDrive size={13} color="#0f766e" />
+                <span style={{ fontSize: '0.78rem', fontWeight: '700', color: '#0f766e' }}>
+                  Local PC DB
+                </span>
+              </div>
+
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                Date: {new Date().toLocaleDateString()}
+              </span>
+              <div style={{ fontWeight: '600', color: 'var(--text-main)', fontFamily: 'monospace' }}>
+                {clockRef.current}
+              </div>
+              <button
+                className="btn btn-secondary btn-sm"
+                style={{ padding: '6px 8px', display: 'flex', alignItems: 'center', cursor: 'pointer', color: soundEnabled ? 'var(--accent)' : 'var(--text-muted)', background: 'var(--bg-input)', border: '1px solid var(--border)' }}
+                onClick={toggleSound}
+                title={soundEnabled ? "Mute Notification Sounds" : "Unmute Notification Sounds"}
+              >
+                {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
+              </button>
+              <style>{`
+                @keyframes spin-anim {
+                  0% { transform: rotate(0deg); }
+                  100% { transform: rotate(360deg); }
+                }
+                .sync-spinner {
+                  animation: spin-anim 1.5s linear infinite;
+                }
+              `}</style>
+              {isPlan2 ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'var(--bg-input)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border)' }}>
+                  <span style={{
+                    width: '8px',
+                    height: '8px',
+                    borderRadius: '50%',
+                    backgroundColor: netStatus.online ? '#22c55e' : '#eab308',
+                    display: 'inline-block'
+                  }} />
+                  <span style={{ fontSize: '0.75rem', fontWeight: '600', color: 'var(--text-muted)' }}>
+                    {netStatus.online ? 'Waiter Relay: Live' : 'Waiter Offline'}
+                  </span>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'rgba(184,124,20,0.08)', padding: '4px 8px', borderRadius: '4px', border: '1px solid rgba(184,124,20,0.2)' }}>
+                  <span style={{ fontSize: '0.75rem', fontWeight: '700', color: '#92400e' }}>
+                    Plan 1 · Counter POS
+                  </span>
+                </div>
+              )}
             </div>
-            <button
-              className="btn btn-secondary btn-sm"
-              style={{ padding: '6px 8px', display: 'flex', alignItems: 'center', cursor: 'pointer', color: soundEnabled ? 'var(--accent)' : 'var(--text-muted)', background: 'var(--bg-input)', border: '1px solid var(--border)' }}
-              onClick={toggleSound}
-              title={soundEnabled ? "Mute Notification Sounds" : "Unmute Notification Sounds"}
-            >
-              {soundEnabled ? <Volume2 size={14} /> : <VolumeX size={14} />}
-            </button>
-            <style>{`
-              @keyframes spin-anim {
-                0% { transform: rotate(0deg); }
-                100% { transform: rotate(360deg); }
-              }
-              .sync-spinner {
-                animation: spin-anim 1.5s linear infinite;
-              }
-            `}</style>
-            {isPlan2 ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'var(--bg-input)', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border)' }}>
-                <span style={{
-                  width: '8px',
-                  height: '8px',
-                  borderRadius: '50%',
-                  backgroundColor: netStatus.online ? '#22c55e' : '#eab308',
-                  display: 'inline-block'
-                }} />
-                <span style={{ fontSize: '0.75rem', fontWeight: '600', color: 'var(--text-muted)' }}>
-                  {netStatus.online ? 'Waiter Relay: Live' : 'Waiter Offline'}
-                </span>
-              </div>
-            ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: 'rgba(184,124,20,0.08)', padding: '4px 8px', borderRadius: '4px', border: '1px solid rgba(184,124,20,0.2)' }}>
-                <span style={{ fontSize: '0.75rem', fontWeight: '700', color: '#92400e' }}>
-                  Plan 1 · Counter POS
-                </span>
-              </div>
-            )}
           </div>
-        </div>
+        )}
 
         {/* -------------------- BILLING (POS) TARIFF (TABLES GRID DASHBOARD) -------------------- */}
         {activeTab === 'billing' && (
@@ -7170,6 +7191,26 @@ export default function AdminPanel({ onLogout }) {
           </div>
         )}
 
+        {/* -------------------- KITCHEN KDS & WAITER PANEL -------------------- */}
+        {activeTab === 'kds' && (
+          <KdsWaiterPanel
+            isPlan2={isPlan2}
+            posContext={posContext}
+            waiterList={waiterList}
+            ongoingOrders={ongoingOrders}
+            pendingOrders={pendingOrders}
+            onlineStatus={netStatus.online}
+            onSyncWaiterCatalog={async () => {
+              await triggerImmediateWaiterCatalogSync();
+              triggerNetworkAlert('success', 'Menu, tables & waiter PINs synced to Waiter PWA!');
+            }}
+            onApproveWaiterOrder={approveWaiterOrder}
+            onUpdateKdsStatus={handleUpdateKdsStatus}
+            onReprintKOT={triggerKOTReprint}
+            onOpenSettings={() => handleTabSwitchProtected('settings')}
+          />
+        )}
+
         {/* -------------------- REVENUE & REPORTS SUITE (14 REPORTS) -------------------- */}
         {activeTab === 'revenue' && (
           <ReportsPanel
@@ -7178,6 +7219,7 @@ export default function AdminPanel({ onLogout }) {
             products={products}
             settings={settingsObj}
             restaurantName={restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant'}
+            resetNonce={reportsOpenNonce}
           />
         )}
 
