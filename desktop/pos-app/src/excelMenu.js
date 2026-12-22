@@ -4,6 +4,7 @@ const SAMPLE_ROWS = [
   {
     'Serial Number': '101',
     'Dish Name': 'Paneer Tikka Masala',
+    Department: 'Main Course',
     'Full Rate': 260,
     'Half Rate': 150,
     'Best Selling': 'Yes',
@@ -12,6 +13,7 @@ const SAMPLE_ROWS = [
   {
     'Serial Number': '102',
     'Dish Name': 'Butter Naan',
+    Department: 'Breads',
     'Full Rate': 45,
     'Half Rate': '',
     'Best Selling': 'No',
@@ -20,6 +22,7 @@ const SAMPLE_ROWS = [
   {
     'Serial Number': '103',
     'Dish Name': 'Mineral Water (1L)',
+    Department: 'Beverages',
     'Full Rate': 25,
     'Half Rate': '',
     'Best Selling': 'No',
@@ -62,6 +65,7 @@ export function downloadSampleMenuExcel() {
   worksheet['!cols'] = [
     { wch: 16 },
     { wch: 28 },
+    { wch: 18 },
     { wch: 14 },
     { wch: 14 },
     { wch: 14 },
@@ -79,6 +83,7 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
   const rows = (products || []).map((item) => ({
     'Serial Number': String(item.serial_number ?? ''),
     'Dish Name': String(item.name ?? ''),
+    Department: String(item.department || 'General'),
     'Full Rate': Number(item.rate_full || 0),
     'Half Rate': item.rate_half ? Number(item.rate_half) : '',
     'Best Selling': item.is_best_selling ? 'Yes' : 'No',
@@ -89,6 +94,7 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
   worksheet['!cols'] = [
     { wch: 16 },
     { wch: 30 },
+    { wch: 18 },
     { wch: 14 },
     { wch: 14 },
     { wch: 14 },
@@ -131,6 +137,9 @@ export function parseMenuExcelBuffer(arrayBuffer) {
     const rawName = String(
       pickCell(rawRow, ['Dish Name', 'Product Name', 'Item Name', 'Dish', 'Name', 'Item'])
     ).trim();
+    const rawDept = String(
+      pickCell(rawRow, ['Department', 'Category', 'Dept', 'Group', 'Kitchen'])
+    ).trim();
     const rawSerial = String(
       pickCell(rawRow, ['Serial Number', 'Serial', 'Code', 'Item Code', 'No'])
     ).trim();
@@ -164,6 +173,7 @@ export function parseMenuExcelBuffer(arrayBuffer) {
 
     validRows.push({
       name: rawName,
+      department: rawDept || 'General',
       serial_number: serialNumber,
       rate_full: rateFull,
       rate_half: rateHalf,

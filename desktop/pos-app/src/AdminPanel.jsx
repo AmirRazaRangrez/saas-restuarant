@@ -2,6 +2,9 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMe
 import { supabase } from './supabaseClient';
 import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
+import ReportsPanel from './ReportsPanel';
+import CheckoutControls from './CheckoutControls';
+import { computeBillTotals, formatSplitPaymentLabel, PAYMENT_MODES, round2, parseOrderPaymentBuckets } from './billingMath';
 import logoImg from './assets/logo.png';
 import {
   ShoppingBag, FolderMinus, CreditCard, BarChart2, History, Settings as SettingsIcon,
@@ -136,8 +139,15 @@ export default function AdminPanel({ onLogout }) {
   // Products CRUD State
   const [products, setProducts] = useState([]);
   const [editingProduct, setEditingProduct] = useState(null);
-  const [productForm, setProductForm] = useState({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+  const [productForm, setProductForm] = useState({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
   const [pricingMode, setPricingMode] = useState('single'); // 'single' or 'double'
+  const [activeDepartmentFilter, setActiveDepartmentFilter] = useState('All');
+  const [departmentsList, setDepartmentsList] = useState(['General', 'Starters', 'Main Course', 'Breads', 'Beverages', 'Desserts']);
+  const [newDeptInput, setNewDeptInput] = useState('');
+  const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
+  const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
+  const [expenseCategories, setExpenseCategories] = useState(['Grocery', 'Staff', 'Gas & Fuel', 'Utilities', 'Maintenance', 'Other']);
+  const [settingsObj, setSettingsObj] = useState({});
 
   // POS / Cart State
   const [selectedTable, setSelectedTable] = useState('');
@@ -152,9 +162,16 @@ export default function AdminPanel({ onLogout }) {
     setSelectedProductIndex(0);
   }, [posSearch]);
 
-  const [paymentMethod, setPaymentMethod] = useState('Cash'); // 'Cash', 'Online', 'Split'
+  const [paymentMethod, setPaymentMethod] = useState('Cash'); // 'Cash', 'UPI', 'Card', 'Split', 'No Charge (NC)'
   const [splitCashAmount, setSplitCashAmount] = useState('');
   const [splitOnlineAmount, setSplitOnlineAmount] = useState('');
+  const [splitCardAmount, setSplitCardAmount] = useState('');
+  const [discountType, setDiscountType] = useState('flat'); // 'flat' | 'percent'
+  const [discountValue, setDiscountValue] = useState('');
+  const [discountReason, setDiscountReason] = useState('');
+  const [ncReason, setNcReason] = useState('Owner Hospitality');
+  const [orderPax, setOrderPax] = useState('2');
+  const [cancelReason, setCancelReason] = useState('Customer Left / Requested');
   const [waiterList, setWaiterList] = useState([]);
   const [selectedWaiterId, setSelectedWaiterId] = useState('');
   const [clickedFeedback, setClickedFeedback] = useState(null); // { id, variant }
@@ -192,10 +209,11 @@ export default function AdminPanel({ onLogout }) {
 
   // Expenses State
   const [expenses, setExpenses] = useState([]);
-  const [expenseForm, setExpenseForm] = useState({ expense_name: '', amount: '', payment_type: 'Cash' });
+  const [expenseForm, setExpenseForm] = useState({ expense_name: '', amount: '', payment_type: 'Cash', category: 'Grocery' });
 
   // Revenue & Analytics State
   const [revenueOrders, setRevenueOrders] = useState([]);
+  const [allReportOrders, setAllReportOrders] = useState([]);
   const [revenueExpenses, setRevenueExpenses] = useState([]);
   const [dishFilter, setDishFilter] = useState('');
   const [revenueSectionFilter, setRevenueSectionFilter] = useState('all');
@@ -866,6 +884,19 @@ export default function AdminPanel({ onLogout }) {
           setAdminPassword(data.admin_password || '1234');
           setOwnerPassword(data.owner_password || '1234');
           setGroceryGroups(data.grocery_groups || ['Bakery', 'Dairy', 'Vegetables', 'Grocery']);
+          setDepartmentsList(Array.isArray(data.departments) && data.departments.length > 0 ? data.departments : ['General', 'Starters', 'Main Course', 'Breads', 'Beverages', 'Desserts']);
+          setExpenseCategories(Array.isArray(data.expense_categories) && data.expense_categories.length > 0 ? data.expense_categories : ['Grocery', 'Staff', 'Gas & Fuel', 'Utilities', 'Maintenance', 'Other']);
+          setTaxConfig({
+            gst_enabled: Boolean(data.gst_enabled),
+            gst_rate: Number(data.gst_rate ?? 5),
+            gst_mode: data.gst_mode === 'inclusive' ? 'inclusive' : 'exclusive',
+          });
+          setPaymentFees({
+            cash: Number(data.payment_fees?.cash ?? 0),
+            upi: Number(data.payment_fees?.upi ?? 0),
+            card: Number(data.payment_fees?.card ?? 1.8),
+          });
+          setSettingsObj(data);
           setRestaurantProfile({
             restaurant_name: data.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant',
             restaurant_phone: data.restaurant_phone || posContext?.outletPhone || posContext?.ownerPhone || '',
@@ -1988,6 +2019,8 @@ export default function AdminPanel({ onLogout }) {
 
   const handleTableCheckoutAction = async () => {
     if (posCart.length === 0 && selectedOngoingOrder) {
+      resetCheckoutExtras();
+      setOrderPax(selectedOngoingOrder.pax ? String(selectedOngoingOrder.pax) : '1');
       setDirectCheckoutOrder(selectedOngoingOrder);
       setActiveOrderTable(null);
       return;
@@ -2028,7 +2061,7 @@ export default function AdminPanel({ onLogout }) {
 
         const { data: updatedOrder, error: updateError } = await supabase
           .from('orders')
-          .update({ total_amount: calculatedTotal })
+          .update({ subtotal: calculatedTotal, total_amount: calculatedTotal })
           .eq('id', selectedOngoingOrder.id)
           .select()
           .single();
@@ -2049,9 +2082,11 @@ export default function AdminPanel({ onLogout }) {
             table_number: tableNum,
             section: sectionVal,
             payment_method: paymentMethod,
+            subtotal: calculatedTotal,
             total_amount: calculatedTotal,
             status: 'accepted',
-            order_date: today
+            order_date: today,
+            accepted_at: new Date().toISOString()
           })
           .select()
           .single();
@@ -2080,6 +2115,8 @@ export default function AdminPanel({ onLogout }) {
 
       savedOrder.order_items = itemsWithOrder || [];
 
+      resetCheckoutExtras();
+      setOrderPax(savedOrder.pax ? String(savedOrder.pax) : '1');
       setDirectCheckoutOrder(savedOrder);
 
       clearPOSCart();
@@ -2095,6 +2132,7 @@ export default function AdminPanel({ onLogout }) {
 
   const handleParcelCheckoutAction = async () => {
     if (posCart.length === 0 && selectedOngoingOrder) {
+      resetCheckoutExtras();
       setDirectCheckoutOrder(selectedOngoingOrder);
       setActiveOrderTable(null);
       setActiveParcelId(null);
@@ -2135,7 +2173,7 @@ export default function AdminPanel({ onLogout }) {
 
         const { data: updatedOrder, error: updateError } = await supabase
           .from('orders')
-          .update({ total_amount: calculatedTotal })
+          .update({ subtotal: calculatedTotal, total_amount: calculatedTotal })
           .eq('id', selectedOngoingOrder.id)
           .select()
           .single();
@@ -2154,9 +2192,11 @@ export default function AdminPanel({ onLogout }) {
             table_number: 'Parcel',
             section: 'Parcel',
             payment_method: 'Cash',
+            subtotal: calculatedTotal,
             total_amount: calculatedTotal,
             status: 'accepted',
-            order_date: today
+            order_date: today,
+            accepted_at: new Date().toISOString()
           })
           .select()
           .single();
@@ -2185,6 +2225,8 @@ export default function AdminPanel({ onLogout }) {
 
       savedOrder.order_items = itemsWithOrder || [];
 
+      resetCheckoutExtras();
+      setOrderPax(savedOrder.pax ? String(savedOrder.pax) : '1');
       setDirectCheckoutOrder(savedOrder);
 
       clearPOSCart();
@@ -2246,130 +2288,131 @@ export default function AdminPanel({ onLogout }) {
   };
 
   // Save order to completed WITHOUT printing a bill receipt
-  const submitDirectCheckoutSaveOnly = async () => {
-    if (!directCheckoutOrder) return;
-    const calculatedTotal = Number(directCheckoutOrder.total_amount);
+  const resetCheckoutExtras = () => {
+    setPaymentMethod('Cash');
+    setSplitCashAmount('');
+    setSplitOnlineAmount('');
+    setSplitCardAmount('');
+    setDiscountType('flat');
+    setDiscountValue('');
+    setDiscountReason('');
+    setNcReason('Owner Hospitality');
+    setOrderPax('2');
+  };
+
+  const resolveCheckoutData = (rawSubtotal) => {
+    const math = computeBillTotals({
+      subtotal: rawSubtotal,
+      discountType,
+      discountValue,
+      paymentMethod,
+      gstEnabled: taxConfig.gst_enabled,
+      gstRate: taxConfig.gst_rate,
+      gstMode: taxConfig.gst_mode,
+    });
 
     if (paymentMethod === 'Split') {
       const cash = parseFloat(splitCashAmount) || 0;
-      const online = parseFloat(splitOnlineAmount) || 0;
-      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
-        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
-        return;
+      const upi = parseFloat(splitOnlineAmount) || 0;
+      const card = parseFloat(splitCardAmount) || 0;
+      if (Math.abs((cash + upi + card) - math.total_amount) > 1) {
+        triggerNetworkAlert(
+          'error',
+          `Split sum (Cash ₹${cash} + UPI ₹${upi} + Card ₹${card} = ₹${cash + upi + card}) must equal ₹${math.total_amount}`
+        );
+        return null;
       }
+      return {
+        ...math,
+        payment_method: formatSplitPaymentLabel(cash, upi, card),
+        discount_reason: discountValue ? (discountReason.trim() || 'Counter Discount') : null,
+        nc_reason: null,
+        pax: Math.max(1, parseInt(orderPax, 10) || 2),
+      };
     }
 
-    const savePaymentMethod = paymentMethod === 'Split'
-      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
-      : paymentMethod;
+    return {
+      ...math,
+      payment_method: paymentMethod,
+      discount_reason: discountValue && !math.is_nc ? (discountReason.trim() || 'Counter Discount') : null,
+      nc_reason: math.is_nc ? (ncReason.trim() || 'Owner Hospitality') : null,
+      pax: Math.max(1, parseInt(orderPax, 10) || 2),
+    };
+  };
+
+  const submitDirectCheckoutSaveOnly = async () => {
+    if (!directCheckoutOrder) return;
+    const rawSubtotal = Number(directCheckoutOrder.subtotal ?? directCheckoutOrder.total_amount);
+    const resolved = resolveCheckoutData(rawSubtotal);
+    if (!resolved) return;
+
+    const completedAtIso = new Date().toISOString();
+    const savePaymentMethod = resolved.payment_method;
 
     // Mark completed locally with correct time immediately
     markOrderCompletedLocal(directCheckoutOrder.id, savePaymentMethod);
     setDirectCheckoutOrder(null);
-    setPaymentMethod('Cash');
-    setSplitCashAmount('');
-    setSplitOnlineAmount('');
-
-    if (!isAvailable()) {
-      queueOfflineAction({
-        type: 'COMPLETE_ORDER',
-        orderId: directCheckoutOrder.id,
-        payment_method: savePaymentMethod,
-        order_date: getLocalDateString()
-      });
-      triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
-      fetchRevenueData();
-      fetchHistoryData();
-      return;
-    }
+    resetCheckoutExtras();
 
     try {
       const { error: updateError } = await supabase
         .from('orders')
         .update({
+          ...resolved,
           status: 'completed',
-          payment_method: savePaymentMethod,
-          order_date: getLocalDateString()
+          completed_at: completedAtIso,
+          completed_time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }),
+          order_date: getLocalDateString(),
         })
         .eq('id', directCheckoutOrder.id);
       if (updateError) throw updateError;
+      fetchOngoingOrders();
       fetchRevenueData();
       fetchHistoryData();
       triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
     } catch (err) {
       console.error(err);
-      queueOfflineAction({
-        type: 'COMPLETE_ORDER',
-        orderId: directCheckoutOrder.id,
-        payment_method: savePaymentMethod,
-        order_date: getLocalDateString()
-      });
-      triggerNetworkAlert('success', 'Order saved & completed (no bill printed)!');
+      triggerNetworkAlert('error', 'Failed saving bill: ' + err.message);
     }
   };
 
   const submitDirectCheckout = async () => {
     if (!directCheckoutOrder) return;
-    const calculatedTotal = Number(directCheckoutOrder.total_amount);
+    const rawSubtotal = Number(directCheckoutOrder.subtotal ?? directCheckoutOrder.total_amount);
+    const resolved = resolveCheckoutData(rawSubtotal);
+    if (!resolved) return;
 
-    if (paymentMethod === 'Split') {
-      const cash = parseFloat(splitCashAmount) || 0;
-      const online = parseFloat(splitOnlineAmount) || 0;
-      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
-        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
-        return;
-      }
-    }
+    const completedAtIso = new Date().toISOString();
+    const savePaymentMethod = resolved.payment_method;
 
-    const savePaymentMethod = paymentMethod === 'Split'
-      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
-      : paymentMethod;
-
-    // Mark completed locally with correct time immediately
     markOrderCompletedLocal(directCheckoutOrder.id, savePaymentMethod);
     const orderForPrint = {
       ...directCheckoutOrder,
+      ...resolved,
       status: 'completed',
-      payment_method: savePaymentMethod,
-      order_date: getLocalDateString()
+      completed_at: completedAtIso,
+      order_date: getLocalDateString(),
     };
-    triggerReceiptPrint(orderForPrint, directCheckoutOrder.order_items || []);
+    triggerReceiptPrint(orderForPrint, directCheckoutOrder.order_items || [], { isReprint: false });
     setDirectCheckoutOrder(null);
-    setPaymentMethod('Cash');
-    setSplitCashAmount('');
-    setSplitOnlineAmount('');
-
-    if (!isAvailable()) {
-      queueOfflineAction({
-        type: 'COMPLETE_ORDER',
-        orderId: orderForPrint.id,
-        payment_method: savePaymentMethod,
-        order_date: getLocalDateString()
-      });
-      fetchRevenueData();
-      fetchHistoryData();
-      return;
-    }
+    resetCheckoutExtras();
 
     try {
       await supabase
         .from('orders')
         .update({
+          ...resolved,
           status: 'completed',
-          payment_method: savePaymentMethod,
-          order_date: getLocalDateString()
+          completed_at: completedAtIso,
+          completed_time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }),
+          order_date: getLocalDateString(),
         })
         .eq('id', orderForPrint.id);
+      fetchOngoingOrders();
       fetchRevenueData();
       fetchHistoryData();
     } catch (err) {
       console.error(err);
-      queueOfflineAction({
-        type: 'COMPLETE_ORDER',
-        orderId: orderForPrint.id,
-        payment_method: savePaymentMethod,
-        order_date: getLocalDateString()
-      });
     }
   };
 
@@ -2619,10 +2662,23 @@ export default function AdminPanel({ onLogout }) {
         if (insertError) throw insertError;
       }
 
-      // 3. Update order amount
+      // 3. Log modification if items/total changed + update order amount
+      const prevTotal = Number(selectedOngoingOrder.total_amount || 0);
+      const nextMods = Array.isArray(selectedOngoingOrder.modification_logs)
+        ? [...selectedOngoingOrder.modification_logs]
+        : [];
+      if (Math.abs(prevTotal - calculatedTotal) > 0.01) {
+        nextMods.push({
+          modified_at: new Date().toISOString(),
+          old_total: prevTotal,
+          new_total: calculatedTotal,
+          summary: `Table items updated (₹${prevTotal} -> ₹${calculatedTotal})`,
+        });
+      }
+
       const { error: updateError } = await supabase
         .from('orders')
-        .update({ total_amount: calculatedTotal })
+        .update({ total_amount: calculatedTotal, modification_logs: nextMods })
         .eq('id', selectedOngoingOrder.id);
       if (updateError) throw updateError;
 
@@ -2768,22 +2824,9 @@ export default function AdminPanel({ onLogout }) {
   const checkoutOngoingOrder = async () => {
     if (!selectedOngoingOrder) return;
 
-    const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
-
-    // Validate split payment
-    if (paymentMethod === 'Split') {
-      const cash = parseFloat(splitCashAmount) || 0;
-      const online = parseFloat(splitOnlineAmount) || 0;
-      if (Math.abs((cash + online) - calculatedTotal) > 0.01) {
-        triggerNetworkAlert('error', `Split must equal ₹${calculatedTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
-        return;
-      }
-    }
-
-    if (!isAvailable()) {
-      checkoutOngoingOrderOffline();
-      return;
-    }
+    const calculatedSubtotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
+    const resolved = resolveCheckoutData(calculatedSubtotal);
+    if (!resolved) return;
 
     try {
       // 1. Delete existing items and insert new ones
@@ -2808,18 +2851,30 @@ export default function AdminPanel({ onLogout }) {
         if (insertError) throw insertError;
       }
 
-      const savePaymentMethod = paymentMethod === 'Split'
-        ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
-        : paymentMethod;
+      const completedAtIso = new Date().toISOString();
+      const prevTotal = Number(selectedOngoingOrder.total_amount || 0);
+      const nextMods = Array.isArray(selectedOngoingOrder.modification_logs)
+        ? [...selectedOngoingOrder.modification_logs]
+        : [];
+      if (prevTotal > 0 && Math.abs(prevTotal - calculatedSubtotal) > 0.01) {
+        nextMods.push({
+          modified_at: completedAtIso,
+          old_total: prevTotal,
+          new_total: calculatedSubtotal,
+          summary: `Checkout edited (₹${prevTotal} -> ₹${calculatedSubtotal})`,
+        });
+      }
 
-      // 2. Update order to completed state and total amount
+      // 2. Update order to completed state with tax/discount/NC/occupancy metadata
       const { data: updatedOrder, error: updateError } = await supabase
         .from('orders')
         .update({
+          ...resolved,
           status: 'completed',
-          total_amount: calculatedTotal,
-          payment_method: savePaymentMethod,
-          order_date: getLocalDateString()
+          completed_at: completedAtIso,
+          completed_time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }),
+          modification_logs: nextMods,
+          order_date: getLocalDateString(),
         })
         .eq('id', selectedOngoingOrder.id)
         .select()
@@ -2827,17 +2882,15 @@ export default function AdminPanel({ onLogout }) {
       if (updateError) throw updateError;
 
       // 3. Print the final bill
-      triggerReceiptPrint(updatedOrder, ongoingOrderItems);
+      triggerReceiptPrint(updatedOrder, ongoingOrderItems, { isReprint: false });
 
-      triggerNetworkAlert('success', "Table checked out!");
-      setPaymentMethod('Cash');
-      setSplitCashAmount('');
-      setSplitOnlineAmount('');
+      triggerNetworkAlert('success', resolved.is_nc ? 'No Charge (NC) Bill Logged!' : 'Table checked out!');
+      resetCheckoutExtras();
       setSelectedOngoingOrder(null);
       refreshAll();
     } catch (err) {
       console.error("Error checking out ongoing order:", err);
-      checkoutOngoingOrderOffline();
+      triggerNetworkAlert('error', 'Checkout error: ' + err.message);
     }
   };
 
@@ -2847,37 +2900,41 @@ export default function AdminPanel({ onLogout }) {
     setCancelConfirmOrder(selectedOngoingOrder);
   };
 
-  const executeCancelOrder = async (orderToCancel) => {
+  const executeCancelOrder = async (orderToCancel, customReason = cancelReason) => {
     setCancelConfirmOrder(null);
     if (!orderToCancel) return;
     try {
-      if (isAvailable()) {
-        const { error } = await supabase
-          .from('orders')
-          .update({ status: 'rejected' })
-          .eq('id', orderToCancel.id);
-        if (error) throw error;
-      } else {
-        queueOfflineAction({
-          type: 'CANCEL_ORDER',
-          orderId: orderToCancel.id
-        });
-      }
+      const { error } = await supabase
+        .from('orders')
+        .update({
+          status: 'rejected',
+          cancellation_reason: (customReason || cancelReason || 'Cancelled at counter').trim(),
+          cancelled_at: new Date().toISOString(),
+          cancelled_by: isOwnerUnlocked ? 'Owner / Admin' : 'Counter Staff',
+          cancelled_stage:
+            orderToCancel.status === 'pending'
+              ? 'waiter_pending'
+              : orderToCancel.status === 'completed'
+                ? 'post_bill'
+                : 'kitchen_ongoing',
+        })
+        .eq('id', orderToCancel.id);
+      if (error) throw error;
 
-      // Update local state and cache immediately
+      // Update local state immediately
       const updatedOngoingOrders = ongoingOrders.filter(o => o.id !== orderToCancel.id);
       setOngoingOrders(updatedOngoingOrders);
       localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
 
-      // Remove from selected list if present
       setSelectedOrderIds(prev => prev.filter(id => id !== orderToCancel.id));
 
-      triggerNetworkAlert('success', "Order cancelled — table is free.");
+      triggerNetworkAlert('success', "Order cancelled & logged.");
       fetchOngoingOrders();
       setSelectedOngoingOrder(null);
       setActiveOrderTable(null);
       setActiveParcelId(null);
-      clearPOSCart(); // also resets posSearch
+      clearPOSCart();
+      setCancelReason('Customer Left / Requested');
       refreshAll();
     } catch (err) {
       console.error("Error cancelling order:", err);
@@ -2913,7 +2970,7 @@ export default function AdminPanel({ onLogout }) {
     setBulkCancelConfirmList(targetOrders);
   };
 
-  const executeBulkCancelOrders = async (ordersToCancel) => {
+  const executeBulkCancelOrders = async (ordersToCancel, customReason = cancelReason) => {
     setBulkCancelConfirmList(null);
     if (!ordersToCancel || ordersToCancel.length === 0) return;
 
@@ -2921,20 +2978,18 @@ export default function AdminPanel({ onLogout }) {
     const idSet = new Set(ids);
 
     try {
-      if (isAvailable()) {
-        const { error } = await supabase
-          .from('orders')
-          .update({ status: 'rejected' })
-          .in('id', ids);
-        if (error) throw error;
-      } else {
-        ids.forEach(orderId => {
-          queueOfflineAction({
-            type: 'CANCEL_ORDER',
-            orderId: orderId
-          });
-        });
-      }
+      const { error } = await supabase
+        .from('orders')
+        .update({
+          status: 'rejected',
+          cancellation_reason: (customReason || cancelReason || 'Bulk cancelled at counter').trim(),
+          cancelled_at: new Date().toISOString(),
+          cancelled_by: isOwnerUnlocked ? 'Owner / Admin' : 'Counter Staff',
+          cancelled_stage: 'bulk_cancel',
+        })
+        .in('id', ids);
+      if (error) throw error;
+      setCancelReason('Customer Left / Requested');
 
       // Update local state and cache immediately
       const updatedOngoingOrders = ongoingOrders.filter(o => !idSet.has(o.id));
@@ -3005,21 +3060,24 @@ export default function AdminPanel({ onLogout }) {
     const today = getLocalDateString();
     try {
       if (isAvailable()) {
-        const { data: oData } = await supabase
+        const { data: allOrdersData } = await supabase
           .from('orders')
           .select(`*, order_items(*)`)
-          .eq('order_date', today)
-          .eq('status', 'completed');
+          .order('created_at', { ascending: false });
 
         const { data: eData } = await supabase
           .from('expenses')
           .select('*')
-          .eq('date', today);
+          .order('created_at', { ascending: false });
 
-        const revData = { orders: oData || [], expenses: eData || [] };
-        if (oData) setRevenueOrders(oData);
-        if (eData) setRevenueExpenses(eData);
-        localStorage.setItem(`chowpati_cache_revenue_${today}`, JSON.stringify(revData));
+        const allOrd = allOrdersData || [];
+        const allExp = eData || [];
+        setAllReportOrders(allOrd);
+        const todayComp = allOrd.filter((o) => o.order_date === today && o.status === 'completed');
+        const todayExp = allExp.filter((e) => (e.date || e.expense_date) === today);
+        setRevenueOrders(todayComp);
+        setRevenueExpenses(todayExp);
+        localStorage.setItem(`chowpati_cache_revenue_${today}`, JSON.stringify({ orders: todayComp, expenses: todayExp }));
         return;
       }
     } catch (err) {
@@ -3094,7 +3152,7 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const handlePOSInputKeyDown = (e) => {
-    const filtered = products.filter(p => matchSearchQuery(p, posSearch));
+    const filtered = products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch));
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedProductIndex(prev => Math.min(filtered.length - 1, prev + 1));
@@ -3178,9 +3236,7 @@ export default function AdminPanel({ onLogout }) {
     setPosCart([]);
     setSelectedWaiterId('');
     setTableSuffix('');
-    setPaymentMethod('Cash');
-    setSplitCashAmount('');
-    setSplitOnlineAmount('');
+    resetCheckoutExtras();
     setPosSearch('');
   };
 
@@ -3190,18 +3246,12 @@ export default function AdminPanel({ onLogout }) {
   const submitPOSBill = async () => {
     if (posCart.length === 0) return;
 
-    // Validate split payment
-    if (paymentMethod === 'Split') {
-      const cash = parseFloat(splitCashAmount) || 0;
-      const online = parseFloat(splitOnlineAmount) || 0;
-      if (Math.abs((cash + online) - cartTotal) > 0.01) {
-        triggerNetworkAlert('error', `Split must equal ₹${cartTotal} (Cash ₹${cash} + Online ₹${online} = ₹${cash + online})`);
-        return;
-      }
-    }
+    const resolved = resolveCheckoutData(cartTotal);
+    if (!resolved) return;
 
     try {
       const today = getLocalDateString();
+      const nowIso = new Date().toISOString();
       // 1. Get next token number
       const { data: todayOrders } = await supabase
         .from('orders')
@@ -3219,10 +3269,6 @@ export default function AdminPanel({ onLogout }) {
 
       const waiterObj = waiterList.find(w => w.id === selectedWaiterId);
 
-      const savePaymentMethod = paymentMethod === 'Split'
-        ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
-        : paymentMethod;
-
       // 2. Insert Order (created directly by admin is auto-accepted/completed)
       const { data: newOrder, error: orderError } = await supabase
         .from('orders')
@@ -3232,10 +3278,12 @@ export default function AdminPanel({ onLogout }) {
           waiter_name: waiterObj ? waiterObj.name : 'Self Service',
           table_number: selectedTable + tableSuffix,
           section: selectedSection,
-          payment_method: savePaymentMethod,
-          total_amount: cartTotal,
+          ...resolved,
           status: 'completed',
-          order_date: today
+          order_date: today,
+          accepted_at: nowIso,
+          completed_at: nowIso,
+          completed_time: new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }),
         })
         .select()
         .single();
@@ -3260,12 +3308,10 @@ export default function AdminPanel({ onLogout }) {
       if (itemsError) throw itemsError;
 
       // 4. Trigger print layout
-      triggerReceiptPrint(newOrder, orderItems);
+      triggerReceiptPrint(newOrder, orderItems, { isReprint: false });
 
       clearPOSCart();
-      setPaymentMethod('Cash');
-      setSplitCashAmount('');
-      setSplitOnlineAmount('');
+      resetCheckoutExtras();
       // Batch-refresh instead of firing 3 separate queries at once
       refreshAll();
     } catch (err) {
@@ -3274,7 +3320,7 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const triggerKOTReprint = (order) => {
+  const triggerKOTReprint = async (order) => {
     const kotFiltered = (order.order_items || []).filter(i => {
       const p = products.find(prod => prod.id === i.product_id);
       return p ? (p.print_kot !== false) : true;
@@ -3284,6 +3330,13 @@ export default function AdminPanel({ onLogout }) {
       quantity: i.quantity
     }));
     if (kotFiltered.length > 0) {
+      if (order.id) {
+        const nextKotCount = Number(order.kot_reprint_count || 0) + 1;
+        const nextLogs = Array.isArray(order.reprint_logs) ? [...order.reprint_logs] : [];
+        nextLogs.push({ type: 'kot', printed_at: new Date().toISOString() });
+        await supabase.from('orders').update({ kot_reprint_count: nextKotCount, reprint_logs: nextLogs }).eq('id', order.id);
+        fetchRevenueData();
+      }
       pendingPrintRef.current = 'kot';
       setPrintKOTData({
         token: order.token_number,
@@ -3296,7 +3349,22 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const triggerReceiptPrint = (order, items) => {
+  const triggerReceiptPrint = (order, items, options = {}) => {
+    const isReprint = Boolean(options?.isReprint);
+    let displayReprintCount = Number(order.reprint_count || 0);
+    if (isReprint && order.id) {
+      displayReprintCount += 1;
+      const nextLogs = Array.isArray(order.reprint_logs) ? [...order.reprint_logs] : [];
+      nextLogs.push({ type: 'bill', printed_at: new Date().toISOString() });
+      void supabase
+        .from('orders')
+        .update({ reprint_count: displayReprintCount, reprint_logs: nextLogs })
+        .eq('id', order.id)
+        .then(() => {
+          fetchOngoingOrders();
+          fetchRevenueData();
+        });
+    }
     const waiterObj = waiterList.find(w => w.id === order.waiter_id);
     pendingPrintRef.current = 'bill';
     setPrintBillData({
@@ -3313,6 +3381,19 @@ export default function AdminPanel({ onLogout }) {
       waiter: order.waiter_name || (waiterObj ? waiterObj.name : 'Self Service'),
       table: order.table_number,
       items: items,
+      subtotal: Number(order.subtotal ?? items.reduce((s, x) => s + Number(x.subtotal || 0), 0)),
+      discount_amount: Number(order.discount_amount || 0),
+      discount_reason: order.discount_reason || '',
+      taxable_amount: Number(order.taxable_amount || 0),
+      cgst_amount: Number(order.cgst_amount || 0),
+      sgst_amount: Number(order.sgst_amount || 0),
+      gst_amount: Number(order.gst_amount ?? order.tax_amount ?? 0),
+      gst_rate: Number(order.gst_rate ?? order.tax_rate ?? 0),
+      gst_mode: order.gst_mode || order.tax_mode || 'exclusive',
+      is_nc: Boolean(order.is_nc),
+      nc_value: Number(order.nc_value || 0),
+      nc_reason: order.nc_reason || '',
+      reprint_count: isReprint ? displayReprintCount : 0,
       total: order.total_amount,
       payment_method: order.payment_method
     });
@@ -3513,6 +3594,7 @@ export default function AdminPanel({ onLogout }) {
     try {
       const payload = {
         name: productForm.name,
+        department: productForm.department || 'General',
         serial_number: productForm.serial_number,
         rate_full: parseFloat(productForm.rate_full),
         rate_half: pricingMode === 'double' && productForm.rate_half ? parseFloat(productForm.rate_half) : null,
@@ -3526,7 +3608,7 @@ export default function AdminPanel({ onLogout }) {
         await supabase.from('products').insert(payload);
       }
 
-      setProductForm({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+      setProductForm({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
       setPricingMode('single');
       setEditingProduct(null);
       fetchProducts();
@@ -3930,31 +4012,59 @@ export default function AdminPanel({ onLogout }) {
     fetchHistoryData();
   };
 
+  const handleSaveTaxAndFees = async (e) => {
+    e.preventDefault();
+    await supabase.from('settings').update({
+      gst_enabled: Boolean(taxConfig.gst_enabled),
+      gst_rate: Number(taxConfig.gst_rate || 0),
+      gst_mode: taxConfig.gst_mode,
+      payment_fees: {
+        cash: Number(paymentFees.cash || 0),
+        upi: Number(paymentFees.upi || 0),
+        card: Number(paymentFees.card || 0),
+      },
+      departments: departmentsList,
+    }).eq('id', 1);
+    fetchSettings();
+    triggerNetworkAlert('success', 'GST Tax & Gateway Fee settings saved!');
+  };
+
+  const addDepartment = () => {
+    const clean = newDeptInput.trim();
+    if (!clean || departmentsList.some(d => d.toLowerCase() === clean.toLowerCase())) return;
+    const updated = [...departmentsList, clean];
+    saveSettings('departments', updated);
+    setNewDeptInput('');
+  };
+
+  const removeDepartment = (d) => {
+    const updated = departmentsList.filter(item => item !== d);
+    saveSettings('departments', updated);
+  };
+
   const saveExpense = async (e) => {
     e.preventDefault();
     if (!expenseForm.expense_name || !expenseForm.amount) return;
 
+    const today = getLocalDateString();
     const expenseData = {
       expense_name: expenseForm.expense_name,
+      category: expenseForm.category || 'Grocery',
       amount: parseFloat(expenseForm.amount),
-      payment_type: expenseForm.payment_type,
-      date: getLocalDateString()
+      payment_type: expenseForm.payment_type || 'Cash',
+      date: today,
+      expense_date: today,
     };
-
-    if (!isAvailable()) {
-      saveExpenseOffline(expenseData);
-      return;
-    }
 
     try {
       await supabase.from('expenses').insert(expenseData);
-      setExpenseForm({ expense_name: '', amount: '', payment_type: 'Cash' });
+      setExpenseForm({ expense_name: '', amount: '', payment_type: 'Cash', category: 'Grocery' });
       fetchExpenses();
       fetchRevenueData();
       fetchHistoryData();
     } catch (err) {
       console.error(err);
-      saveExpenseOffline(expenseData);
+      triggerNetworkAlert('error', 'Failed saving expense: ' + err.message);
     }
   };
 
@@ -4087,30 +4197,17 @@ export default function AdminPanel({ onLogout }) {
     return item.grocery_group === selectedGroceryGroupTab;
   });
 
-  // Calculate Revenue Analytics totals for Today
-  const totalRevenue = revenueOrders.reduce((sum, o) => sum + Number(o.total_amount), 0);
-
-  const revenueCash = revenueOrders.reduce((sum, o) => {
-    if (o.payment_method === 'Cash') return sum + Number(o.total_amount);
-    if (o.payment_method && o.payment_method.startsWith('Split')) {
-      const match = o.payment_method.match(/Cash:\s*([\d.]+)/);
-      return sum + (match ? Number(match[1]) : 0);
-    }
-    return sum;
-  }, 0);
-
+  // Calculate Revenue Analytics totals for Today using unified payment buckets
+  const totalRevenue = revenueOrders.reduce((sum, o) => sum + Number(o.total_amount || 0), 0);
+  const revenueCash = revenueOrders.reduce((sum, o) => sum + parseOrderPaymentBuckets(o).cash, 0);
   const revenueOnline = revenueOrders.reduce((sum, o) => {
-    if (o.payment_method === 'Online') return sum + Number(o.total_amount);
-    if (o.payment_method && o.payment_method.startsWith('Split')) {
-      const match = o.payment_method.match(/Online:\s*([\d.]+)/);
-      return sum + (match ? Number(match[1]) : 0);
-    }
-    return sum;
+    const b = parseOrderPaymentBuckets(o);
+    return sum + b.upi + b.card + b.otherOnline;
   }, 0);
 
   const totalExpense = revenueExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
   const expenseCash = revenueExpenses.filter(e => e.payment_type === 'Cash').reduce((sum, e) => sum + Number(e.amount), 0);
-  const expenseOnline = revenueExpenses.filter(e => e.payment_type === 'Online').reduce((sum, e) => sum + Number(e.amount), 0);
+  const expenseOnline = revenueExpenses.filter(e => e.payment_type !== 'Cash').reduce((sum, e) => sum + Number(e.amount), 0);
 
   const dailyProfit = totalRevenue - totalExpense;
   const cashProfit = revenueCash - expenseCash;
@@ -4400,6 +4497,16 @@ export default function AdminPanel({ onLogout }) {
             <div className="thermal-section">
               {isParcel(printBillData.header.section) ? 'SECTION: PARCEL' : 'SECTION: ' + (printBillData.header.section?.toUpperCase() || '')}
             </div>
+            {printBillData.reprint_count > 0 && (
+              <div style={{ marginTop: '2px', fontWeight: 800, fontSize: '0.82rem', letterSpacing: '0.04em', border: '1px dashed #000', padding: '1px 4px', display: 'inline-block' }}>
+                DUPLICATE BILL · REPRINT #{printBillData.reprint_count}
+              </div>
+            )}
+            {printBillData.is_nc && (
+              <div style={{ marginTop: '2px', fontWeight: 800, fontSize: '0.82rem', letterSpacing: '0.04em' }}>
+                *** NO CHARGE (COMPLIMENTARY) ***
+              </div>
+            )}
           </div>
           <div className="thermal-meta">
             <div className="thermal-meta-row">
@@ -4434,10 +4541,45 @@ export default function AdminPanel({ onLogout }) {
             </tbody>
           </table>
           <div className="thermal-divider"></div>
+          {(printBillData.discount_amount > 0 || printBillData.gst_amount > 0) && (
+            <div style={{ fontSize: '0.78rem', display: 'flex', flexDirection: 'column', gap: '2px', marginBottom: '4px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span>Item Subtotal:</span>
+                <span>₹{printBillData.subtotal ?? printBillData.total}</span>
+              </div>
+              {printBillData.discount_amount > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span>Discount{printBillData.discount_reason ? ` (${printBillData.discount_reason})` : ''}:</span>
+                  <span>-₹{printBillData.discount_amount}</span>
+                </div>
+              )}
+              {printBillData.gst_amount > 0 && !printBillData.is_nc && (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Taxable Value:</span>
+                    <span>₹{printBillData.taxable_amount}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>CGST ({round2((printBillData.gst_rate || 5) / 2)}%):</span>
+                    <span>₹{printBillData.cgst_amount}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>SGST ({round2((printBillData.gst_rate || 5) / 2)}%):</span>
+                    <span>₹{printBillData.sgst_amount}</span>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
           <div className="thermal-total-row">
-            <span>Total Amount:</span>
-            <span>₹{printBillData.total}</span>
+            <span>{printBillData.is_nc ? 'Payable (NC):' : 'Total Amount:'}</span>
+            <span>₹{printBillData.is_nc ? 0 : printBillData.total}</span>
           </div>
+          {printBillData.is_nc && printBillData.nc_reason && (
+            <div style={{ fontSize: '0.76rem', marginTop: '4px' }}>
+              NC Reason: {printBillData.nc_reason}
+            </div>
+          )}
           {printBillData.payment_method && (
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8rem', marginTop: '6px', fontWeight: '500', color: 'var(--text-main)' }}>
               <span>Pay Mode:</span>
@@ -4532,13 +4674,37 @@ export default function AdminPanel({ onLogout }) {
             <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', color: 'var(--text-main)' }}>
               Cancel Order?
             </h3>
-            <p style={{ margin: '0 0 20px', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-              Cancel order for <strong>{cancelConfirmOrder.table_number === 'Parcel' ? `Parcel #${cancelConfirmOrder.token_number}` : `Table ${cancelConfirmOrder.table_number}`}</strong>? This cannot be undone.
+            <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
+              Cancel order for <strong>{cancelConfirmOrder.table_number === 'Parcel' ? `Parcel #${cancelConfirmOrder.token_number}` : `Table ${cancelConfirmOrder.table_number}`}</strong>? This will be logged in Cancelled Orders Report.
             </p>
+            <div style={{ textAlign: 'left', marginBottom: '16px' }}>
+              <label className="form-label" style={{ fontSize: '0.75rem' }}>Cancellation Reason</label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginBottom: '6px' }}>
+                {['Customer Changed Mind', 'Wrong Entry', 'Delay / Kitchen Out', 'Duplicate KOT'].map(r => (
+                  <button
+                    key={r}
+                    type="button"
+                    className={`btn btn-xs ${cancelReason === r ? 'btn-primary' : 'btn-secondary'}`}
+                    onClick={() => setCancelReason(r)}
+                    style={{ fontSize: '0.72rem', padding: '3px 8px' }}
+                  >
+                    {r}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="text"
+                className="input-field"
+                value={cancelReason}
+                onChange={e => setCancelReason(e.target.value)}
+                placeholder="Type reason (optional)..."
+                style={{ fontSize: '0.85rem', padding: '7px 10px' }}
+              />
+            </div>
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
               <button
                 className="btn btn-secondary"
-                onClick={() => setCancelConfirmOrder(null)}
+                onClick={() => { setCancelConfirmOrder(null); setCancelReason(''); }}
                 autoFocus
                 style={{ minWidth: '100px' }}
               >
@@ -4546,7 +4712,7 @@ export default function AdminPanel({ onLogout }) {
               </button>
               <button
                 className="btn"
-                onClick={() => executeCancelOrder(cancelConfirmOrder)}
+                onClick={() => executeCancelOrder(cancelConfirmOrder, cancelReason)}
                 style={{ minWidth: '100px', background: 'var(--danger)', color: '#fff', border: 'none' }}
               >
                 Yes, Cancel
@@ -4565,16 +4731,16 @@ export default function AdminPanel({ onLogout }) {
               Cancel {bulkCancelConfirmList.length} Selected Orders?
             </h3>
             <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
-              Are you sure you want to cancel these <strong>{bulkCancelConfirmList.length} orders</strong>? Tables & parcels will be freed. This action cannot be undone.
+              Are you sure you want to cancel these <strong>{bulkCancelConfirmList.length} orders</strong>? Tables & parcels will be freed. This will be logged in Cancelled Orders Report.
             </p>
             <div style={{
-              maxHeight: '160px',
+              maxHeight: '140px',
               overflowY: 'auto',
               background: 'var(--bg-input, #f5f4f0)',
               border: '1px solid var(--border)',
               borderRadius: 'var(--radius-md)',
               padding: '10px 14px',
-              marginBottom: '20px',
+              marginBottom: '12px',
               textAlign: 'left',
               fontSize: '0.85rem'
             }}>
@@ -4589,10 +4755,20 @@ export default function AdminPanel({ onLogout }) {
                 </div>
               ))}
             </div>
+            <div style={{ textAlign: 'left', marginBottom: '16px' }}>
+              <input
+                type="text"
+                className="input-field"
+                value={cancelReason}
+                onChange={e => setCancelReason(e.target.value)}
+                placeholder="Reason for bulk cancel (optional, e.g. End of Day Reset)"
+                style={{ fontSize: '0.85rem', padding: '7px 10px' }}
+              />
+            </div>
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
               <button
                 className="btn btn-secondary"
-                onClick={() => setBulkCancelConfirmList(null)}
+                onClick={() => { setBulkCancelConfirmList(null); setCancelReason(''); }}
                 autoFocus
                 style={{ minWidth: '100px' }}
               >
@@ -4600,7 +4776,7 @@ export default function AdminPanel({ onLogout }) {
               </button>
               <button
                 className="btn"
-                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList)}
+                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList, cancelReason)}
                 style={{ minWidth: '130px', background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700' }}
               >
                 Yes, Cancel ({bulkCancelConfirmList.length})
@@ -4686,7 +4862,7 @@ export default function AdminPanel({ onLogout }) {
             onClick={() => handleTabSwitchProtected('revenue')}
           >
             <BarChart2 size={20} />
-            <span className="sidebar-item-text">Revenue Chart</span>
+            <span className="sidebar-item-text">Reports (14)</span>
           </li>
 
           <li
@@ -5625,9 +5801,26 @@ export default function AdminPanel({ onLogout }) {
                       </div>
                     </div>
 
+                    {/* Department Filter Pills + Search */}
+                    {departmentsList.length > 0 && (
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                        {['All', ...departmentsList].map(dept => (
+                          <button
+                            key={dept}
+                            type="button"
+                            className={`btn btn-xs ${activeDepartmentFilter === dept ? 'btn-primary' : 'btn-secondary'}`}
+                            onClick={() => setActiveDepartmentFilter(dept)}
+                            style={{ fontSize: '0.74rem', padding: '4px 10px', borderRadius: '999px' }}
+                          >
+                            {dept}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     {/* Products list grid */}
                     <div className="products-scroll-grid">
-                      {products.filter(p => matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                      {products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
                         <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
                           <div className="product-fast-card-header">
                             <span className="product-fast-serial">#{p.serial_number}</span>
@@ -5854,148 +6047,6 @@ export default function AdminPanel({ onLogout }) {
                     </div>
                   </div>
                 </div>
-
-                {/* Overnight Auto-Reset & Lingering Orders */}
-                <div className="settings-box" style={{ gridColumn: '1 / -1' }}>
-                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent)' }}>
-                    <RotateCcw size={20} />
-                    <span>Automatic Overnight Order Reset</span>
-                  </h3>
-                  <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', marginTop: '6px', marginBottom: '16px' }}>
-                    Automatically cancel uncompleted dine-in and parcel orders from previous days on opening, so tables and parcels start clean and fresh every new business day.
-                  </p>
-
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '20px', alignItems: 'center', justifyContent: 'space-between', background: 'var(--bg-card)', padding: '16px 20px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                      <input
-                        type="checkbox"
-                        id="auto-reset-orders-toggle"
-                        checked={autoResetOrders}
-                        onChange={async (e) => {
-                          const val = e.target.checked;
-                          setAutoResetOrders(val);
-                          try {
-                            await supabase.from('settings').update({ auto_reset_orders: val }).eq('id', 1);
-                            triggerNetworkAlert('success', `Auto-reset on day change ${val ? 'Enabled' : 'Disabled'}`);
-                          } catch (err) {
-                            console.error("Error updating auto-reset setting:", err);
-                          }
-                        }}
-                        style={{ width: '20px', height: '20px', cursor: 'pointer', accentColor: 'var(--accent)' }}
-                      />
-                      <label htmlFor="auto-reset-orders-toggle" style={{ cursor: 'pointer', fontWeight: '600', fontSize: '0.95rem' }}>
-                        Auto-Reset Lingering Orders on Next Day
-                      </label>
-                    </div>
-
-                    <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                      <button
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => checkAndAutoResetPreviousDayOrders(true)}
-                        disabled={isAutoResetting}
-                        style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '600' }}
-                      >
-                        <RotateCcw size={14} className={isAutoResetting ? 'spin-icon' : ''} />
-                        {isAutoResetting ? 'Checking & Resetting...' : 'Reset Lingering Orders Now'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
-                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="e.g. Raju"
-                        value={newWaiterForm.name}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="9876543210"
-                        value={newWaiterForm.mobile}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="1234"
-                        value={newWaiterForm.passkey}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
-                      />
-                    </div>
-                    <button type="submit" className="btn btn-primary">Add</button>
-                  </form>
-                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
-                    {waiterList.map(w => (
-                      <span key={w.id} className="settings-tag">
-                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
-                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Receipt Branding & Local Backups</h3>
-                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Restaurant Name (printed on bill)"
-                      value={restaurantProfile.restaurant_name}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
-                    />
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="Phone Number"
-                        value={restaurantProfile.restaurant_phone}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
-                      />
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="GSTIN (Optional)"
-                        value={restaurantProfile.restaurant_gstin}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
-                      />
-                    </div>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Address"
-                      value={restaurantProfile.restaurant_address}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
-                    />
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Thermal Bill Footer Message"
-                      value={restaurantProfile.receipt_footer}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
-                    />
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
-                    </div>
-                  </form>
-                </div>
               </div>
             </div>
           </div>
@@ -6202,7 +6253,7 @@ export default function AdminPanel({ onLogout }) {
                               </button>
                               <button
                                 className="btn btn-primary btn-xs"
-                                onClick={() => triggerReceiptPrint(order, order.order_items || [])}
+                                onClick={() => triggerReceiptPrint(order, order.order_items || [], { isReprint: true })}
                                 style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
                               >
                                 <Printer size={12} /> Bill
@@ -6622,7 +6673,7 @@ export default function AdminPanel({ onLogout }) {
                                   </button>
                                   <button
                                     className="btn btn-primary btn-xs"
-                                    onClick={() => triggerReceiptPrint(order, order.order_items || [])}
+                                    onClick={() => triggerReceiptPrint(order, order.order_items || [], { isReprint: true })}
                                     style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px' }}
                                   >
                                     <Printer size={12} /> Bill
@@ -6669,9 +6720,26 @@ export default function AdminPanel({ onLogout }) {
                 </div>
               </div>
 
+              {/* Department Filter Pills + Search */}
+              {departmentsList.length > 0 && (
+                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                  {['All', ...departmentsList].map(dept => (
+                    <button
+                      key={dept}
+                      type="button"
+                      className={`btn btn-xs ${activeDepartmentFilter === dept ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => setActiveDepartmentFilter(dept)}
+                      style={{ fontSize: '0.74rem', padding: '4px 10px', borderRadius: '999px' }}
+                    >
+                      {dept}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {/* Products list grid */}
               <div className="products-scroll-grid">
-                {products.filter(p => matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                {products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
                   <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
                     <div className="product-fast-card-header">
                       <span className="product-fast-serial">#{p.serial_number}</span>
@@ -6797,101 +6865,6 @@ export default function AdminPanel({ onLogout }) {
                       Back to Parcels
                     </button>
                   </div>
-                </div>
-
-                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
-                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="e.g. Raju"
-                        value={newWaiterForm.name}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="9876543210"
-                        value={newWaiterForm.mobile}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="1234"
-                        value={newWaiterForm.passkey}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
-                      />
-                    </div>
-                    <button type="submit" className="btn btn-primary">Add</button>
-                  </form>
-                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
-                    {waiterList.map(w => (
-                      <span key={w.id} className="settings-tag">
-                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
-                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Receipt Branding & Local Backups</h3>
-                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Restaurant Name (printed on bill)"
-                      value={restaurantProfile.restaurant_name}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
-                    />
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="Phone Number"
-                        value={restaurantProfile.restaurant_phone}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
-                      />
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="GSTIN (Optional)"
-                        value={restaurantProfile.restaurant_gstin}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
-                      />
-                    </div>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Address"
-                      value={restaurantProfile.restaurant_address}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
-                    />
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Thermal Bill Footer Message"
-                      value={restaurantProfile.receipt_footer}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
-                    />
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
-                    </div>
-                  </form>
                 </div>
               </div>
             </div>
@@ -7125,6 +7098,18 @@ export default function AdminPanel({ onLogout }) {
                     />
                   </div>
                   <div className="form-group">
+                    <label className="form-label">Category</label>
+                    <select
+                      className="input-field"
+                      value={expenseForm.category || 'Raw Material'}
+                      onChange={e => setExpenseForm({ ...expenseForm, category: e.target.value })}
+                    >
+                      {expenseCategories.map(cat => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="form-group">
                     <label className="form-label">Paid Via</label>
                     <select
                       className="input-field"
@@ -7132,7 +7117,9 @@ export default function AdminPanel({ onLogout }) {
                       onChange={e => setExpenseForm({ ...expenseForm, payment_type: e.target.value })}
                     >
                       <option value="Cash">Cash (Physical Drawer)</option>
-                      <option value="Online">Online (UPI / QR Scan)</option>
+                      <option value="UPI">UPI / QR Scan</option>
+                      <option value="Card">Card / Bank</option>
+                      <option value="Online">Online (General)</option>
                     </select>
                   </div>
                   <button type="submit" className="btn btn-danger btn-full">
@@ -7149,6 +7136,7 @@ export default function AdminPanel({ onLogout }) {
                     <thead>
                       <tr>
                         <th>Expense Detail</th>
+                        <th>Category</th>
                         <th>Amount</th>
                         <th>Account Type</th>
                         <th>Date</th>
@@ -7159,6 +7147,7 @@ export default function AdminPanel({ onLogout }) {
                       {expenses.filter(e => e.date === getLocalDateString()).map(exp => (
                         <tr key={exp.id}>
                           <td style={{ fontWeight: 500 }}>{exp.expense_name}</td>
+                          <td><span className="badge badge-blue">{exp.category || 'General'}</span></td>
                           <td style={{ color: 'var(--danger)', fontWeight: 600 }}>-₹{exp.amount}</td>
                           <td>
                             <span className={`badge ${exp.payment_type === 'Cash' ? 'badge-yellow' : 'badge-green'}`}>
@@ -7176,274 +7165,20 @@ export default function AdminPanel({ onLogout }) {
                     </tbody>
                   </table>
                 </div>
-
-                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
-                  <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter Name</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="e.g. Raju"
-                        value={newWaiterForm.name}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, name: e.target.value })}
-                        required
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Mobile (Optional)</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="9876543210"
-                        value={newWaiterForm.mobile}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, mobile: e.target.value })}
-                      />
-                    </div>
-                    <div>
-                      <label className="form-label" style={{ fontSize: '0.75rem' }}>Waiter PIN</label>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="1234"
-                        value={newWaiterForm.passkey}
-                        onChange={e => setNewWaiterForm({ ...newWaiterForm, passkey: e.target.value })}
-                      />
-                    </div>
-                    <button type="submit" className="btn btn-primary">Add</button>
-                  </form>
-                  <div className="settings-list-tags" style={{ marginTop: '10px' }}>
-                    {waiterList.map(w => (
-                      <span key={w.id} className="settings-tag">
-                        {w.name}{w.mobile ? ` · ${w.mobile}` : ''} (PIN: {w.passkey || '1234'})
-                        <button className="settings-tag-remove" onClick={() => handleDeleteWaiter(w.id)}>✕</button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Receipt Branding & Local Backups</h3>
-                  <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Restaurant Name (printed on bill)"
-                      value={restaurantProfile.restaurant_name}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_name: e.target.value })}
-                    />
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="Phone Number"
-                        value={restaurantProfile.restaurant_phone}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_phone: e.target.value })}
-                      />
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="GSTIN (Optional)"
-                        value={restaurantProfile.restaurant_gstin}
-                        onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_gstin: e.target.value })}
-                      />
-                    </div>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Address"
-                      value={restaurantProfile.restaurant_address}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, restaurant_address: e.target.value })}
-                    />
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="Thermal Bill Footer Message"
-                      value={restaurantProfile.receipt_footer}
-                      onChange={e => setRestaurantProfile({ ...restaurantProfile, receipt_footer: e.target.value })}
-                    />
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <button type="submit" className="btn btn-primary btn-sm">Save Receipt Details</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportLocalBackup}>Export PC Backup (.json)</button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
-                    </div>
-                  </form>
-                </div>
               </div>
             </div>
           </div>
         )}
 
-        {/* -------------------- REVENUE DASHBOARD -------------------- */}
+        {/* -------------------- REVENUE & REPORTS SUITE (14 REPORTS) -------------------- */}
         {activeTab === 'revenue' && (
-          <div>
-            {/* Filter controls row */}
-            <div className="filters-row" style={{ background: 'var(--bg-panel)', padding: '16px', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)' }}>
-              <div style={{ flex: 1, minWidth: '150px' }}>
-                <label className="form-label">Dish Name</label>
-                <input
-                  type="text"
-                  className="input-field"
-                  placeholder="e.g. Paneer"
-                  value={dishFilter}
-                  onChange={e => setDishFilter(e.target.value)}
-                />
-              </div>
-
-              <div>
-                <label className="form-label">Section</label>
-                <select
-                  className="input-field"
-                  value={revenueSectionFilter}
-                  onChange={e => setRevenueSectionFilter(e.target.value)}
-                >
-                  <option value="all">All Sections</option>
-                  <option value="FAM">Family (FAM)</option>
-                  <option value="COM">Common (COM)</option>
-                  <option value="PAR">Parcel (PAR)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="form-label">Payment Mode</label>
-                <select
-                  className="input-field"
-                  value={revenuePaymentFilter}
-                  onChange={e => setRevenuePaymentFilter(e.target.value)}
-                >
-                  <option value="all">All Modes</option>
-                  <option value="Cash">Cash</option>
-                  <option value="Online">Online</option>
-                  <option value="Split">Split</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="form-label">Token Search</label>
-                <input
-                  type="text"
-                  className="input-field"
-                  placeholder="Token #"
-                  value={revenueTokenFilter}
-                  onChange={e => setRevenueTokenFilter(e.target.value)}
-                />
-              </div>
-
-              <div style={{ alignSelf: 'flex-end' }}>
-                <button className="btn btn-secondary" onClick={() => {
-                  setDishFilter('');
-                  setRevenueSectionFilter('all');
-                  setRevenuePaymentFilter('all');
-                  setRevenueTokenFilter('');
-                }}>
-                  Clear Filters
-                </button>
-              </div>
-            </div>
-
-            {/* Glowing Analytics Custom SVG Graph Charts */}
-            <div className="chart-container-box">
-              <h3 style={{ marginBottom: '16px' }}>Today's Sales Revenue Velocity Graph</h3>
-              {filteredRevenueOrders.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: '40px', color: 'var(--text-muted)' }}>
-                  No order data matched to compile graphics.
-                </div>
-              ) : (
-                <div>
-                  <svg viewBox="0 0 600 200" style={{ width: '100%', height: '220px', background: 'var(--bg-app)', borderRadius: '8px' }}>
-                    <defs>
-                      <linearGradient id="chartGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#3b82f6" stopOpacity="0.4" />
-                        <stop offset="100%" stopColor="#3b82f6" stopOpacity="0.0" />
-                      </linearGradient>
-                    </defs>
-
-                    {/* Grid lines */}
-                    <line x1="40" y1="20" x2="560" y2="20" stroke="var(--border)" strokeDasharray="4 4" />
-                    <line x1="40" y1="80" x2="560" y2="80" stroke="var(--border)" strokeDasharray="4 4" />
-                    <line x1="40" y1="140" x2="560" y2="140" stroke="var(--border)" strokeDasharray="4 4" />
-                    <line x1="40" y1="170" x2="560" y2="170" stroke="var(--border)" />
-
-                    {/* Compile points */}
-                    {(() => {
-                      const dataPoints = filteredRevenueOrders.map((o, i) => ({
-                        x: 40 + (i / Math.max(1, filteredRevenueOrders.length - 1)) * 520,
-                        y: 170 - (o.total_amount / Math.max(...filteredRevenueOrders.map(x => x.total_amount), 100)) * 140,
-                        token: o.token_number,
-                        amt: o.total_amount
-                      }));
-
-                      let pathD = "";
-                      let areaD = "";
-                      if (dataPoints.length > 0) {
-                        pathD = `M ${dataPoints[0].x} ${dataPoints[0].y}`;
-                        areaD = `M ${dataPoints[0].x} 170 L ${dataPoints[0].x} ${dataPoints[0].y}`;
-
-                        for (let k = 1; k < dataPoints.length; k++) {
-                          pathD += ` L ${dataPoints[k].x} ${dataPoints[k].y}`;
-                          areaD += ` L ${dataPoints[k].x} ${dataPoints[k].y}`;
-                        }
-                        areaD += ` L ${dataPoints[dataPoints.length - 1].x} 170 Z`;
-                      }
-
-                      return (
-                        <>
-                          {dataPoints.length > 1 && <path d={areaD} fill="url(#chartGrad)" />}
-                          {dataPoints.length > 1 && <path d={pathD} fill="none" stroke="#3b82f6" strokeWidth="3" />}
-                          {dataPoints.map((pt, index) => (
-                            <g key={index}>
-                              <circle cx={pt.x} cy={pt.y} r="5" fill="var(--accent)" />
-                              <text x={pt.x} y={pt.y - 10} fill="var(--text-main)" fontSize="8" textAnchor="middle">
-                                T#{pt.token}: ₹{pt.amt}
-                              </text>
-                            </g>
-                          ))}
-                        </>
-                      );
-                    })()}
-                  </svg>
-                </div>
-              )}
-            </div>
-
-            {/* List of Sales Bills matched */}
-            <div className="table-container" style={{ marginTop: '24px' }}>
-              <table className="app-table">
-                <thead>
-                  <tr>
-                    <th>Token</th>
-                    <th>Table & Section</th>
-                    <th>Waiter</th>
-                    <th>Items Ordered</th>
-                    <th>Total Sale</th>
-                    <th>Payment</th>
-                    <th>Timestamp</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredRevenueOrders.map(order => (
-                    <tr key={order.id}>
-                      <td style={{ fontWeight: 600 }}>#{order.token_number}</td>
-                      <td>Table {order.table_number} ({order.section})</td>
-                      <td>{order.waiter_name}</td>
-                      <td style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                        {order.order_items?.map(i => `${i.product_name} (${i.variant ? i.variant[0] + 'x' : ''}${i.quantity})`).join(', ')}
-                      </td>
-                      <td style={{ color: 'var(--accent)', fontWeight: 600 }}>₹{order.total_amount}</td>
-                      <td>
-                        <span className={`badge ${order.payment_method === 'Cash' ? 'badge-yellow' : order.payment_method === 'Online' ? 'badge-green' : 'badge-blue'}`}>
-                          {order.payment_method}
-                        </span>
-                      </td>
-                      <td>{new Date(order.created_at).toLocaleTimeString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
+          <ReportsPanel
+            orders={allReportOrders}
+            expenses={expenses}
+            products={products}
+            settings={settingsObj}
+            restaurantName={restaurantProfile.restaurant_name || posContext?.restaurantName || 'Dominal Restaurant'}
+          />
         )}
 
         {/* -------------------- ROLLING HISTORY LOGS -------------------- */}
@@ -7613,7 +7348,7 @@ export default function AdminPanel({ onLogout }) {
                     />
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
                     <div className="form-group">
                       <label className="form-label">Serial Number (Code)</label>
                       <input
@@ -7624,6 +7359,19 @@ export default function AdminPanel({ onLogout }) {
                         required
                         placeholder="e.g. 101"
                       />
+                    </div>
+
+                    <div className="form-group">
+                      <label className="form-label">Department</label>
+                      <select
+                        className="input-field"
+                        value={productForm.department || 'General'}
+                        onChange={e => setProductForm({ ...productForm, department: e.target.value })}
+                      >
+                        {departmentsList.map(d => (
+                          <option key={d} value={d}>{d}</option>
+                        ))}
+                      </select>
                     </div>
 
                     <div className="form-group">
@@ -7725,7 +7473,7 @@ export default function AdminPanel({ onLogout }) {
                         className="btn btn-secondary"
                         onClick={() => {
                           setEditingProduct(null);
-                          setProductForm({ name: '', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+                          setProductForm({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
                           setPricingMode('single');
                         }}
                       >
@@ -7740,7 +7488,7 @@ export default function AdminPanel({ onLogout }) {
                   {products.map(p => (
                     <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '10px 14px', borderRadius: '8px', marginBottom: '8px' }}>
                       <div>
-                        <div style={{ fontWeight: 600 }}>#{p.serial_number} - {p.name}</div>
+                        <div style={{ fontWeight: 600 }}>#{p.serial_number} - {p.name} <span className="badge badge-blue" style={{ fontSize: '0.7rem', marginLeft: '6px' }}>{p.department || 'General'}</span></div>
                         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Full: ₹{p.rate_full} {p.rate_half ? `| Half: ₹${p.rate_half}` : ''} {p.is_best_selling ? '(Best Selling) ' : ''}{p.print_kot === false ? '• (No KOT)' : ''}</div>
                       </div>
                       <div>
@@ -7748,6 +7496,7 @@ export default function AdminPanel({ onLogout }) {
                           setEditingProduct(p);
                           setProductForm({
                             name: p.name,
+                            department: p.department || 'General',
                             serial_number: p.serial_number,
                             rate_full: p.rate_full,
                             rate_half: p.rate_half || '',
@@ -7963,6 +7712,42 @@ export default function AdminPanel({ onLogout }) {
                   </div>
                 </div>
 
+                {/* Automatic Overnight Order Reset */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent)' }}>
+                    <RotateCcw size={18} />
+                    <span>Automatic Overnight Order Reset</span>
+                  </h3>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: '600', fontSize: '0.88rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={autoResetOrders}
+                        onChange={async (e) => {
+                          const val = e.target.checked;
+                          setAutoResetOrders(val);
+                          try {
+                            await supabase.from('settings').update({ auto_reset_orders: val }).eq('id', 1);
+                            triggerNetworkAlert('success', `Auto-reset on day change ${val ? 'Enabled' : 'Disabled'}`);
+                          } catch (err) {
+                            console.error("Error updating auto-reset setting:", err);
+                          }
+                        }}
+                        style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: 'var(--accent)' }}
+                      />
+                      Auto-Reset Lingering Orders on Next Day
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => checkAndAutoResetPreviousDayOrders(true)}
+                      disabled={isAutoResetting}
+                    >
+                      {isAutoResetting ? 'Checking & Resetting...' : 'Reset Lingering Orders Now'}
+                    </button>
+                  </div>
+                </div>
+
                 {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
                 <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
                   <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
@@ -8056,6 +7841,105 @@ export default function AdminPanel({ onLogout }) {
                       <button type="button" className="btn btn-secondary btn-sm" onClick={handleImportLocalBackup}>Restore Backup (.json)</button>
                     </div>
                   </form>
+                </div>
+
+                {/* GST Tax, Payment Gateway Fees & Departments */}
+                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+                  <h3>GST Tax, Gateway Fees &amp; Menu Departments</h3>
+                  <form onSubmit={handleSaveTaxAndFees} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '0.88rem', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={taxConfig.gst_enabled}
+                          onChange={e => setTaxConfig(prev => ({ ...prev, gst_enabled: e.target.checked }))}
+                          style={{ width: '18px', height: '18px', accentColor: 'var(--accent)' }}
+                        />
+                        Enable GST on Bills
+                      </label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Rate %:</span>
+                        <input
+                          type="number"
+                          step="0.5"
+                          className="input-field"
+                          value={taxConfig.gst_rate}
+                          onChange={e => setTaxConfig(prev => ({ ...prev, gst_rate: Number(e.target.value) || 0 }))}
+                          style={{ width: '75px', padding: '5px 8px' }}
+                        />
+                      </div>
+                      <select
+                        className="input-field"
+                        value={taxConfig.gst_mode}
+                        onChange={e => setTaxConfig(prev => ({ ...prev, gst_mode: e.target.value }))}
+                        style={{ width: 'auto', padding: '5px 10px' }}
+                      >
+                        <option value="exclusive">Exclusive (+Tax on Bill)</option>
+                        <option value="inclusive">Inclusive (Tax inside MRP)</option>
+                      </select>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.72rem' }}>Cash Fee %</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          className="input-field"
+                          value={paymentFees.Cash}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, Cash: Number(e.target.value) || 0 }))}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.72rem' }}>UPI Fee %</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          className="input-field"
+                          value={paymentFees.UPI}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, UPI: Number(e.target.value) || 0 }))}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" style={{ fontSize: '0.72rem' }}>Card Fee %</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          className="input-field"
+                          value={paymentFees.Card}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, Card: Number(e.target.value) || 0 }))}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <button type="submit" className="btn btn-primary btn-sm">Save Tax &amp; Gateway Fees</button>
+                    </div>
+                  </form>
+
+                  <div style={{ marginTop: '16px' }}>
+                    <label className="form-label" style={{ fontSize: '0.8rem' }}>Kitchen / Menu Departments</label>
+                    <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
+                      <input
+                        type="text"
+                        className="input-field"
+                        placeholder="e.g. Fast Food, Chinese, Beverages, Dessert"
+                        value={newDeptInput}
+                        onChange={e => setNewDeptInput(e.target.value)}
+                      />
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={addDepartment}>Add Dept</button>
+                    </div>
+                    <div className="settings-list-tags" style={{ marginTop: '10px' }}>
+                      {departmentsList.map(d => (
+                        <span key={d} className="settings-tag">
+                          {d}
+                          {d !== 'General' && (
+                            <button type="button" className="settings-tag-remove" onClick={() => removeDepartment(d)}>✕</button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -8156,70 +8040,30 @@ export default function AdminPanel({ onLogout }) {
                   )}
                 </div>
 
-                <div style={{ marginTop: '16px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: '700', fontSize: '1rem', color: 'var(--text-main)', marginBottom: '8px' }}>
-                    <span>Current Total:</span>
-                    <span>₹{ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0)}</span>
-                  </div>
-                </div>
-
-                {/* Payment Selection for Ongoing Table Checkout */}
                 <div style={{ marginTop: '12px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0 }}>
-                  <label style={{ fontSize: '0.8rem', fontWeight: '600', color: 'var(--text-main)', display: 'block', marginBottom: '6px' }}>
-                    Payment Mode (for Checkout)
-                  </label>
-                  <div className="payment-toggle-bar" style={{ marginBottom: '8px' }}>
-                    <button
-                      className={`payment-btn ${paymentMethod === 'Cash' ? 'active' : ''}`}
-                      onClick={() => setPaymentMethod('Cash')}
-                      style={{ fontSize: '0.75rem', padding: '6px' }}
-                    >
-                      Cash
-                    </button>
-                    <button
-                      className={`payment-btn ${paymentMethod === 'Online' ? 'active' : ''}`}
-                      onClick={() => setPaymentMethod('Online')}
-                      style={{ fontSize: '0.75rem', padding: '6px' }}
-                    >
-                      Online
-                    </button>
-                    <button
-                      className={`payment-btn ${paymentMethod === 'Split' ? 'active' : ''}`}
-                      onClick={() => {
-                        setPaymentMethod('Split');
-                        setSplitCashAmount('');
-                        setSplitOnlineAmount('');
-                      }}
-                      style={{ fontSize: '0.75rem', padding: '6px' }}
-                    >
-                      Split
-                    </button>
-                  </div>
-
-                  {paymentMethod === 'Split' && (
-                    <div style={{ display: 'flex', gap: '8px', marginBottom: '8px' }}>
-                      <div style={{ flex: 1 }}>
-                        <input
-                          type="number"
-                          className="input-field"
-                          style={{ padding: '6px', fontSize: '0.8rem' }}
-                          value={splitCashAmount}
-                          onChange={(e) => handlePOSSplitChange('Cash', e.target.value, ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0))}
-                          placeholder="Cash Amt"
-                        />
-                      </div>
-                      <div style={{ flex: 1 }}>
-                        <input
-                          type="number"
-                          className="input-field"
-                          style={{ padding: '6px', fontSize: '0.8rem' }}
-                          value={splitOnlineAmount}
-                          onChange={(e) => handlePOSSplitChange('Online', e.target.value, ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0))}
-                          placeholder="Online Amt"
-                        />
-                      </div>
-                    </div>
-                  )}
+                  <CheckoutControls
+                    compact
+                    subtotal={ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0)}
+                    taxConfig={taxConfig}
+                    paymentMethod={paymentMethod}
+                    setPaymentMethod={setPaymentMethod}
+                    discountType={discountType}
+                    setDiscountType={setDiscountType}
+                    discountValue={discountValue}
+                    setDiscountValue={setDiscountValue}
+                    discountReason={discountReason}
+                    setDiscountReason={setDiscountReason}
+                    ncReason={ncReason}
+                    setNcReason={setNcReason}
+                    orderPax={orderPax}
+                    setOrderPax={setOrderPax}
+                    splitCashAmount={splitCashAmount}
+                    setSplitCashAmount={setSplitCashAmount}
+                    splitOnlineAmount={splitOnlineAmount}
+                    setSplitOnlineAmount={setSplitOnlineAmount}
+                    splitCardAmount={splitCardAmount}
+                    setSplitCardAmount={setSplitCardAmount}
+                  />
                 </div>
 
                 {/* Visual Action Buttons */}
@@ -8348,70 +8192,28 @@ export default function AdminPanel({ onLogout }) {
                 </table>
               </div>
 
-              <div style={{ fontSize: '1.25rem', fontWeight: 'bold', marginBottom: '16px', textAlign: 'center', color: 'var(--accent)' }}>
-                Grand Total: ₹{directCheckoutOrder.total_amount}
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">Payment Method</label>
-                <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${paymentMethod === 'Cash' ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => setPaymentMethod('Cash')}
-                    style={{ flex: 1 }}
-                  >
-                    Cash
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${paymentMethod === 'Online' ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => setPaymentMethod('Online')}
-                    style={{ flex: 1 }}
-                  >
-                    Online
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${paymentMethod === 'Split' ? 'btn-primary' : 'btn-secondary'}`}
-                    onClick={() => {
-                      setPaymentMethod('Split');
-                      setSplitCashAmount('');
-                      setSplitOnlineAmount('');
-                    }}
-                    style={{ flex: 1 }}
-                  >
-                    Split
-                  </button>
-                </div>
-              </div>
-
-              {paymentMethod === 'Split' && (
-                <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
-                  <div style={{ flex: 1 }}>
-                    <label className="form-label" style={{ fontSize: '0.75rem' }}>Cash Amount</label>
-                    <input
-                      type="number"
-                      className="input-field"
-                      value={splitCashAmount}
-                      onChange={(e) => handlePOSSplitChange('Cash', e.target.value, directCheckoutOrder.total_amount)}
-                      placeholder="Cash amt"
-                      style={{ padding: '8px 12px' }}
-                    />
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <label className="form-label" style={{ fontSize: '0.75rem' }}>Online Amount</label>
-                    <input
-                      type="number"
-                      className="input-field"
-                      value={splitOnlineAmount}
-                      onChange={(e) => handlePOSSplitChange('Online', e.target.value, directCheckoutOrder.total_amount)}
-                      placeholder="Online amt"
-                      style={{ padding: '8px 12px' }}
-                    />
-                  </div>
-                </div>
-              )}
+              <CheckoutControls
+                subtotal={Number(directCheckoutOrder.subtotal ?? directCheckoutOrder.total_amount ?? 0)}
+                taxConfig={taxConfig}
+                paymentMethod={paymentMethod}
+                setPaymentMethod={setPaymentMethod}
+                discountType={discountType}
+                setDiscountType={setDiscountType}
+                discountValue={discountValue}
+                setDiscountValue={setDiscountValue}
+                discountReason={discountReason}
+                setDiscountReason={setDiscountReason}
+                ncReason={ncReason}
+                setNcReason={setNcReason}
+                orderPax={orderPax}
+                setOrderPax={setOrderPax}
+                splitCashAmount={splitCashAmount}
+                setSplitCashAmount={setSplitCashAmount}
+                splitOnlineAmount={splitOnlineAmount}
+                setSplitOnlineAmount={setSplitOnlineAmount}
+                splitCardAmount={splitCardAmount}
+                setSplitCardAmount={setSplitCardAmount}
+              />
             </div>
 
             <div className="modal-footer" style={{ display: 'flex', gap: '10px', marginTop: '10px', flexWrap: 'wrap' }}>
@@ -8419,9 +8221,7 @@ export default function AdminPanel({ onLogout }) {
                 className="btn btn-secondary btn-sm"
                 onClick={() => {
                   setDirectCheckoutOrder(null);
-                  setPaymentMethod('Cash');
-                  setSplitCashAmount('');
-                  setSplitOnlineAmount('');
+                  resetCheckoutExtras();
                 }}
               >
                 Close

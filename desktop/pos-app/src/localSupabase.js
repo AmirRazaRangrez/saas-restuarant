@@ -84,6 +84,12 @@ function buildDefaultDatabase(ctx) {
         restaurant_address: addressParts,
         restaurant_gstin: ctx?.outletGstin || '',
         receipt_footer: footer,
+        gst_enabled: false,
+        gst_rate: 5,
+        gst_mode: 'exclusive',
+        payment_fees: { cash: 0, upi: 0, card: 1.8 },
+        departments: ['General', 'Starters', 'Main Course', 'Breads', 'Beverages', 'Desserts'],
+        expense_categories: ['Grocery', 'Staff', 'Gas & Fuel', 'Utilities', 'Maintenance', 'Other'],
       },
     ],
     products: [],
@@ -114,13 +120,23 @@ function normalizeDatabase(raw, ctx) {
   if (!raw || typeof raw !== 'object') return base;
 
   const settings = Array.isArray(raw.settings) && raw.settings.length > 0 ? raw.settings : base.settings;
+  settings[0] = {
+    ...base.settings[0],
+    ...settings[0],
+    payment_fees: { ...base.settings[0].payment_fees, ...(settings[0].payment_fees || {}) },
+    departments: Array.isArray(settings[0].departments) && settings[0].departments.length > 0 ? settings[0].departments : base.settings[0].departments,
+    expense_categories: Array.isArray(settings[0].expense_categories) && settings[0].expense_categories.length > 0 ? settings[0].expense_categories : base.settings[0].expense_categories,
+  };
   if (ctx?.restaurantName && !settings[0].restaurant_name) {
     settings[0].restaurant_name = ctx.restaurantName;
   }
 
   return {
     settings,
-    products: Array.isArray(raw.products) ? raw.products : [],
+    products: (Array.isArray(raw.products) ? raw.products : []).map((p) => ({
+      ...p,
+      department: p.department || 'General',
+    })),
     waiters: Array.isArray(raw.waiters) && raw.waiters.length > 0 ? raw.waiters : base.waiters,
     orders: Array.isArray(raw.orders) ? raw.orders : [],
     order_items: Array.isArray(raw.order_items) ? raw.order_items : [],
