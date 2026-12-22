@@ -3,17 +3,16 @@ import {
   ArrowLeft,
   BarChart2,
   Calendar,
+  ChevronRight,
   Clock,
   CreditCard,
   Download,
   FileSpreadsheet,
-  Filter,
   Flame,
   Layers,
   Percent,
   Printer,
   Receipt,
-  RefreshCw,
   RotateCcw,
   Users,
   Wallet,
@@ -29,78 +28,53 @@ function getTodayIst() {
   return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-const REPORT_META = {
-  daily_item_sales: {
-    desc: 'Every dish sold today with quantity, variant, average rate & revenue share.',
-    icon: Layers,
-    accent: '#b87c14',
-  },
-  periodic_sales: {
-    desc: 'Compare gross sales, discounts, GST, expenses & net profit by day, week or month.',
-    icon: Calendar,
-    accent: '#0f766e',
-  },
-  hall_day_wise: {
-    desc: 'Day-by-day sales matrix broken down across Halls (FAM, COM, Garden) & Parcel.',
-    icon: BarChart2,
-    accent: '#1d4ed8',
-  },
-  payment_wise: {
-    desc: 'Cash, UPI & Card split settlements with configured payment gateway fee % deductions.',
-    icon: CreditCard,
-    accent: '#047857',
-  },
-  expense_summary: {
-    desc: 'Categorized Cash/UPI/Card expenses & net physical Cash-in-Hand register check.',
-    icon: Wallet,
-    accent: '#b91c1c',
-  },
-  cancelled_orders: {
-    desc: 'Audit trail of voided & cancelled tickets with reason, time, staff & item list.',
-    icon: XCircle,
-    accent: '#dc2626',
-  },
-  popular_items: {
-    desc: 'Top performing dishes ranked by quantity sold or revenue across departments.',
-    icon: Flame,
-    accent: '#ea580c',
-  },
-  hourly_items: {
-    desc: 'Hour-by-hour IST rush window sales chart, bill volume & top dishes per hour.',
-    icon: Clock,
-    accent: '#7c3aed',
-  },
-  no_charge: {
-    desc: 'Complimentary (NC) bills given to guests/owners with waived menu value & reason.',
-    icon: Receipt,
-    accent: '#0284c7',
-  },
-  gst_ca_report: {
-    desc: 'CA-ready GST register with invoice-wise taxable value, CGST, SGST & total GST.',
-    icon: FileSpreadsheet,
-    accent: '#0f766e',
-  },
-  discounted_bills: {
-    desc: 'All bills with % or flat rupee discounts, effective discount % & cashier reason.',
-    icon: Percent,
-    accent: '#be185d',
-  },
-  modified_reprints: {
-    desc: 'Duplicate bill reprints, KOT reprints & post-KOT item modification audit logs.',
-    icon: RotateCcw,
-    accent: '#9333ea',
-  },
-  department_wise: {
-    desc: 'Kitchen department performance (Tandoor, Fast Food, Chinese, Beverages, etc.).',
-    icon: RefreshCw,
-    accent: '#0369a1',
-  },
-  occupancy_analysis: {
-    desc: 'Table turns, average dining duration in minutes, covers (Pax) & revenue per turn.',
-    icon: Users,
-    accent: '#4f46e5',
-  },
+function formatReadableDate(ymd) {
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd || '';
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+const REPORT_ICONS = {
+  daily_item_sales: Layers,
+  periodic_sales: Calendar,
+  hall_day_wise: BarChart2,
+  payment_wise: CreditCard,
+  expense_summary: Wallet,
+  cancelled_orders: XCircle,
+  popular_items: Flame,
+  hourly_items: Clock,
+  no_charge: Receipt,
+  gst_ca_report: FileSpreadsheet,
+  discounted_bills: Percent,
+  modified_reprints: RotateCcw,
+  department_wise: Layers,
+  occupancy_analysis: Users,
 };
+
+const REPORT_GROUPS = [
+  {
+    title: 'Sales & Channels',
+    ids: ['daily_item_sales', 'periodic_sales', 'hall_day_wise', 'department_wise'],
+  },
+  {
+    title: 'Payments, Tax & Expenses',
+    ids: ['payment_wise', 'gst_ca_report', 'expense_summary'],
+  },
+  {
+    title: 'Menu & Operations',
+    ids: ['popular_items', 'hourly_items', 'occupancy_analysis'],
+  },
+  {
+    title: 'Audit & Control',
+    ids: ['cancelled_orders', 'no_charge', 'discounted_bills', 'modified_reprints'],
+  },
+];
 
 export default function ReportsPanel({
   orders = [],
@@ -112,6 +86,7 @@ export default function ReportsPanel({
 }) {
   const today = getTodayIst();
   const [selectedReportId, setSelectedReportId] = useState(null);
+  const [activePresetDays, setActivePresetDays] = useState(0);
   const [dateStart, setDateStart] = useState(today);
   const [dateEnd, setDateEnd] = useState(today);
   const [sectionFilter, setSectionFilter] = useState('all');
@@ -123,7 +98,6 @@ export default function ReportsPanel({
   const [sortBy, setSortBy] = useState('qty');
   const [onlyTaxedGst, setOnlyTaxedGst] = useState(false);
 
-  // Return to the 14-box hub whenever the user clicks Reports in the sidebar
   useEffect(() => {
     setSelectedReportId(null);
   }, [resetNonce]);
@@ -141,7 +115,6 @@ export default function ReportsPanel({
     return Array.from(set);
   }, [settings, products]);
 
-  // Quick live preview badge for each of the 14 boxes on the Hub screen
   const hubPreviews = useMemo(() => {
     const map = {};
     if (selectedReportId !== null) return map;
@@ -157,8 +130,7 @@ export default function ReportsPanel({
       const firstKpi = res.summaryCards?.[0];
       map[def.id] = {
         rows: res.rows?.length || 0,
-        kpiLabel: firstKpi ? firstKpi.label : 'Today',
-        kpiValue: firstKpi ? firstKpi.value : '—',
+        kpiValue: firstKpi ? String(firstKpi.value) : '0',
       };
     }
     return map;
@@ -170,9 +142,7 @@ export default function ReportsPanel({
   );
 
   const reportData = useMemo(() => {
-    if (!selectedReportId) {
-      return { summaryCards: [], columns: [], rows: [] };
-    }
+    if (!selectedReportId) return { summaryCards: [], columns: [], rows: [] };
     return buildReportData({
       reportId: selectedReportId,
       orders,
@@ -213,120 +183,56 @@ export default function ReportsPanel({
   const applyQuickPreset = (daysBack) => {
     const end = getTodayIst();
     const startMs = Date.now() + 330 * 60 * 1000 - daysBack * 86400000;
-    const start = new Date(startMs).toISOString().slice(0, 10);
-    setDateStart(start);
+    setDateStart(new Date(startMs).toISOString().slice(0, 10));
     setDateEnd(end);
+    setActivePresetDays(daysBack);
   };
 
-  // ==================== VIEW 1: 14-BOX FULL-SCREEN HUB ====================
+  // ==================== VIEW 1: CLEAN 14-REPORT DIRECTORY ====================
   if (!selectedReportId) {
     return (
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(255px, 1fr))',
-          gap: '14px',
-          width: '100%',
-        }}
-      >
-        {REPORT_DEFINITIONS.map((def) => {
-          const meta = REPORT_META[def.id] || {};
-          const IconComp = meta.icon || BarChart2;
-          const accent = meta.accent || 'var(--accent)';
-          const preview = hubPreviews[def.id] || { rows: 0, kpiLabel: 'Today', kpiValue: '0' };
+      <div className="reports-hub">
+        {REPORT_GROUPS.map((group) => {
+          const groupDefs = group.ids
+            .map((id) => REPORT_DEFINITIONS.find((r) => r.id === id))
+            .filter(Boolean);
 
           return (
-            <button
-              key={def.id}
-              type="button"
-              onClick={() => setSelectedReportId(def.id)}
-              style={{
-                textAlign: 'left',
-                padding: '18px 18px 16px',
-                borderRadius: '16px',
-                border: '1px solid var(--border)',
-                background: 'var(--bg-panel)',
-                color: 'var(--text-main)',
-                cursor: 'pointer',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: '12px',
-                boxShadow: 'var(--shadow-sm)',
-                transition: 'transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease',
-                minHeight: '158px',
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.transform = 'translateY(-2px)';
-                e.currentTarget.style.borderColor = accent;
-                e.currentTarget.style.boxShadow = '0 10px 24px rgba(15, 23, 42, 0.08)';
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.transform = 'translateY(0)';
-                e.currentTarget.style.borderColor = 'var(--border)';
-                e.currentTarget.style.boxShadow = 'var(--shadow-sm)';
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <div
-                    style={{
-                      width: '34px',
-                      height: '34px',
-                      borderRadius: '10px',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      background: `${accent}18`,
-                      color: accent,
-                    }}
-                  >
-                    <IconComp size={18} />
-                  </div>
-                  <span style={{ fontSize: '0.75rem', fontWeight: 800, color: accent }}>
-                    #{String(def.num).padStart(2, '0')}
-                  </span>
-                </div>
-                <span
-                  style={{
-                    fontSize: '0.68rem',
-                    fontWeight: 700,
-                    padding: '3px 8px',
-                    borderRadius: '999px',
-                    background: 'var(--bg-input)',
-                    color: 'var(--text-muted)',
-                    border: '1px solid var(--border)',
-                  }}
-                >
-                  {def.category}
-                </span>
-              </div>
+            <section key={group.title} className="reports-group-section">
+              <h3 className="reports-group-heading">{group.title}</h3>
+              <div className="reports-hub-grid">
+                {groupDefs.map((def) => {
+                  const IconComp = REPORT_ICONS[def.id] || BarChart2;
+                  const preview = hubPreviews[def.id] || { rows: 0, kpiValue: '0' };
 
-              <div>
-                <div style={{ fontSize: '0.98rem', fontWeight: 800, lineHeight: 1.3, marginBottom: '4px' }}>
-                  {def.title}
-                </div>
-                <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', lineHeight: 1.4 }}>
-                  {meta.desc}
-                </div>
-              </div>
+                  return (
+                    <button
+                      key={def.id}
+                      type="button"
+                      className="report-dir-card"
+                      onClick={() => setSelectedReportId(def.id)}
+                    >
+                      <div className="report-dir-top">
+                        <span className="report-dir-code">
+                          <IconComp size={15} strokeWidth={2} />
+                          <span>{String(def.num).padStart(2, '0')}</span>
+                        </span>
+                        <ChevronRight size={15} style={{ color: 'var(--text-muted)' }} />
+                      </div>
 
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  borderTop: '1px dashed var(--border)',
-                  paddingTop: '10px',
-                  fontSize: '0.76rem',
-                }}
-              >
-                <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>
-                  Today: <strong style={{ color: 'var(--text-main)' }}>{preview.kpiValue}</strong>
-                </span>
-                <span style={{ fontWeight: 700, color: accent }}>Open Report →</span>
+                      <div className="report-dir-title">{def.title}</div>
+
+                      <div className="report-dir-foot">
+                        <span className="report-dir-metric">{preview.kpiValue}</span>
+                        <span className="report-dir-sub">
+                          {preview.rows} {preview.rows === 1 ? 'record' : 'records'} · Today
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
-            </button>
+            </section>
           );
         })}
       </div>
@@ -335,61 +241,45 @@ export default function ReportsPanel({
 
   // ==================== VIEW 2: DEDICATED SINGLE REPORT INTERFACE ====================
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-      {/* Dedicated Top Bar for Active Report */}
-      <div
-        style={{
-          background: 'var(--bg-panel)',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radius-lg)',
-          padding: '14px 18px',
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          flexWrap: 'wrap',
-          gap: '10px',
-        }}
-      >
+    <div className="report-detail-shell">
+      {/* Toolbar */}
+      <div className="report-toolbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => setSelectedReportId(null)}
-            style={{ display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 700 }}
           >
-            <ArrowLeft size={15} /> All 14 Reports
+            <ArrowLeft size={14} /> Reports
           </button>
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>
-                {activeDef.num}) {activeDef.title}
-              </h2>
-              <span
-                style={{
-                  fontSize: '0.7rem',
-                  fontWeight: 700,
-                  padding: '2px 8px',
-                  borderRadius: '999px',
-                  background: 'rgba(184,124,20,0.14)',
-                  color: 'var(--accent)',
-                }}
-              >
-                {activeDef.category}
-              </span>
-            </div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+            <span className="tabular-nums" style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-muted)' }}>
+              #{String(activeDef.num).padStart(2, '0')}
+            </span>
+            <h2 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 700 }}>
+              {activeDef.title}
+            </h2>
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => applyQuickPreset(0)}>
-            Today
-          </button>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => applyQuickPreset(6)}>
-            Last 7 Days
-          </button>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => applyQuickPreset(29)}>
-            Last 30 Days
-          </button>
+        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="segmented-group">
+            {[
+              { days: 0, label: 'Today' },
+              { days: 6, label: '7 Days' },
+              { days: 29, label: '30 Days' },
+            ].map((p) => (
+              <button
+                key={p.days}
+                type="button"
+                className={`segmented-btn ${activePresetDays === p.days ? 'active' : ''}`}
+                onClick={() => applyQuickPreset(p.days)}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -401,45 +291,47 @@ export default function ReportsPanel({
                 restaurantName
               )
             }
-            style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
           >
-            <Download size={14} /> Export Excel (.xlsx)
+            <Download size={14} /> Export Excel
           </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
             onClick={() => window.print()}
-            style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
           >
             <Printer size={14} /> Print
           </button>
         </div>
       </div>
 
-      {/* Filters Row */}
-      <div
-        className="filters-row"
-        style={{
-          background: 'var(--bg-panel)',
-          padding: '14px',
-          borderRadius: 'var(--radius-md)',
-          border: '1px solid var(--border)',
-          display: 'flex',
-          flexWrap: 'wrap',
-          gap: '10px',
-          alignItems: 'end',
-        }}
-      >
+      {/* Filters Bar */}
+      <div className="report-filter-bar">
         <div>
-          <label className="form-label" style={{ fontSize: '0.75rem' }}>Start Date</label>
-          <input type="date" className="input-field" value={dateStart} onChange={(e) => setDateStart(e.target.value)} />
+          <label className="form-label">From</label>
+          <input
+            type="date"
+            className="input-field"
+            value={dateStart}
+            onChange={(e) => {
+              setDateStart(e.target.value);
+              setActivePresetDays(null);
+            }}
+          />
         </div>
         <div>
-          <label className="form-label" style={{ fontSize: '0.75rem' }}>End Date</label>
-          <input type="date" className="input-field" value={dateEnd} onChange={(e) => setDateEnd(e.target.value)} />
+          <label className="form-label">To</label>
+          <input
+            type="date"
+            className="input-field"
+            value={dateEnd}
+            onChange={(e) => {
+              setDateEnd(e.target.value);
+              setActivePresetDays(null);
+            }}
+          />
         </div>
         <div>
-          <label className="form-label" style={{ fontSize: '0.75rem' }}>Hall / Section</label>
+          <label className="form-label">Hall</label>
           <select className="input-field" value={sectionFilter} onChange={(e) => setSectionFilter(e.target.value)}>
             <option value="all">All Halls</option>
             {sections.map((s) => (
@@ -448,7 +340,7 @@ export default function ReportsPanel({
           </select>
         </div>
         <div>
-          <label className="form-label" style={{ fontSize: '0.75rem' }}>Department</label>
+          <label className="form-label">Department</label>
           <select className="input-field" value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)}>
             <option value="all">All Departments</option>
             {departments.map((d) => (
@@ -457,30 +349,30 @@ export default function ReportsPanel({
           </select>
         </div>
         <div>
-          <label className="form-label" style={{ fontSize: '0.75rem' }}>Order Type</label>
+          <label className="form-label">Order Type</label>
           <select className="input-field" value={orderTypeFilter} onChange={(e) => setOrderTypeFilter(e.target.value)}>
-            <option value="all">All (Dine-In + Parcel)</option>
-            <option value="dine-in">Dine-In Only</option>
-            <option value="parcel">Parcel Only</option>
+            <option value="all">Dine-In &amp; Parcel</option>
+            <option value="dine-in">Dine-In</option>
+            <option value="parcel">Parcel</option>
           </select>
         </div>
 
         {selectedReportId === 'periodic_sales' && (
           <div>
-            <label className="form-label" style={{ fontSize: '0.75rem' }}>Group By</label>
+            <label className="form-label">Period</label>
             <select className="input-field" value={groupBy} onChange={(e) => setGroupBy(e.target.value)}>
-              <option value="day">Day Wise</option>
-              <option value="week">Week Wise</option>
-              <option value="month">Month Wise</option>
+              <option value="day">Daily</option>
+              <option value="week">Weekly</option>
+              <option value="month">Monthly</option>
             </select>
           </div>
         )}
 
         {selectedReportId === 'popular_items' && (
           <div>
-            <label className="form-label" style={{ fontSize: '0.75rem' }}>Sort By</label>
+            <label className="form-label">Sort</label>
             <select className="input-field" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-              <option value="qty">Most Qty Sold</option>
+              <option value="qty">Highest Qty</option>
               <option value="revenue">Highest Revenue</option>
             </select>
           </div>
@@ -488,7 +380,7 @@ export default function ReportsPanel({
 
         {selectedReportId === 'expense_summary' && (
           <div>
-            <label className="form-label" style={{ fontSize: '0.75rem' }}>Expense Pay Mode</label>
+            <label className="form-label">Mode</label>
             <select className="input-field" value={paymentFilter} onChange={(e) => setPaymentFilter(e.target.value)}>
               <option value="all">All Modes</option>
               <option value="Cash">Cash</option>
@@ -499,12 +391,12 @@ export default function ReportsPanel({
         )}
 
         {(selectedReportId === 'daily_item_sales' || selectedReportId === 'hourly_items') && (
-          <div style={{ minWidth: '170px', flex: 1 }}>
-            <label className="form-label" style={{ fontSize: '0.75rem' }}>Dish Filter</label>
+          <div style={{ minWidth: '180px', flex: 1 }}>
+            <label className="form-label">Item Search</label>
             <input
               type="text"
               className="input-field"
-              placeholder="Search dish..."
+              placeholder="Filter item name..."
               value={dishQuery}
               onChange={(e) => setDishQuery(e.target.value)}
             />
@@ -512,55 +404,60 @@ export default function ReportsPanel({
         )}
 
         {selectedReportId === 'gst_ca_report' && (
-          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer', paddingBottom: '8px' }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 600, cursor: 'pointer', paddingBottom: '9px' }}>
             <input
               type="checkbox"
               checked={onlyTaxedGst}
               onChange={(e) => setOnlyTaxedGst(e.target.checked)}
             />
-            Taxed Invoices Only
+            Taxed invoices only
           </label>
         )}
       </div>
 
-      {/* KPI Summary Strip */}
+      {/* KPI Summary Cards */}
       {reportData.summaryCards?.length > 0 && (
         <div className="analytics-grid" style={{ marginBottom: 0 }}>
           {reportData.summaryCards.map((card, i) => (
             <div key={i} className="analytic-card">
               <span className="analytic-label">{card.label}</span>
-              <span className="analytic-value" style={{ fontSize: '1.25rem', color: 'var(--accent)' }}>
-                {card.value}
-              </span>
+              <span className="analytic-value tabular-nums">{card.value}</span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Optional Hourly / Periodic Visual Chart */}
+      {/* Optional Hourly / Periodic Chart */}
       {reportData.chartSeries && reportData.chartSeries.length > 0 && (
-        <div className="chart-container-box">
-          <h4 style={{ margin: '0 0 12px 0' }}>
-            {activeDef.num}) {activeDef.title} — Trend Bar View
-          </h4>
-          <div style={{ display: 'flex', alignItems: 'flex-end', gap: '6px', height: '140px', overflowX: 'auto', paddingBottom: '8px' }}>
+        <div
+          style={{
+            background: 'var(--bg-panel)',
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius-md)',
+            padding: '16px',
+          }}
+        >
+          <div style={{ fontSize: '0.85rem', fontWeight: 700, marginBottom: '12px', color: 'var(--text-main)' }}>
+            Sales Distribution
+          </div>
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: '8px', height: '132px', overflowX: 'auto', paddingBottom: '4px' }}>
             {(() => {
               const maxVal = Math.max(...reportData.chartSeries.map((c) => Number(c.sales || 0)), 1);
               return reportData.chartSeries.map((bar, idx) => {
-                const hPct = Math.max(6, Math.round((Number(bar.sales || 0) / maxVal) * 100));
+                const hPct = Math.max(4, Math.round((Number(bar.sales || 0) / maxVal) * 100));
                 return (
-                  <div key={idx} style={{ flex: '1 0 36px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', height: '100%', justifyContent: 'flex-end' }}>
-                    <span style={{ fontSize: '0.68rem', fontWeight: 700, color: 'var(--text-muted)' }}>₹{bar.sales}</span>
+                  <div key={idx} style={{ flex: '1 0 38px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '4px', height: '100%', justifyContent: 'flex-end' }}>
+                    <span className="tabular-nums" style={{ fontSize: '0.68rem', fontWeight: 600, color: 'var(--text-muted)' }}>₹{bar.sales}</span>
                     <div
                       style={{
                         width: '100%',
-                        maxWidth: '38px',
+                        maxWidth: '34px',
                         height: `${hPct}%`,
-                        background: 'linear-gradient(180deg, #b87c14, #d99b26)',
-                        borderRadius: '6px 6px 2px 2px',
+                        background: 'var(--text-main)',
+                        borderRadius: '4px 4px 0 0',
                       }}
                     />
-                    <span style={{ fontSize: '0.68rem', fontWeight: 600 }}>{bar.label}</span>
+                    <span className="tabular-nums" style={{ fontSize: '0.7rem', fontWeight: 600, color: 'var(--text-muted)' }}>{bar.label}</span>
                   </div>
                 );
               });
@@ -569,17 +466,14 @@ export default function ReportsPanel({
         </div>
       )}
 
-      {/* Main Structured Data Table */}
-      <div className="table-container">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--border)' }}>
-          <div style={{ fontWeight: 800, fontSize: '0.95rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <FileSpreadsheet size={16} color="var(--accent)" />
-            <span>
-              {activeDef.num}) {activeDef.title} ({reportData.rows.length} rows)
-            </span>
-          </div>
-          <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-            {dateStart} to {dateEnd}
+      {/* Report Data Table */}
+      <div className="table-container" style={{ marginBottom: 0 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 14px', borderBottom: '1px solid var(--border)' }}>
+          <span className="tabular-nums" style={{ fontWeight: 600, fontSize: '0.84rem', color: 'var(--text-main)' }}>
+            {reportData.rows.length} {reportData.rows.length === 1 ? 'record' : 'records'}
+          </span>
+          <span className="tabular-nums" style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+            {formatReadableDate(dateStart)} – {formatReadableDate(dateEnd)}
           </span>
         </div>
 
@@ -594,16 +488,15 @@ export default function ReportsPanel({
           <tbody>
             {reportData.rows.length === 0 ? (
               <tr>
-                <td colSpan={Math.max(1, reportData.columns.length)} style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)' }}>
-                  <Filter size={16} style={{ verticalAlign: 'middle', marginRight: '6px' }} />
-                  No matching records found for {dateStart} – {dateEnd}.
+                <td colSpan={Math.max(1, reportData.columns.length)} style={{ textAlign: 'center', padding: '36px', color: 'var(--text-muted)' }}>
+                  No records match the selected dates or filters.
                 </td>
               </tr>
             ) : (
               reportData.rows.map((row, rIdx) => (
                 <tr key={rIdx}>
                   {row.map((cell, cIdx) => (
-                    <td key={cIdx} style={cIdx === 0 ? { fontWeight: 700 } : undefined}>
+                    <td key={cIdx} style={cIdx === 0 ? { fontWeight: 600 } : undefined}>
                       {cell}
                     </td>
                   ))}

@@ -4520,8 +4520,8 @@ export default function AdminPanel({ onLogout }) {
               </div>
             )}
             {printBillData.is_nc && (
-              <div style={{ marginTop: '2px', fontWeight: 800, fontSize: '0.82rem', letterSpacing: '0.04em' }}>
-                *** NO CHARGE (COMPLIMENTARY) ***
+              <div style={{ marginTop: '3px', fontWeight: 800, fontSize: '0.8rem', letterSpacing: '0.04em', border: '1px solid #000', padding: '1px 6px', display: 'inline-block' }}>
+                NO CHARGE · COMPLIMENTARY
               </div>
             )}
           </div>
@@ -4686,8 +4686,10 @@ export default function AdminPanel({ onLogout }) {
 
       {cancelConfirmOrder && (
         <div className="modal-backdrop" style={{ zIndex: 2000 }}>
-          <div className="modal-content" style={{ maxWidth: '380px', padding: '28px 28px 22px', textAlign: 'center' }}>
-            <div style={{ fontSize: '2rem', marginBottom: '10px' }}>⚠️</div>
+          <div className="modal-content" style={{ maxWidth: '380px', padding: '26px', textAlign: 'center' }}>
+            <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'var(--danger-light)', color: 'var(--danger)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: '12px' }}>
+              <AlertTriangle size={22} />
+            </div>
             <h3 style={{ margin: '0 0 8px', fontSize: '1.1rem', color: 'var(--text-main)' }}>
               Cancel Order?
             </h3>
@@ -4742,29 +4744,31 @@ export default function AdminPanel({ onLogout }) {
       {/* ====== MULTI-ORDER BULK CANCEL CONFIRM MODAL ====== */}
       {bulkCancelConfirmList && bulkCancelConfirmList.length > 0 && (
         <div className="modal-backdrop" style={{ zIndex: 2000 }}>
-          <div className="modal-content" style={{ maxWidth: '450px', padding: '26px 26px 20px', textAlign: 'center' }}>
-            <div style={{ fontSize: '2rem', marginBottom: '10px' }}>⚠️</div>
-            <h3 style={{ margin: '0 0 8px', fontSize: '1.15rem', color: 'var(--danger)' }}>
+          <div className="modal-content" style={{ maxWidth: '450px', padding: '26px', textAlign: 'center' }}>
+            <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'var(--danger-light)', color: 'var(--danger)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: '12px' }}>
+              <AlertTriangle size={22} />
+            </div>
+            <h3 style={{ margin: '0 0 8px', fontSize: '1.12rem', color: 'var(--danger)' }}>
               Cancel {bulkCancelConfirmList.length} Selected Orders?
             </h3>
-            <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
-              Are you sure you want to cancel these <strong>{bulkCancelConfirmList.length} orders</strong>? Tables & parcels will be freed. This will be logged in Cancelled Orders Report.
+            <p style={{ margin: '0 0 12px', color: 'var(--text-muted)', fontSize: '0.86rem' }}>
+              Are you sure you want to cancel these <strong>{bulkCancelConfirmList.length} orders</strong>? Tables &amp; parcels will be freed and logged in Cancelled Orders Report.
             </p>
             <div style={{
               maxHeight: '140px',
               overflowY: 'auto',
-              background: 'var(--bg-input, #f5f4f0)',
+              background: 'var(--bg-app)',
               border: '1px solid var(--border)',
-              borderRadius: 'var(--radius-md)',
+              borderRadius: 'var(--radius-sm)',
               padding: '10px 14px',
               marginBottom: '12px',
               textAlign: 'left',
               fontSize: '0.85rem'
             }}>
               {bulkCancelConfirmList.map(order => (
-                <div key={order.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', borderBottom: '1px dashed var(--border)' }}>
+                <div key={order.id} className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', borderBottom: '1px dashed var(--border)' }}>
                   <span style={{ fontWeight: '600' }}>
-                    {order.table_number === 'Parcel' ? `🛍️ Parcel #${order.token_number}` : `🍽️ Table ${order.table_number}`} {order.section ? `(${order.section})` : ''}
+                    {order.table_number === 'Parcel' ? `Parcel #${order.token_number}` : `Table ${order.table_number}`} {order.section ? `(${order.section})` : ''}
                   </span>
                   <span style={{ fontWeight: '700', color: 'var(--accent)' }}>
                     ₹{order.total_amount}
@@ -4817,9 +4821,9 @@ export default function AdminPanel({ onLogout }) {
         <div className="sidebar-header" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
           <div style={{
             width: '34px', height: '34px', borderRadius: '10px',
-            background: 'linear-gradient(135deg, #b87c14, #d99b26)',
+            background: 'var(--primary)',
             color: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontWeight: 800, fontSize: '1rem', flexShrink: 0
+            fontWeight: 700, fontSize: '1rem', flexShrink: 0
           }}>
             {(restaurantProfile.restaurant_name || 'D').slice(0, 1).toUpperCase()}
           </div>
@@ -5020,10 +5024,10 @@ export default function AdminPanel({ onLogout }) {
                 </span>
               </div>
 
-              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
-                Date: {new Date().toLocaleDateString()}
+              <span className="tabular-nums" style={{ fontSize: '0.84rem', color: 'var(--text-muted)', fontWeight: 500 }}>
+                {new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}
               </span>
-              <div style={{ fontWeight: '600', color: 'var(--text-main)', fontFamily: 'monospace' }}>
+              <div className="tabular-nums" style={{ fontWeight: '600', color: 'var(--text-main)', fontFamily: 'var(--font-mono)' }}>
                 {clockRef.current}
               </div>
               <button
@@ -6000,8 +6004,8 @@ export default function AdminPanel({ onLogout }) {
                           <button className="btn btn-secondary btn-sm" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
                             Add Table
                           </button>
-                          <button className="btn btn-warning btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0} style={{ color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }}>
-                            Add & Print KOT
+                          <button className="btn btn-kot btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0}>
+                            Add &amp; Print KOT
                           </button>
 
                           {activeOrderTable === 'Parcel' ? (
@@ -6863,8 +6867,8 @@ export default function AdminPanel({ onLogout }) {
                     <button className="btn btn-secondary" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
                       Add Parcel
                     </button>
-                    <button className="btn btn-warning" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0} style={{ color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }}>
-                      Add & Print KOT
+                    <button className="btn btn-kot" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0}>
+                      Add &amp; Print KOT
                     </button>
                     {selectedOngoingOrder && (
                       <button
@@ -8111,10 +8115,10 @@ export default function AdminPanel({ onLogout }) {
                 {/* Visual Action Buttons */}
                 <div style={{ marginTop: '16px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', gap: '8px' }}>
-                    <button className="btn btn-warning btn-sm" style={{ flex: 1, color: 'var(--text-main)', background: 'linear-gradient(135deg, #f59e0b, #d97706)', border: 'none' }} onClick={saveOngoingOrderChanges}>
-                      Save & Print KOT
+                    <button className="btn btn-kot btn-sm" style={{ flex: 1 }} onClick={saveOngoingOrderChanges}>
+                      Save &amp; Print KOT
                     </button>
-                    <button className="btn btn-primary" style={{ flex: 1, background: 'var(--primary)', border: 'none' }} onClick={checkoutOngoingOrder}>
+                    <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={checkoutOngoingOrder}>
                       Checkout / Bill Out
                     </button>
                   </div>
@@ -8269,26 +8273,19 @@ export default function AdminPanel({ onLogout }) {
                 Close
               </button>
               <button
-                className="btn btn-sm"
+                className="btn btn-success btn-sm"
                 onClick={submitDirectCheckoutSaveOnly}
-                style={{
-                  flex: 1,
-                  background: 'linear-gradient(135deg, #10b981, #059669)',
-                  color: '#fff',
-                  border: 'none',
-                  fontWeight: '700',
-                  letterSpacing: '0.03em'
-                }}
+                style={{ flex: 1 }}
                 title="Complete order without printing bill"
               >
-                💾 Save
+                <Check size={14} /> Save
               </button>
               <button
                 className="btn btn-primary btn-sm"
                 onClick={submitDirectCheckout}
                 style={{ flex: 1 }}
               >
-                🖨️ Print &amp; Check Out
+                <Printer size={14} /> Print &amp; Check Out
               </button>
             </div>
           </div>
@@ -8353,20 +8350,10 @@ export default function AdminPanel({ onLogout }) {
                 </button>
               )}
               <button
-                className="btn btn-warning btn-sm"
+                className="btn btn-kot btn-sm"
                 onClick={() => printKOTForOrder(eyePreviewOrder)}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  color: 'var(--text-main)',
-                  background: 'linear-gradient(135deg, #f59e0b, #d97706)',
-                  border: 'none',
-                  padding: '8px 16px',
-                  fontWeight: '600'
-                }}
               >
-                <Printer size={16} /> Print KOT
+                <Printer size={15} /> Print KOT
               </button>
               <button className="btn btn-secondary btn-sm" onClick={() => setEyePreviewOrder(null)}>Close</button>
             </div>
@@ -9304,11 +9291,11 @@ export default function AdminPanel({ onLogout }) {
               </button>
               <button
                 className="btn btn-primary"
-                style={{ flex: 1, padding: '10px 16px', background: '#f59e0b', borderColor: '#d97706', color: '#ffffff', fontWeight: '700' }}
+                style={{ flex: 1 }}
                 onClick={confirmAdminMoveTable}
                 disabled={isExecutingAdminMove}
               >
-                {isExecutingAdminMove ? 'Moving...' : 'OK / Move Table'}
+                {isExecutingAdminMove ? 'Moving...' : 'Move Table'}
               </button>
             </div>
           </div>

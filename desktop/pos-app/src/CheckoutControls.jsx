@@ -35,30 +35,34 @@ export default function CheckoutControls({
   });
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? '8px' : '10px' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? '8px' : '12px' }}>
       {/* Live Payable Summary */}
       <div
+        className="tabular-nums"
         style={{
-          background: 'var(--bg-input)',
+          background: 'var(--bg-app)',
           border: '1px solid var(--border)',
-          borderRadius: '10px',
+          borderRadius: 'var(--radius-sm)',
           padding: compact ? '8px 10px' : '10px 12px',
-          fontSize: '0.8rem',
+          fontSize: '0.82rem',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '3px',
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-          <span>Subtotal:</span>
-          <strong>₹{math.subtotal}</strong>
+        <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-muted)' }}>
+          <span>Subtotal</span>
+          <strong style={{ color: 'var(--text-main)' }}>₹{math.subtotal}</strong>
         </div>
         {math.discount_amount > 0 && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#dc2626' }}>
-            <span>Discount ({discountType === 'percent' ? `${discountValue}%` : 'Flat'}):</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--danger)' }}>
+            <span>Discount ({discountType === 'percent' ? `${discountValue}%` : 'Flat'})</span>
             <strong>-₹{math.discount_amount}</strong>
           </div>
         )}
         {math.gst_amount > 0 && (
-          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#0f766e' }}>
-            <span>GST ({math.gst_rate}% {math.gst_mode}):</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--accent)' }}>
+            <span>GST ({math.gst_rate}% {math.gst_mode})</span>
             <strong>₹{math.gst_amount}</strong>
           </div>
         )}
@@ -66,64 +70,73 @@ export default function CheckoutControls({
           style={{
             display: 'flex',
             justifyContent: 'space-between',
-            borderTop: '1px dashed var(--border)',
+            borderTop: '1px solid var(--border)',
             marginTop: '4px',
-            paddingTop: '4px',
-            fontWeight: 800,
-            fontSize: '0.95rem',
-            color: math.is_nc ? '#dc2626' : 'var(--accent)',
+            paddingTop: '6px',
+            fontWeight: 700,
+            fontSize: '0.96rem',
+            color: math.is_nc ? 'var(--danger)' : 'var(--text-main)',
           }}
         >
-          <span>{math.is_nc ? 'No Charge (NC) Payable:' : 'Final Payable:'}</span>
+          <span>{math.is_nc ? 'No Charge (NC) Payable' : 'Net Payable'}</span>
           <span>₹{math.total_amount}</span>
         </div>
       </div>
 
-      {/* Discount & Pax row */}
-      <div style={{ display: 'grid', gridTemplateColumns: '68px 1fr 1fr 70px', gap: '6px', alignItems: 'center' }}>
-        <select
-          className="input-field"
-          value={discountType}
-          onChange={(e) => setDiscountType(e.target.value)}
-          style={{ padding: '5px 6px', fontSize: '0.75rem' }}
-          title="Discount Type"
-        >
-          <option value="flat">Disc ₹</option>
-          <option value="percent">Disc %</option>
-        </select>
+      {/* Discount & Covers (Pax) Controls */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'auto 92px 1fr 68px', gap: '6px', alignItems: 'center' }}>
+        <div className="segmented-group" title="Discount Type">
+          <button
+            type="button"
+            className={`segmented-btn ${discountType === 'flat' ? 'active' : ''}`}
+            onClick={() => setDiscountType('flat')}
+          >
+            ₹
+          </button>
+          <button
+            type="button"
+            className={`segmented-btn ${discountType === 'percent' ? 'active' : ''}`}
+            onClick={() => setDiscountType('percent')}
+          >
+            %
+          </button>
+        </div>
+
         <input
           type="number"
           min="0"
-          className="input-field"
+          className="input-field tabular-nums"
           placeholder={discountType === 'percent' ? 'Disc %' : 'Disc ₹'}
           value={discountValue}
           onChange={(e) => setDiscountValue(e.target.value)}
-          style={{ padding: '5px 8px', fontSize: '0.78rem' }}
+          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
         />
+
         <input
           type="text"
           className="input-field"
-          placeholder="Disc Reason"
+          placeholder="Discount note"
           value={discountReason}
           onChange={(e) => setDiscountReason(e.target.value)}
-          style={{ padding: '5px 8px', fontSize: '0.78rem' }}
+          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
         />
+
         <input
           type="number"
           min="1"
           max="99"
-          className="input-field"
+          className="input-field tabular-nums"
           placeholder="Pax"
           value={orderPax}
           onChange={(e) => setOrderPax(e.target.value)}
-          title="Guests / Pax Count (for Occupancy Analysis)"
-          style={{ padding: '5px 6px', fontSize: '0.78rem' }}
+          title="Guests / Pax Count"
+          style={{ padding: '6px 8px', fontSize: '0.8rem' }}
         />
       </div>
 
-      {/* Payment Mode Buttons */}
+      {/* Payment Mode Selection */}
       <div>
-        <div style={{ fontSize: '0.75rem', fontWeight: 700, marginBottom: '5px', color: 'var(--text-main)' }}>
+        <div style={{ fontSize: '0.76rem', fontWeight: 600, marginBottom: '6px', color: 'var(--text-muted)' }}>
           Payment Mode
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '6px' }}>
@@ -134,7 +147,7 @@ export default function CheckoutControls({
               <button
                 key={mode}
                 type="button"
-                className={`btn btn-sm ${active ? 'btn-primary' : 'btn-secondary'}`}
+                className={`btn btn-sm ${active ? (isNcMode ? 'btn-danger' : 'btn-primary') : 'btn-secondary'}`}
                 onClick={() => {
                   setPaymentMethod(mode);
                   if (mode === 'Split') {
@@ -144,12 +157,9 @@ export default function CheckoutControls({
                   }
                 }}
                 style={{
-                  fontSize: '0.72rem',
-                  padding: '6px 4px',
+                  fontSize: '0.74rem',
+                  padding: '6px 6px',
                   gridColumn: isNcMode ? 'span 2' : undefined,
-                  borderColor: active && isNcMode ? '#dc2626' : undefined,
-                  background: active && isNcMode ? '#dc2626' : undefined,
-                  color: active && isNcMode ? '#ffffff' : undefined,
                 }}
               >
                 {mode}
@@ -164,24 +174,24 @@ export default function CheckoutControls({
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' }}>
           <input
             type="number"
-            className="input-field"
-            style={{ padding: '6px', fontSize: '0.78rem' }}
+            className="input-field tabular-nums"
+            style={{ padding: '6px 8px', fontSize: '0.8rem' }}
             value={splitCashAmount}
             onChange={(e) => setSplitCashAmount(e.target.value)}
             placeholder="Cash ₹"
           />
           <input
             type="number"
-            className="input-field"
-            style={{ padding: '6px', fontSize: '0.78rem' }}
+            className="input-field tabular-nums"
+            style={{ padding: '6px 8px', fontSize: '0.8rem' }}
             value={splitOnlineAmount}
             onChange={(e) => setSplitOnlineAmount(e.target.value)}
             placeholder="UPI ₹"
           />
           <input
             type="number"
-            className="input-field"
-            style={{ padding: '6px', fontSize: '0.78rem' }}
+            className="input-field tabular-nums"
+            style={{ padding: '6px 8px', fontSize: '0.8rem' }}
             value={splitCardAmount}
             onChange={(e) => setSplitCardAmount(e.target.value)}
             placeholder="Card ₹"
@@ -189,7 +199,7 @@ export default function CheckoutControls({
         </div>
       )}
 
-      {/* No Charge (NC) Reason Input */}
+      {/* No Charge (NC) Reason Presets */}
       {paymentMethod === 'No Charge (NC)' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
@@ -199,7 +209,6 @@ export default function CheckoutControls({
                 type="button"
                 className={`btn btn-xs ${ncReason === preset ? 'btn-primary' : 'btn-secondary'}`}
                 onClick={() => setNcReason(preset)}
-                style={{ fontSize: '0.68rem', padding: '3px 7px' }}
               >
                 {preset}
               </button>
@@ -208,10 +217,10 @@ export default function CheckoutControls({
           <input
             type="text"
             className="input-field"
-            placeholder="NC Reason / Recipient"
+            placeholder="NC recipient / reason"
             value={ncReason}
             onChange={(e) => setNcReason(e.target.value)}
-            style={{ padding: '6px 8px', fontSize: '0.78rem' }}
+            style={{ padding: '6px 8px', fontSize: '0.8rem' }}
           />
         </div>
       )}
