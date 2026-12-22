@@ -1,17 +1,55 @@
+const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const r3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+
 /**
- * Switches a POS cart line item at `index` between 'Full' and 'Half' variants.
+ * Returns all configured portions for a dish:
+ * Full + optional Half + up to 2 custom key/value portion options.
+ */
+export function getDishPortions(product) {
+  if (!product) return [];
+  const list = [];
+  if (product.rate_full !== undefined && product.rate_full !== null && Number(product.rate_full) > 0) {
+    list.push({ key: 'Full', label: 'Full Plate', shortLabel: 'Full', rate: Number(product.rate_full) });
+  }
+  if (Number(product.rate_half) > 0) {
+    list.push({ key: 'Half', label: 'Half Plate', shortLabel: 'Half', rate: Number(product.rate_half) });
+  }
+  const c1Label = String(product.custom1_label || '').trim();
+  const c1Rate = Number(product.custom1_rate);
+  if (c1Label && Number.isFinite(c1Rate) && c1Rate > 0) {
+    list.push({ key: c1Label, label: c1Label, shortLabel: c1Label, rate: c1Rate });
+  }
+  const c2Label = String(product.custom2_label || '').trim();
+  const c2Rate = Number(product.custom2_rate);
+  if (c2Label && Number.isFinite(c2Rate) && c2Rate > 0) {
+    list.push({ key: c2Label, label: c2Label, shortLabel: c2Label, rate: c2Rate });
+  }
+  return list;
+}
+
+/**
+ * Returns the exact price for a given portion key on a product.
+ */
+export function getPortionRate(product, variantKey) {
+  const portions = getDishPortions(product);
+  const found = portions.find((p) => p.key === variantKey);
+  if (found) return found.rate;
+  return Number(product?.rate_full || 0);
+}
+
+/**
+ * Switches a POS cart line item at `index` between any configured portions.
  * Recalculates rate and subtotal, and merges rows if the target variant already exists.
  */
 export function switchPosCartVariant(cart, index, targetVariant) {
   if (!Array.isArray(cart) || index < 0 || index >= cart.length) return cart;
   const current = cart[index];
-  if (!current?.product?.rate_half) return cart;
-  if (current.variant === targetVariant) return cart;
+  const portions = getDishPortions(current?.product);
+  if (portions.length <= 1) return cart;
+  const matched = portions.find((p) => p.key === targetVariant);
+  if (!matched || current.variant === targetVariant) return cart;
 
-  const newRate = targetVariant === 'Half'
-    ? Number(current.product.rate_half)
-    : Number(current.product.rate_full);
-
+  const newRate = matched.rate;
   const existingIdx = cart.findIndex(
     (item, idx) =>
       idx !== index &&
@@ -24,31 +62,30 @@ export function switchPosCartVariant(cart, index, targetVariant) {
       .map((item, idx) => {
         if (idx !== existingIdx) return item;
         const qty = item.quantity + current.quantity;
-        return { ...item, quantity: qty, rate: newRate, subtotal: qty * newRate };
+        return { ...item, quantity: qty, rate: newRate, subtotal: r2(qty * newRate) };
       })
       .filter((_, idx) => idx !== index);
   }
 
   return cart.map((item, idx) =>
     idx === index
-      ? { ...item, variant: targetVariant, rate: newRate, subtotal: item.quantity * newRate }
+      ? { ...item, variant: targetVariant, rate: newRate, subtotal: r2(item.quantity * newRate) }
       : item
   );
 }
 
 /**
- * Switches an ongoing-order item row between 'Full' and 'Half' using product metadata.
+ * Switches an ongoing-order item row between any configured portions on `product`.
  * Merges rows cleanly when both variants of the same dish already exist.
  */
 export function switchOngoingVariant(items, index, targetVariant, product) {
   if (!Array.isArray(items) || index < 0 || index >= items.length) return items;
   const current = items[index];
-  if (!product?.rate_half || current.variant === targetVariant) return items;
+  const portions = getDishPortions(product);
+  const matched = portions.find((p) => p.key === targetVariant);
+  if (portions.length <= 1 || !matched || current.variant === targetVariant) return items;
 
-  const newRate = targetVariant === 'Half'
-    ? Number(product.rate_half)
-    : Number(product.rate_full);
-
+  const newRate = matched.rate;
   const existingIdx = items.findIndex(
     (item, idx) =>
       idx !== index &&
@@ -61,19 +98,17 @@ export function switchOngoingVariant(items, index, targetVariant, product) {
       .map((item, idx) => {
         if (idx !== existingIdx) return item;
         const qty = item.quantity + current.quantity;
-        return { ...item, quantity: qty, rate: newRate, subtotal: qty * newRate };
+        return { ...item, quantity: qty, rate: newRate, subtotal: r2(qty * newRate) };
       })
       .filter((_, idx) => idx !== index);
   }
 
   return items.map((item, idx) =>
     idx === index
-      ? { ...item, variant: targetVariant, rate: newRate, subtotal: item.quantity * newRate }
+      ? { ...item, variant: targetVariant, rate: newRate, subtotal: r2(item.quantity * newRate) }
       : item
   );
 }
-
-const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
 /**
  * Pure calculation for shifting selected quantities of dishes from a source table order
@@ -158,3 +193,174 @@ export function transferDishesBetweenOrders({
     newDestTotal,
   };
 }
+
+/**
+ * Computes items reduced or completely removed compared to a previous KOT snapshot.
+ */
+export function getKOTRemovedDiff(currentItems = [], originalItems = [], products = []) {
+  const removed = [];
+  const normCurr = (currentItems || []).map((it) => ({
+    product_id: it.product?.id ?? it.product_id,
+    variant: it.variant || '',
+    quantity: Number(it.quantity || 0),
+  }));
+
+  (originalItems || []).forEach((ori) => {
+    const prod = products.find((p) => p.id === ori.product_id);
+    if (prod && prod.print_kot === false) return;
+
+    const match = normCurr.find(
+      (c) => c.product_id === ori.product_id && c.variant === (ori.variant || '')
+    );
+    const currQty = match ? match.quantity : 0;
+    const origQty = Number(ori.quantity || 0);
+    if (origQty > currQty) {
+      removed.push({
+        product_id: ori.product_id,
+        product_name: ori.product_name || prod?.name || 'Dish',
+        variant: ori.variant || '',
+        quantity: origQty - currQty,
+      });
+    }
+  });
+
+  return removed;
+}
+
+/**
+ * Sorts items consistently by Category Print Priority (ascending) and Product Serial (ascending)
+ * so KOT slips, Pre-Bills, and Final Customer Bills print courses in the exact configured order.
+ */
+export function sortPrintItemsByPriority(items = [], products = [], departmentPriorities = {}) {
+  const getMeta = (item) => {
+    const prod =
+      products.find((p) => p.id === (item.product?.id ?? item.product_id)) ||
+      products.find(
+        (p) =>
+          String(p.name || '').trim().toLowerCase() ===
+          String(item.product?.name ?? item.product_name ?? '').trim().toLowerCase()
+      );
+    const dept = item.department || prod?.department || 'General';
+    const rawPri = Number(departmentPriorities?.[dept]);
+    const priority = Number.isFinite(rawPri) && rawPri > 0 ? rawPri : 9999;
+    const rawSerial = parseInt(prod?.serial_number, 10);
+    const serial = Number.isFinite(rawSerial) ? rawSerial : 999999;
+    const name = String(item.product?.name ?? item.product_name ?? '');
+    return { priority, serial, name };
+  };
+
+  return [...(items || [])].sort((a, b) => {
+    const ma = getMeta(a);
+    const mb = getMeta(b);
+    if (ma.priority !== mb.priority) return ma.priority - mb.priority;
+    if (ma.serial !== mb.serial) return ma.serial - mb.serial;
+    return ma.name.localeCompare(mb.name);
+  });
+}
+
+/**
+ * Converts recipe ingredient quantity between compatible units (kg<->g, ltr<->ml, unit/pcs).
+ */
+export function convertUnitQty(qty, fromUnit, toUnit) {
+  const cleanQty = Math.max(0, Number(qty) || 0);
+  const f = String(fromUnit || '').trim().toLowerCase();
+  const t = String(toUnit || '').trim().toLowerCase();
+  if (!f || !t || f === t) return cleanQty;
+
+  if (f === 'g' && t === 'kg') return r3(cleanQty / 1000);
+  if (f === 'kg' && t === 'g') return r3(cleanQty * 1000);
+  if ((f === 'ml') && (t === 'ltr' || t === 'l')) return r3(cleanQty / 1000);
+  if ((f === 'ltr' || f === 'l') && t === 'ml') return r3(cleanQty * 1000);
+  if ((f === 'pcs' || f === 'pc' || f === 'unit') && (t === 'pcs' || t === 'pc' || t === 'unit')) {
+    return cleanQty;
+  }
+  return cleanQty;
+}
+
+/**
+ * Calculates per-grocery stock deductions when dishes & portions are sold in Automatic mode.
+ */
+export function computeAutomaticStockDeductions({ orderItems = [], recipes = [], inventory = [] }) {
+  const usageByGroceryId = new Map();
+
+  (orderItems || []).forEach((sold) => {
+    const pid = sold.product?.id ?? sold.product_id;
+    const soldVariant = sold.variant || 'Full';
+    const soldQty = Math.max(0, Number(sold.quantity || 0));
+    if (!pid || soldQty <= 0) return;
+
+    const recipe =
+      (recipes || []).find(
+        (r) => String(r.product_id) === String(pid) && String(r.variant || 'Full') === String(soldVariant)
+      ) ||
+      (recipes || []).find(
+        (r) => String(r.product_id) === String(pid) && String(r.variant || 'Full') === 'Full'
+      );
+
+    if (!recipe || !Array.isArray(recipe.ingredients)) return;
+
+    recipe.ingredients.forEach((ing) => {
+      const gid = ing.grocery_id;
+      const mat = (inventory || []).find((g) => String(g.id) === String(gid));
+      if (!mat) return;
+      const perUnit = convertUnitQty(Number(ing.qty || 0), ing.unit || mat.unit, mat.unit);
+      if (perUnit <= 0) return;
+      const totalAdd = r3(perUnit * soldQty);
+      usageByGroceryId.set(mat.id, r3((usageByGroceryId.get(mat.id) || 0) + totalAdd));
+    });
+  });
+
+  const updates = [];
+  const lowStockAlerts = [];
+
+  usageByGroceryId.forEach((deducted, gid) => {
+    const mat = (inventory || []).find((g) => g.id === gid);
+    if (!mat) return;
+    const prevStock = Number(mat.current_stock || 0);
+    const nextStock = Math.max(0, r3(prevStock - deducted));
+    const becameRed = nextStock <= Number(mat.threshold_red || 0);
+    updates.push({
+      id: gid,
+      item_name: mat.item_name,
+      unit: mat.unit,
+      deducted,
+      prevStock,
+      nextStock,
+      becameRed,
+    });
+    if (becameRed) {
+      lowStockAlerts.push(`${mat.item_name}: ${nextStock} ${mat.unit} left`);
+    }
+  });
+
+  return { updates, lowStockAlerts };
+}
+
+/**
+ * Formats a mobile number + @handle OR full VPA into a standard NPCI `upi://pay` URI.
+ */
+export function buildUpiPaymentUri({ upiMobileOrId = '', upiHandle = '@ybl', payeeName = 'Restaurant', amount = 0, token = '' }) {
+  const raw = String(upiMobileOrId || '').trim();
+  const cleanAmt = Number(amount || 0);
+  if (!raw || cleanAmt <= 0) return '';
+
+  let vpa = raw;
+  if (!raw.includes('@')) {
+    const digitsOnly = raw.replace(/[^a-zA-Z0-9._-]/g, '');
+    const handle = String(upiHandle || '@ybl').trim();
+    const formattedHandle = handle.startsWith('@') ? handle : `@${handle}`;
+    vpa = `${digitsOnly}${formattedHandle}`;
+  }
+
+  const params = new URLSearchParams({
+    pa: vpa,
+    pn: String(payeeName || 'Restaurant').slice(0, 40),
+    am: cleanAmt.toFixed(2),
+    cu: 'INR',
+  });
+  if (token) {
+    params.set('tn', `Bill #${token}`);
+  }
+  return `upi://pay?${params.toString()}`;
+}
+

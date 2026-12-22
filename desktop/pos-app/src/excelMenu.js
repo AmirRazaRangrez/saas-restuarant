@@ -8,6 +8,10 @@ const SAMPLE_ROWS = [
     'Food Type': 'Veg',
     'Full Rate': 260,
     'Half Rate': 150,
+    'Option 1 Label': 'Quarter',
+    'Option 1 Rate': 95,
+    'Option 2 Label': '',
+    'Option 2 Rate': '',
     'Best Selling': 'Yes',
     'Print KOT': 'Yes',
   },
@@ -18,6 +22,10 @@ const SAMPLE_ROWS = [
     'Food Type': 'Non-Veg',
     'Full Rate': 320,
     'Half Rate': 185,
+    'Option 1 Label': '',
+    'Option 1 Rate': '',
+    'Option 2 Label': '',
+    'Option 2 Rate': '',
     'Best Selling': 'Yes',
     'Print KOT': 'Yes',
   },
@@ -28,6 +36,10 @@ const SAMPLE_ROWS = [
     'Food Type': 'Egg',
     'Full Rate': 190,
     'Half Rate': 110,
+    'Option 1 Label': '',
+    'Option 1 Rate': '',
+    'Option 2 Label': '',
+    'Option 2 Rate': '',
     'Best Selling': 'No',
     'Print KOT': 'Yes',
   },
@@ -38,6 +50,10 @@ const SAMPLE_ROWS = [
     'Food Type': 'Veg',
     'Full Rate': 50,
     'Half Rate': '',
+    'Option 1 Label': '',
+    'Option 1 Rate': '',
+    'Option 2 Label': '',
+    'Option 2 Rate': '',
     'Best Selling': 'Yes',
     'Print KOT': 'Yes',
   },
@@ -48,6 +64,10 @@ const SAMPLE_ROWS = [
     'Food Type': 'Veg',
     'Full Rate': 25,
     'Half Rate': '',
+    'Option 1 Label': '',
+    'Option 1 Rate': '',
+    'Option 2 Label': '',
+    'Option 2 Rate': '',
     'Best Selling': 'No',
     'Print KOT': 'No',
   },
@@ -129,6 +149,10 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
     'Food Type': String(item.food_type || 'Veg'),
     'Full Rate': Number(item.rate_full || 0),
     'Half Rate': item.rate_half ? Number(item.rate_half) : '',
+    'Option 1 Label': String(item.custom1_label || ''),
+    'Option 1 Rate': item.custom1_rate ? Number(item.custom1_rate) : '',
+    'Option 2 Label': String(item.custom2_label || ''),
+    'Option 2 Rate': item.custom2_rate ? Number(item.custom2_rate) : '',
     'Best Selling': item.is_best_selling ? 'Yes' : 'No',
     'Print KOT': item.print_kot === false ? 'No' : 'Yes',
   }));
@@ -196,6 +220,10 @@ export function parseMenuExcelBuffer(arrayBuffer, existingProducts = []) {
     ).trim();
     const rawFull = pickCell(rawRow, ['Full Rate', 'Rate Full', 'Full', 'Price', 'Rate']);
     const rawHalf = pickCell(rawRow, ['Half Rate', 'Rate Half', 'Half']);
+    const rawOpt1Label = String(pickCell(rawRow, ['Option 1 Label', 'Entity 1 Key', 'Custom 1 Label', 'Option 1'])).trim();
+    const rawOpt1Rate = pickCell(rawRow, ['Option 1 Rate', 'Entity 1 Value', 'Custom 1 Rate']);
+    const rawOpt2Label = String(pickCell(rawRow, ['Option 2 Label', 'Entity 2 Key', 'Custom 2 Label', 'Option 2'])).trim();
+    const rawOpt2Rate = pickCell(rawRow, ['Option 2 Rate', 'Entity 2 Value', 'Custom 2 Rate']);
     const rawBestSelling = pickCell(rawRow, ['Best Selling', 'Pin', 'Popular']);
     const rawPrintKot = pickCell(rawRow, ['Print KOT', 'KOT']);
 
@@ -225,6 +253,10 @@ export function parseMenuExcelBuffer(arrayBuffer, existingProducts = []) {
 
     const parsedHalf = rawHalf !== '' ? Number(rawHalf) : null;
     const rateHalf = parsedHalf && Number.isFinite(parsedHalf) && parsedHalf > 0 ? parsedHalf : null;
+    const parsedOpt1Rate = rawOpt1Rate !== '' ? Number(rawOpt1Rate) : null;
+    const opt1Rate = rawOpt1Label && parsedOpt1Rate && Number.isFinite(parsedOpt1Rate) && parsedOpt1Rate > 0 ? parsedOpt1Rate : null;
+    const parsedOpt2Rate = rawOpt2Rate !== '' ? Number(rawOpt2Rate) : null;
+    const opt2Rate = rawOpt2Label && parsedOpt2Rate && Number.isFinite(parsedOpt2Rate) && parsedOpt2Rate > 0 ? parsedOpt2Rate : null;
     const cleanDept = rawDept || 'General';
     discoveredDepts.add(cleanDept);
 
@@ -235,6 +267,10 @@ export function parseMenuExcelBuffer(arrayBuffer, existingProducts = []) {
       serial_number: serialNumber,
       rate_full: rateFull,
       rate_half: rateHalf,
+      custom1_label: opt1Rate ? rawOpt1Label : '',
+      custom1_rate: opt1Rate,
+      custom2_label: opt2Rate ? rawOpt2Label : '',
+      custom2_rate: opt2Rate,
       is_best_selling: parseBooleanCell(rawBestSelling, false),
       print_kot: parseBooleanCell(rawPrintKot, true),
     });

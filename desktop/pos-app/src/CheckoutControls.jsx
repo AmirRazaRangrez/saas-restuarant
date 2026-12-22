@@ -1,8 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { computeBillTotals, PAYMENT_MODES } from './billingMath';
+import CustomerLookupFields from './CustomerLookupFields';
 
 export default function CheckoutControls({
   subtotal,
+  containerCharge = '',
+  setContainerCharge,
+  isParcelOrTakeaway = false,
+  customerPhone = '',
+  setCustomerPhone,
+  customerName = '',
+  setCustomerName,
+  customers = [],
   paymentMethod,
   setPaymentMethod,
   splitCashAmount,
@@ -28,6 +37,7 @@ export default function CheckoutControls({
 
   const math = computeBillTotals({
     subtotal,
+    containerCharge: isParcelOrTakeaway ? Number(containerCharge || 0) : 0,
     discountType,
     discountValue,
     paymentMethod,
@@ -70,6 +80,12 @@ export default function CheckoutControls({
           <div style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--danger)' }}>
             <span>Discount ({discountType === 'percent' ? `${discountValue}%` : 'Flat'})</span>
             <strong>-₹{math.discount_amount}</strong>
+          </div>
+        )}
+        {math.container_charge > 0 && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', color: '#0f172a' }}>
+            <span>Container Charge</span>
+            <strong>+₹{math.container_charge}</strong>
           </div>
         )}
         {math.gst_amount > 0 && (
@@ -145,6 +161,37 @@ export default function CheckoutControls({
           style={{ padding: '6px 8px', fontSize: '0.8rem' }}
         />
       </div>
+
+      {/* Container Charge (Parcel / Takeaway) */}
+      {isParcelOrTakeaway && typeof setContainerCharge === 'function' && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', background: '#f8fafc', padding: '6px 10px', borderRadius: '6px', border: '1px solid var(--border)' }}>
+          <span style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)' }}>
+            Container / Packing Charge (₹)
+          </span>
+          <input
+            type="number"
+            min="0"
+            step="1"
+            className="input-field tabular-nums"
+            placeholder="0"
+            value={containerCharge}
+            onChange={(e) => setContainerCharge(e.target.value)}
+            style={{ width: '92px', padding: '5px 8px', fontSize: '0.82rem', textAlign: 'right' }}
+          />
+        </div>
+      )}
+
+      {/* Optional Returning Customer Lookup (Name & Mobile) */}
+      {typeof setCustomerPhone === 'function' && typeof setCustomerName === 'function' && (
+        <CustomerLookupFields
+          compact={compact}
+          customers={customers}
+          customerPhone={customerPhone}
+          setCustomerPhone={setCustomerPhone}
+          customerName={customerName}
+          setCustomerName={setCustomerName}
+        />
+      )}
 
       {/* Payment Mode Selection */}
       <div>

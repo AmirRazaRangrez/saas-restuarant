@@ -9,6 +9,7 @@ export const PAYMENT_MODES = ['Cash', 'UPI', 'Card', 'Split', 'No Charge (NC)'];
  */
 export function computeBillTotals({
   subtotal = 0,
+  containerCharge = 0,
   discountType = 'flat',
   discountValue = 0,
   paymentMethod = 'Cash',
@@ -24,6 +25,7 @@ export function computeBillTotals({
       is_nc: true,
       nc_value: round2(cleanSubtotal),
       subtotal: round2(cleanSubtotal),
+      container_charge: 0,
       discount_type: 'flat',
       discount_value: 0,
       discount_amount: 0,
@@ -37,13 +39,14 @@ export function computeBillTotals({
     };
   }
 
+  const cleanContainer = Math.max(0, round2(Number(containerCharge) || 0));
   const rawDiscVal = Math.max(0, Number(discountValue) || 0);
   const discountAmount =
     discountType === 'percent'
       ? Math.min(cleanSubtotal, round2((cleanSubtotal * Math.min(100, rawDiscVal)) / 100))
       : Math.min(cleanSubtotal, round2(rawDiscVal));
 
-  const discountedTotal = Math.max(0, round2(cleanSubtotal - discountAmount));
+  const discountedTotal = Math.max(0, round2(cleanSubtotal - discountAmount + cleanContainer));
   const activeGstRate = gstEnabled ? Math.max(0, Number(gstRate) || 0) : 0;
 
   let taxableAmount = discountedTotal;
@@ -69,6 +72,7 @@ export function computeBillTotals({
     is_nc: false,
     nc_value: 0,
     subtotal: round2(cleanSubtotal),
+    container_charge: cleanContainer,
     discount_type: discountType,
     discount_value: rawDiscVal,
     discount_amount: discountAmount,
