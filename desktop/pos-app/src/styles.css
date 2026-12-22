@@ -496,15 +496,61 @@ h6 {
   padding-left: 40px !important;
 }
 
+/* Ordering Menu Workspace with Left Vertical Department Rail */
+.pos-menu-split {
+  display: grid;
+  grid-template-columns: 126px 1fr;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.pos-dept-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.pos-dept-rail-btn {
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+  word-break: break-word;
+}
+
+.pos-dept-rail-btn:hover {
+  background: var(--bg-app);
+  color: var(--text-main);
+}
+
+.pos-dept-rail-btn.active {
+  background: var(--primary-light);
+  color: var(--primary);
+  border-color: rgba(225, 29, 72, 0.2);
+}
+
 /* Product Cards Grid */
 .products-scroll-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  /* Increased card min-width from 140px to 180px */
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(162px, 1fr));
+  gap: 10px;
   overflow-y: auto;
   flex-grow: 1;
-  padding: 12px 4px;
+  padding: 2px;
+  align-content: start;
 }
 
 /* Hide scrollbars globally on main scrolling items */
@@ -530,20 +576,20 @@ h6 {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 0 !important; /* Zero padding to allow partitions to touch edges */
+  padding: 0 !important;
   cursor: default;
-  transition: all 0.2s ease;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  min-height: 125px;
+  min-height: 92px;
   position: relative;
   overflow: hidden;
+  box-shadow: var(--shadow-sm);
 }
 
 .product-fast-card:hover {
-  background: var(--bg-card-hover);
-  transform: translateY(-2px);
+  background: #ffffff;
   box-shadow: var(--shadow-md);
   border-color: var(--primary);
 }
@@ -572,7 +618,7 @@ h6 {
 }
 
 .product-fast-card-header {
-  padding: 12px 14px;
+  padding: 10px 12px 8px;
   flex-grow: 1;
   display: flex;
   flex-direction: column;
@@ -582,25 +628,25 @@ h6 {
 
 .product-fast-serial {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: 7px;
+  right: 8px;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  font-size: 0.7rem;
-  padding: 2px 6px;
+  font-size: 0.68rem;
+  padding: 1px 5px;
   border-radius: 4px;
   color: var(--text-muted);
-  font-family: var(--font-title);
+  font-family: var(--font-mono);
   font-weight: 600;
 }
 
 .product-fast-name {
-  font-family: var(--font-title);
-  font-size: 0.88rem;
+  font-family: var(--font-body);
+  font-size: 0.84rem;
   font-weight: 600;
-  margin-top: 16px;
-  margin-bottom: 4px;
-  line-height: 1.35;
+  margin-top: 12px;
+  margin-bottom: 2px;
+  line-height: 1.3;
   color: var(--text-main);
   display: block;
 }
@@ -608,9 +654,9 @@ h6 {
 .product-partitions-container {
   display: flex;
   width: 100%;
-  height: 48px;
+  height: 38px;
   border-top: 1px solid var(--border);
-  background: var(--bg-input);
+  background: #f8fafc;
 }
 
 .product-partition {
@@ -626,51 +672,56 @@ h6 {
   line-height: 1.2;
 }
 
-/* Soft dynamic tinted partition backgrounds */
+/* Crisp Commercial Partition Tap Zones */
 .product-partition.full {
-  background-color: rgba(59, 130, 246, 0.08); /* dynamic soft primary tint */
-  color: var(--primary);
+  background-color: #f8fafc;
+  color: var(--text-main);
 }
 
 .product-partition.half {
-  background-color: rgba(245, 158, 11, 0.08); /* dynamic soft warning tint */
-  color: var(--warning);
+  background-color: #f1f5f9;
+  color: var(--text-muted);
   border-left: 1px solid var(--border);
 }
 
 .product-partition.full:hover {
-  background-color: rgba(59, 130, 246, 0.15);
+  background-color: rgba(225, 29, 72, 0.08);
+  color: var(--primary);
 }
 
 .product-partition.half:hover {
-  background-color: rgba(245, 158, 11, 0.15);
+  background-color: rgba(15, 118, 110, 0.09);
+  color: var(--accent);
 }
 
-/* Active click feedback automatically darkens/brightens using filter */
+/* Active click feedback */
 .product-partition.clicked-active {
-  filter: brightness(0.7) contrast(1.2) !important;
+  background-color: var(--primary) !important;
+  color: #ffffff !important;
 }
 
 .partition-label {
-  font-size: 0.72rem;
+  font-size: 0.65rem;
   text-transform: uppercase;
   letter-spacing: 0.03em;
-  opacity: 0.85;
+  opacity: 0.8;
 }
 
 .partition-price {
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .product-fast-card.best-seller-card {
-  background-color: #fefce8 !important; /* Soft premium warm light yellow */
-  border-color: #fef08a !important; /* Premium soft yellow-gold border */
+  background-color: #ffffff !important;
+  border-color: rgba(225, 29, 72, 0.28) !important;
+  box-shadow: inset 3px 0 0 var(--primary), var(--shadow-sm);
 }
 
 .product-fast-card.best-seller-card:hover {
-  background-color: #fef9c3 !important;
-  border-color: #facc15 !important;
+  background-color: #ffffff !important;
+  border-color: var(--primary) !important;
 }
 
 /* POS Active Cart Details */
@@ -759,9 +810,9 @@ h6 {
 }
 
 .cart-footer {
-  padding: 16px;
+  padding: 14px 16px;
   border-top: 1px solid var(--border);
-  background: rgba(0, 0, 0, 0.2);
+  background: #f8fafc;
 }
 
 .cart-totals-row {
@@ -824,8 +875,8 @@ h6 {
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(5, 8, 16, 0.85);
-  backdrop-filter: blur(8px);
+  background: rgba(15, 23, 42, 0.38);
+  backdrop-filter: blur(6px);
   display: flex;
   justify-content: center;
   align-items: center;

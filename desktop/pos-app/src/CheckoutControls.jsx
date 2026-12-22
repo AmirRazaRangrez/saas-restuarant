@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { computeBillTotals, PAYMENT_MODES } from './billingMath';
 
 export default function CheckoutControls({
@@ -24,6 +24,8 @@ export default function CheckoutControls({
   taxConfig,
   compact = false,
 }) {
+  const [cashTendered, setCashTendered] = useState('');
+
   const math = computeBillTotals({
     subtotal,
     discountType,
@@ -33,6 +35,16 @@ export default function CheckoutControls({
     gstRate: taxConfig?.gst_rate,
     gstMode: taxConfig?.gst_mode,
   });
+
+  useEffect(() => {
+    setCashTendered('');
+  }, [subtotal, paymentMethod]);
+
+  const parsedTender = cashTendered !== '' ? parseFloat(cashTendered) : null;
+  const changeReturn =
+    parsedTender !== null && !Number.isNaN(parsedTender)
+      ? Math.round((parsedTender - math.total_amount) * 100) / 100
+      : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: compact ? '8px' : '12px' }}>
@@ -84,7 +96,7 @@ export default function CheckoutControls({
       </div>
 
       {/* Discount & Covers (Pax) Controls */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'auto 92px 1fr 68px', gap: '6px', alignItems: 'center' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'auto 88px 1fr 64px', gap: '6px', alignItems: 'center' }}>
         <div className="segmented-group" title="Discount Type">
           <button
             type="button"
@@ -168,6 +180,71 @@ export default function CheckoutControls({
           })}
         </div>
       </div>
+
+      {/* Cash Tendered & Quick Change Return Calculator */}
+      {paymentMethod === 'Cash' && !math.is_nc && math.total_amount > 0 && (
+        <div
+          className="tabular-nums"
+          style={{
+            background: 'var(--bg-app)',
+            border: '1px solid var(--border)',
+            borderRadius: 'var(--radius-sm)',
+            padding: '8px 10px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+            <span style={{ fontSize: '0.74rem', fontWeight: 600, color: 'var(--text-muted)' }}>Cash Received</span>
+            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+              {[
+                { label: 'Exact', val: String(math.total_amount) },
+                { label: '₹100', val: '100' },
+                { label: '₹200', val: '200' },
+                { label: '₹500', val: '500' },
+                { label: '₹2000', val: '2000' },
+              ].map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  className={`btn btn-xs ${cashTendered === chip.val ? 'btn-primary' : 'btn-secondary'}`}
+                  onClick={() => setCashTendered(chip.val)}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <input
+              type="number"
+              min="0"
+              className="input-field tabular-nums"
+              placeholder="Enter cash given ₹"
+              value={cashTendered}
+              onChange={(e) => setCashTendered(e.target.value)}
+              style={{ flex: 1, padding: '5px 8px', fontSize: '0.8rem' }}
+            />
+            {changeReturn !== null && (
+              <span
+                style={{
+                  fontSize: '0.8rem',
+                  fontWeight: 700,
+                  padding: '5px 10px',
+                  borderRadius: '6px',
+                  background: changeReturn >= 0 ? 'var(--accent-light)' : 'var(--danger-light)',
+                  color: changeReturn >= 0 ? 'var(--accent)' : 'var(--danger)',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {changeReturn >= 0 ? `Return ₹${changeReturn}` : `Short ₹${Math.abs(changeReturn)}`}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Split Inputs (Cash + UPI + Card) */}
       {paymentMethod === 'Split' && (

@@ -92,8 +92,13 @@ try {
     `Dominal-POS-Portable-${clientPkg.version}.exe`,
   ]) {
     const src = path.join(distDir, name);
+    const dst = path.join(releaseDir, name);
     if (fs.existsSync(src)) {
-      fs.copyFileSync(src, path.join(releaseDir, name));
+      try {
+        fs.copyFileSync(src, dst);
+      } catch (copyErr) {
+        console.warn(`[warn] Could not overwrite ${dst} (file in use?): ${copyErr.message}. Fresh build stays in ${src}`);
+      }
     }
   }
 

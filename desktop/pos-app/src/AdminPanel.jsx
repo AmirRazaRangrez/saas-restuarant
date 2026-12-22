@@ -11,7 +11,7 @@ import {
   ShoppingBag, FolderMinus, CreditCard, BarChart2, History, Settings as SettingsIcon,
   Search, Plus, Minus, Trash2, ShieldAlert, Check, X, Printer, Filter, Calendar,
   ArrowRight, Download, Upload, FileSpreadsheet, RefreshCw, KeyRound, AlertTriangle, Layers, Carrot,
-  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive, ChefHat
+  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive, ChefHat, Clock, Star
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -240,6 +240,7 @@ export default function AdminPanel({ onLogout }) {
   const [showOwnerPass, setShowOwnerPass] = useState(false);
   const [isOwnerUnlocked, setIsOwnerUnlocked] = useState(false);
   const [reportsOpenNonce, setReportsOpenNonce] = useState(0);
+  const [settingsSubTab, setSettingsSubTab] = useState('menu');
 
   // Custom visual table layout states
   const [tableSections, setTableSections] = useState([]);
@@ -3169,7 +3170,7 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const handlePOSInputKeyDown = (e) => {
-    const filtered = products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch));
+    const filtered = products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch));
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedProductIndex(prev => Math.min(filtered.length - 1, prev + 1));
@@ -5073,99 +5074,35 @@ export default function AdminPanel({ onLogout }) {
 
         {/* -------------------- BILLING (POS) TARIFF (TABLES GRID DASHBOARD) -------------------- */}
         {activeTab === 'billing' && (
-          <div style={{ padding: '20px' }}>
-            {/* Quick switcher tabs header */}
-            <div className="quick-nav-header" style={{
+          <div style={{ padding: '16px 20px' }}>
+            {/* Table Action Bar */}
+            <div style={{
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center',
               background: 'var(--bg-panel)',
-              padding: '12px 20px',
-              borderRadius: 'var(--radius-lg)',
+              padding: '10px 16px',
+              borderRadius: 'var(--radius-md)',
               border: '1px solid var(--border)',
-              marginBottom: '24px',
-              boxShadow: 'var(--shadow-sm)'
+              marginBottom: '20px',
+              boxShadow: 'var(--shadow-sm)',
+              flexWrap: 'wrap',
+              gap: '10px',
             }}>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <button
-                  className="btn btn-sm"
-                  onClick={() => handleTabSwitchProtected('billing')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '8px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px solid var(--primary)',
-                    background: 'var(--primary)',
-                    color: '#ffffff',
-                    fontWeight: '600',
-                    fontSize: '0.875rem',
-                    cursor: 'pointer',
-                    boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
-                  }}
-                >
-                  <ShoppingBag size={16} />
-                  <span>Billing Dashboard</span>
-                </button>
-
-                <button
-                  className="btn btn-sm"
-                  onClick={() => handleTabSwitchProtected('parcel')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '8px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px solid var(--border)',
-                    background: 'transparent',
-                    color: 'var(--text-main)',
-                    fontWeight: '600',
-                    fontSize: '0.875rem',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <Package size={16} />
-                  <span>Parcel Orders</span>
-                  {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length > 0 && (
-                    <span style={{
-                      background: 'var(--danger, #ef4444)',
-                      color: '#ffffff',
-                      borderRadius: '10px',
-                      padding: '2px 6px',
-                      fontSize: '0.7rem',
-                      fontWeight: 'bold',
-                      minWidth: '18px',
-                      textAlign: 'center',
-                      lineHeight: '1',
-                      marginLeft: '4px'
-                    }}>
-                      {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length}
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  className="btn btn-sm"
-                  onClick={() => handleTabSwitchProtected('ongoing')}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '8px 16px',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px solid var(--border)',
-                    background: 'transparent',
-                    color: 'var(--text-main)',
-                    fontWeight: '600',
-                    fontSize: '0.875rem',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <Layers size={16} />
-                  <span>Completed Orders</span>
-                </button>
+              <div className="tabular-nums" style={{ display: 'flex', gap: '12px', alignItems: 'center', fontSize: '0.84rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                <span>
+                  Running Tables:{' '}
+                  <strong style={{ color: 'var(--text-main)' }}>
+                    {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number !== 'Parcel').length}
+                  </strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Active Parcels:{' '}
+                  <strong style={{ color: 'var(--text-main)' }}>
+                    {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length}
+                  </strong>
+                </span>
               </div>
 
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -5438,27 +5375,28 @@ export default function AdminPanel({ onLogout }) {
                             }}
                             className="dashboard-table-card"
                             style={{
-                              background: isTapSource 
-                                ? '#fef08a' 
-                                : (isDragTarget ? '#dcfce7' : (isYellow ? '#fef08a' : 'var(--bg-panel)')),
+                              background: isTapSource
+                                ? 'var(--warning-light)'
+                                : (isDragTarget ? 'var(--accent-light)' : '#ffffff'),
                               border: selectedOrderIds.includes(activeOrder?.id)
                                 ? '2px solid var(--danger)'
-                                : isTapSource 
-                                  ? '2px solid #eab308' 
-                                  : (isDragTarget ? '2px dashed #16a34a' : (isAdminMoveMode && isYellow ? '2px dashed #f59e0b' : (isYellow ? '1px solid #eab308' : '1px solid var(--border)'))),
+                                : isTapSource
+                                  ? '2px solid var(--warning)'
+                                  : (isDragTarget ? '2px dashed var(--accent)' : (isAdminMoveMode && isYellow ? '2px dashed var(--warning)' : '1px solid var(--border)')),
+                              borderLeft: isYellow && !isTapSource && !isDragTarget ? '4px solid var(--accent)' : undefined,
                               borderRadius: 'var(--radius-md)',
-                              padding: '16px',
+                              padding: '12px',
                               textAlign: 'center',
                               cursor: isAdminMoveMode ? (isYellow ? 'grab' : (adminTapSourceTable ? 'pointer' : 'default')) : 'pointer',
                               position: 'relative',
                               display: 'flex',
                               flexDirection: 'column',
                               justifyContent: 'space-between',
-                              height: '125px',
+                              minHeight: '128px',
                               boxShadow: selectedOrderIds.includes(activeOrder?.id)
-                                ? '0 0 0 3px rgba(190, 18, 60, 0.25)'
-                                : (isYellow || isTapSource) ? '0 4px 14px rgba(234, 179, 8, 0.2)' : 'none',
-                              transition: 'all 0.2s ease'
+                                ? '0 0 0 3px rgba(220, 38, 38, 0.16)'
+                                : isYellow ? 'var(--shadow-md)' : 'var(--shadow-sm)',
+                              transition: 'border-color 0.15s ease, box-shadow 0.15s ease'
                             }}
                           >
                             {activeOrder && (isBatchCancelMode || selectedOrderIds.includes(activeOrder.id)) && (
@@ -5491,24 +5429,26 @@ export default function AdminPanel({ onLogout }) {
                               </div>
                             )}
 
-                            <div style={{ fontWeight: '800', fontSize: '1.25rem', color: '#1f2937' }}>
-                              {tName}
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px' }}>
+                              <span style={{ fontWeight: '700', fontSize: '1.1rem', color: 'var(--text-main)' }}>
+                                {tName}
+                              </span>
+                              {isYellow && activeOrder?.kds_status === 'ready' && (
+                                <span style={{ width: '7px', height: '7px', borderRadius: '50%', background: '#16a34a' }} title="Kitchen Ready" />
+                              )}
                             </div>
 
                             {isYellow ? (
-                              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
-                                <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                              <div className="tabular-nums" style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '3px' }}>
+                                <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1rem' }}>
                                   ₹{activeOrder.total_amount}
                                 </span>
-                                <span style={{ fontSize: '0.7rem', color: '#6b7280', fontWeight: '700', letterSpacing: '0.02em' }}>
-                                  Token #{activeOrder.token_number}
-                                </span>
-                                <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
-                                  🕒 {getElapsedMinutes(activeOrder.created_at)}
+                                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: '600', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+                                  #{activeOrder.token_number} · <Clock size={10} /> {getElapsedMinutes(activeOrder.created_at)}
                                 </span>
                               </div>
                             ) : (
-                              <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '8px' }}>
+                              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '6px' }}>
                                 Available
                               </div>
                             )}
@@ -5518,20 +5458,20 @@ export default function AdminPanel({ onLogout }) {
                                 style={{
                                   display: 'grid',
                                   gridTemplateColumns: '1fr 1fr 1fr',
-                                  gap: '6px',
+                                  gap: '5px',
                                   marginTop: '8px',
-                                  borderTop: '1px solid rgba(0,0,0,0.08)',
-                                  paddingTop: '8px'
+                                  borderTop: '1px solid var(--border)',
+                                  paddingTop: '7px'
                                 }}
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <div
                                   onClick={() => setEyePreviewOrder(activeOrder)}
                                   style={{
-                                    background: '#e0f2fe',
-                                    color: '#0369a1',
+                                    background: 'var(--bg-app)',
+                                    color: 'var(--text-main)',
                                     borderRadius: '6px',
-                                    padding: '6px',
+                                    padding: '5px',
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'center',
@@ -5539,15 +5479,15 @@ export default function AdminPanel({ onLogout }) {
                                   }}
                                   title="Preview items"
                                 >
-                                  <Eye size={20} />
+                                  <Eye size={16} />
                                 </div>
                                 <div
                                   onClick={() => printKOTForOrder(activeOrder)}
                                   style={{
                                     background: '#fef3c7',
-                                    color: '#d97706',
+                                    color: '#92400e',
                                     borderRadius: '6px',
-                                    padding: '6px',
+                                    padding: '5px',
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'center',
@@ -5555,15 +5495,19 @@ export default function AdminPanel({ onLogout }) {
                                   }}
                                   title="Print KOT"
                                 >
-                                  <Printer size={20} />
+                                  <Printer size={16} />
                                 </div>
                                 <div
-                                  onClick={() => setDirectCheckoutOrder(activeOrder)}
+                                  onClick={() => {
+                                    resetCheckoutExtras();
+                                    setOrderPax(activeOrder.pax ? String(activeOrder.pax) : '1');
+                                    setDirectCheckoutOrder(activeOrder);
+                                  }}
                                   style={{
-                                    background: '#dcfce7',
-                                    color: '#15803d',
+                                    background: 'var(--primary-light)',
+                                    color: 'var(--primary)',
                                     borderRadius: '6px',
-                                    padding: '6px',
+                                    padding: '5px',
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'center',
@@ -5571,7 +5515,7 @@ export default function AdminPanel({ onLogout }) {
                                   }}
                                   title="Checkout Table"
                                 >
-                                  <Printer size={20} />
+                                  <CreditCard size={16} />
                                 </div>
                               </div>
                             )}
@@ -5663,19 +5607,20 @@ export default function AdminPanel({ onLogout }) {
                       }}
                       className="dashboard-table-card"
                       style={{
-                        background: '#fef08a',
-                        border: selectedOrderIds.includes(order.id) ? '2px solid var(--danger)' : '1px solid #eab308',
+                        background: '#ffffff',
+                        border: selectedOrderIds.includes(order.id) ? '2px solid var(--danger)' : '1px solid var(--border)',
+                        borderLeft: selectedOrderIds.includes(order.id) ? undefined : '4px solid var(--accent)',
                         borderRadius: 'var(--radius-md)',
-                        padding: '16px',
+                        padding: '12px',
                         textAlign: 'center',
                         cursor: 'pointer',
                         position: 'relative',
                         display: 'flex',
                         flexDirection: 'column',
                         justifyContent: 'space-between',
-                        height: '125px',
-                        boxShadow: selectedOrderIds.includes(order.id) ? '0 0 0 3px rgba(190, 18, 60, 0.25)' : '0 4px 14px rgba(234, 179, 8, 0.15)',
-                        transition: 'all 0.2s ease'
+                        minHeight: '128px',
+                        boxShadow: 'var(--shadow-sm)',
+                        transition: 'border-color 0.15s ease'
                       }}
                     >
                       {(isBatchCancelMode || selectedOrderIds.includes(order.id)) && (
@@ -5708,16 +5653,16 @@ export default function AdminPanel({ onLogout }) {
                         </div>
                       )}
 
-                      <div style={{ fontWeight: '800', fontSize: '1.15rem', color: '#1f2937' }}>
+                      <div className="tabular-nums" style={{ fontWeight: '700', fontSize: '1.05rem', color: 'var(--text-main)' }}>
                         Parcel #{order.token_number}
                       </div>
 
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
-                        <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                      <div className="tabular-nums" style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
+                        <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1rem' }}>
                           ₹{order.total_amount}
                         </span>
-                        <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
-                          🕒 {getElapsedMinutes(order.created_at)}
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: '600', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+                          <Clock size={10} /> {getElapsedMinutes(order.created_at)}
                         </span>
                       </div>
 
@@ -5725,20 +5670,20 @@ export default function AdminPanel({ onLogout }) {
                         style={{
                           display: 'grid',
                           gridTemplateColumns: '1fr 1fr 1fr',
-                          gap: '6px',
+                          gap: '5px',
                           marginTop: '8px',
-                          borderTop: '1px solid rgba(0,0,0,0.08)',
-                          paddingTop: '8px'
+                          borderTop: '1px solid var(--border)',
+                          paddingTop: '7px'
                         }}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div
                           onClick={() => setEyePreviewOrder(order)}
                           style={{
-                            background: '#e0f2fe',
-                            color: '#0369a1',
+                            background: 'var(--bg-app)',
+                            color: 'var(--text-main)',
                             borderRadius: '6px',
-                            padding: '6px',
+                            padding: '5px',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
@@ -5746,15 +5691,15 @@ export default function AdminPanel({ onLogout }) {
                           }}
                           title="Preview items"
                         >
-                          <Eye size={20} />
+                          <Eye size={16} />
                         </div>
                         <div
                           onClick={() => printKOTForOrder(order)}
                           style={{
                             background: '#fef3c7',
-                            color: '#d97706',
+                            color: '#92400e',
                             borderRadius: '6px',
-                            padding: '6px',
+                            padding: '5px',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
@@ -5762,15 +5707,18 @@ export default function AdminPanel({ onLogout }) {
                           }}
                           title="Print KOT"
                         >
-                          <Printer size={20} />
+                          <Printer size={16} />
                         </div>
                         <div
-                          onClick={() => setDirectCheckoutOrder(order)}
+                          onClick={() => {
+                            resetCheckoutExtras();
+                            setDirectCheckoutOrder(order);
+                          }}
                           style={{
-                            background: '#dcfce7',
-                            color: '#15803d',
+                            background: 'var(--primary-light)',
+                            color: 'var(--primary)',
                             borderRadius: '6px',
-                            padding: '6px',
+                            padding: '5px',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
@@ -5778,7 +5726,7 @@ export default function AdminPanel({ onLogout }) {
                           }}
                           title="Checkout Parcel"
                         >
-                          <Printer size={20} />
+                          <CreditCard size={16} />
                         </div>
                       </div>
                     </div>
@@ -5826,58 +5774,59 @@ export default function AdminPanel({ onLogout }) {
                       </div>
                     </div>
 
-                    {/* Department Filter Pills + Search */}
-                    {departmentsList.length > 0 && (
-                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' }}>
-                        {['All', ...departmentsList].map(dept => (
+                    {/* Left Department Rail + Dish Tiles */}
+                    <div className="pos-menu-split">
+                      <div className="pos-dept-rail">
+                        {['All', 'Best Sellers', ...departmentsList].map(dept => (
                           <button
                             key={dept}
                             type="button"
-                            className={`btn btn-xs ${activeDepartmentFilter === dept ? 'btn-primary' : 'btn-secondary'}`}
+                            className={`pos-dept-rail-btn ${activeDepartmentFilter === dept ? 'active' : ''}`}
                             onClick={() => setActiveDepartmentFilter(dept)}
-                            style={{ fontSize: '0.74rem', padding: '4px 10px', borderRadius: '999px' }}
                           >
                             {dept}
                           </button>
                         ))}
                       </div>
-                    )}
 
-                    {/* Products list grid */}
-                    <div className="products-scroll-grid">
-                      {products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
-                        <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
-                          <div className="product-fast-card-header">
-                            <span className="product-fast-serial">#{p.serial_number}</span>
-                            <span className="product-fast-name">{p.name}</span>
-                          </div>
-                          <div className="product-partitions-container">
-                            <div
-                              className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
-                              onClick={() => {
-                                addToPOSCart(p, 'Full');
-                                triggerClickFeedback(p.id, 'Full');
-                              }}
-                              style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
-                            >
-                              {p.rate_half && <span className="partition-label">Full</span>}
-                              <span className="partition-price">₹{p.rate_full}</span>
+                      <div className="products-scroll-grid">
+                        {products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                          <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
+                            <div className="product-fast-card-header">
+                              <span className="product-fast-serial">
+                                {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
+                                #{p.serial_number}
+                              </span>
+                              <span className="product-fast-name">{p.name}</span>
                             </div>
-                            {p.rate_half ? (
+                            <div className="product-partitions-container">
                               <div
-                                className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                                className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
                                 onClick={() => {
-                                  addToPOSCart(p, 'Half');
-                                  triggerClickFeedback(p.id, 'Half');
+                                  addToPOSCart(p, 'Full');
+                                  triggerClickFeedback(p.id, 'Full');
                                 }}
+                                style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
                               >
-                                <span className="partition-label">Half</span>
-                                <span className="partition-price">₹{p.rate_half}</span>
+                                {p.rate_half && <span className="partition-label">Full</span>}
+                                <span className="partition-price">₹{p.rate_full}</span>
                               </div>
-                            ) : null}
+                              {p.rate_half ? (
+                                <div
+                                  className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                                  onClick={() => {
+                                    addToPOSCart(p, 'Half');
+                                    triggerClickFeedback(p.id, 'Half');
+                                  }}
+                                >
+                                  <span className="partition-label">Half</span>
+                                  <span className="partition-price">₹{p.rate_half}</span>
+                                </div>
+                              ) : null}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
                     </div>
 
                     {/* Pending Waiter Approval Tickets */}
@@ -6086,124 +6035,44 @@ export default function AdminPanel({ onLogout }) {
 
           return (
             <div>
-              {/* Quick switcher tabs header */}
-              <div className="quick-nav-header" style={{
+              {/* Completed Orders Action Bar */}
+              <div style={{
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 background: 'var(--bg-panel)',
-                padding: '12px 20px',
-                borderRadius: 'var(--radius-lg)',
+                padding: '10px 16px',
+                borderRadius: 'var(--radius-md)',
                 border: '1px solid var(--border)',
-                marginBottom: '24px',
+                marginBottom: '18px',
                 boxShadow: 'var(--shadow-sm)'
               }}>
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('billing')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--border)',
-                      background: 'transparent',
-                      color: 'var(--text-main)',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <ShoppingBag size={16} />
-                    <span>Billing Dashboard</span>
-                  </button>
-
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('parcel')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--border)',
-                      background: 'transparent',
-                      color: 'var(--text-main)',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <Package size={16} />
-                    <span>Parcel Orders</span>
-                    {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length > 0 && (
-                      <span style={{
-                        background: 'var(--danger, #ef4444)',
-                        color: '#ffffff',
-                        borderRadius: '10px',
-                        padding: '2px 6px',
-                        fontSize: '0.7rem',
-                        fontWeight: 'bold',
-                        minWidth: '18px',
-                        textAlign: 'center',
-                        lineHeight: '1',
-                        marginLeft: '4px'
-                      }}>
-                        {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').length}
-                      </span>
-                    )}
-                  </button>
-
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('ongoing')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--primary)',
-                      background: 'var(--primary)',
-                      color: '#ffffff',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer',
-                      boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
-                    }}
-                  >
-                    <Layers size={16} />
-                    <span>Completed Orders</span>
-                  </button>
-                </div>
+                <span className="tabular-nums" style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-muted)' }}>
+                  Today&apos;s Settled Bills: <strong style={{ color: 'var(--text-main)' }}>{completedOrdersList.length}</strong>
+                </span>
 
                 <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                   {selectedInCompleted.length > 0 && (
                     <>
-                      <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--danger)', background: 'var(--danger-light)', padding: '4px 10px', borderRadius: '12px' }}>
+                      <span className="badge badge-red tabular-nums">
                         {selectedInCompleted.length} Selected
                       </span>
                       <button
-                        className="btn btn-sm"
+                        className="btn btn-danger btn-sm"
                         onClick={() => promptBulkCancelForList(completedOrdersList)}
-                        style={{ background: 'var(--danger)', color: '#fff', border: 'none', display: 'flex', alignItems: 'center', gap: '6px', fontWeight: '700', padding: '6px 12px' }}
                       >
                         <Trash2 size={14} /> Cancel Selected ({selectedInCompleted.length})
                       </button>
                       <button
                         className="btn btn-secondary btn-sm"
                         onClick={clearOrderSelection}
-                        style={{ fontSize: '0.8rem' }}
                       >
                         Clear
                       </button>
                     </>
                   )}
-                  <button className="btn btn-secondary btn-sm" onClick={fetchOngoingOrders} style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <RefreshCw size={14} /> Refresh List
+                  <button className="btn btn-secondary btn-sm" onClick={fetchOngoingOrders}>
+                    <RefreshCw size={14} /> Refresh
                   </button>
                 </div>
               </div>
@@ -6313,98 +6182,35 @@ export default function AdminPanel({ onLogout }) {
           const allCompletedParcelsSelected = completedParcelsList.length > 0 && completedParcelsList.every(o => selectedOrderIds.includes(o.id));
 
           return (
-            <div style={{ padding: '20px' }}>
-              {/* Quick switcher tabs header */}
-              <div className="quick-nav-header" style={{
+            <div style={{ padding: '16px 20px' }}>
+              {/* Parcel Actions Toolbar */}
+              <div style={{
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 background: 'var(--bg-panel)',
-                padding: '12px 20px',
-                borderRadius: 'var(--radius-lg)',
+                padding: '10px 16px',
+                borderRadius: 'var(--radius-md)',
                 border: '1px solid var(--border)',
-                marginBottom: '24px',
-                boxShadow: 'var(--shadow-sm)'
+                marginBottom: '18px',
+                boxShadow: 'var(--shadow-sm)',
+                flexWrap: 'wrap',
+                gap: '10px',
               }}>
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div className="segmented-group">
                   <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('billing')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--border)',
-                      background: 'transparent',
-                      color: 'var(--text-main)',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer'
-                    }}
+                    type="button"
+                    className={`segmented-btn tabular-nums ${parcelActiveTab === 'active' ? 'active' : ''}`}
+                    onClick={() => setParcelActiveTab('active')}
                   >
-                    <ShoppingBag size={16} />
-                    <span>Billing Dashboard</span>
+                    Active Parcels ({activeParcelsList.length})
                   </button>
-
                   <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('parcel')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--primary)',
-                      background: 'var(--primary)',
-                      color: '#ffffff',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer',
-                      boxShadow: '0 4px 10px rgba(184, 124, 20, 0.2)'
-                    }}
+                    type="button"
+                    className={`segmented-btn tabular-nums ${parcelActiveTab === 'completed' ? 'active' : ''}`}
+                    onClick={() => setParcelActiveTab('completed')}
                   >
-                    <Package size={16} />
-                    <span>Parcel Orders</span>
-                    {activeParcelsList.length > 0 && (
-                      <span style={{
-                        background: '#ffffff',
-                        color: 'var(--primary)',
-                        borderRadius: '10px',
-                        padding: '2px 6px',
-                        fontSize: '0.7rem',
-                        fontWeight: 'bold',
-                        minWidth: '18px',
-                        textAlign: 'center',
-                        lineHeight: '1',
-                        marginLeft: '4px'
-                      }}>
-                        {activeParcelsList.length}
-                      </span>
-                    )}
-                  </button>
-
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => handleTabSwitchProtected('ongoing')}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '8px 16px',
-                      borderRadius: 'var(--radius-md)',
-                      border: '1px solid var(--border)',
-                      background: 'transparent',
-                      color: 'var(--text-main)',
-                      fontWeight: '600',
-                      fontSize: '0.875rem',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <Layers size={16} />
-                    <span>Completed Orders</span>
+                    Completed Parcels ({completedParcelsList.length})
                   </button>
                 </div>
 
@@ -6413,7 +6219,6 @@ export default function AdminPanel({ onLogout }) {
                     <button
                       className="btn btn-secondary btn-sm"
                       onClick={() => selectAllInList(activeParcelsList)}
-                      style={{ fontSize: '0.8rem', fontWeight: '600' }}
                     >
                       {allActiveParcelsSelected ? 'Deselect All' : `Select All (${activeParcelsList.length})`}
                     </button>
@@ -6421,20 +6226,18 @@ export default function AdminPanel({ onLogout }) {
 
                   {parcelActiveTab === 'active' && selectedInActiveParcels.length > 0 && (
                     <>
-                      <span style={{ fontSize: '0.85rem', fontWeight: '700', color: 'var(--danger)', background: 'var(--danger-light)', padding: '4px 10px', borderRadius: '12px' }}>
+                      <span className="badge badge-red tabular-nums">
                         {selectedInActiveParcels.length} Selected
                       </span>
                       <button
-                        className="btn btn-sm"
+                        className="btn btn-danger btn-sm"
                         onClick={() => promptBulkCancelForList(activeParcelsList)}
-                        style={{ background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px' }}
                       >
                         <Trash2 size={14} /> Cancel Selected ({selectedInActiveParcels.length})
                       </button>
                       <button
                         className="btn btn-secondary btn-sm"
                         onClick={clearOrderSelection}
-                        style={{ fontSize: '0.8rem' }}
                       >
                         Clear
                       </button>
@@ -6456,28 +6259,11 @@ export default function AdminPanel({ onLogout }) {
                         setOriginalOrderItems([]);
                         setPosSearch('');
                       }}
-                      style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                     >
-                      <Plus size={16} /> + New Parcel
+                      <Plus size={15} /> New Parcel
                     </button>
                   )}
                 </div>
-              </div>
-
-              {/* Sub-selector row for active/completed parcels */}
-              <div style={{ display: 'flex', gap: '8px', marginBottom: '20px' }}>
-                <button
-                  className={`btn ${parcelActiveTab === 'active' ? 'btn-primary' : 'btn-secondary'} btn-sm`}
-                  onClick={() => setParcelActiveTab('active')}
-                >
-                  Active Parcels ({activeParcelsList.length})
-                </button>
-                <button
-                  className={`btn ${parcelActiveTab === 'completed' ? 'btn-primary' : 'btn-secondary'} btn-sm`}
-                  onClick={() => setParcelActiveTab('completed')}
-                >
-                  Completed Parcels ({completedParcelsList.length})
-                </button>
               </div>
 
               {parcelActiveTab === 'active' ? (
@@ -6523,19 +6309,20 @@ export default function AdminPanel({ onLogout }) {
                               setPosSearch('');
                             }}
                             style={{
-                              background: '#fef08a',
-                              border: isSelected ? '2px solid var(--danger)' : '1px solid #eab308',
+                              background: '#ffffff',
+                              border: isSelected ? '2px solid var(--danger)' : '1px solid var(--border)',
+                              borderLeft: isSelected ? undefined : '4px solid var(--accent)',
                               borderRadius: 'var(--radius-md)',
-                              padding: '16px',
+                              padding: '12px',
                               textAlign: 'center',
                               cursor: 'pointer',
                               position: 'relative',
                               display: 'flex',
                               flexDirection: 'column',
                               justifyContent: 'space-between',
-                              height: '125px',
-                              boxShadow: isSelected ? '0 0 0 3px rgba(190, 18, 60, 0.25)' : '0 4px 14px rgba(234, 179, 8, 0.15)',
-                              transition: 'all 0.2s ease'
+                              minHeight: '124px',
+                              boxShadow: isSelected ? '0 0 0 3px rgba(220, 38, 38, 0.16)' : 'var(--shadow-sm)',
+                              transition: 'border-color 0.15s ease'
                             }}
                           >
                             <div
@@ -6566,16 +6353,16 @@ export default function AdminPanel({ onLogout }) {
                               />
                             </div>
 
-                            <div style={{ fontWeight: '800', fontSize: '1.15rem', color: '#1f2937' }}>
+                            <div className="tabular-nums" style={{ fontWeight: '700', fontSize: '1.05rem', color: 'var(--text-main)' }}>
                               Parcel #{order.token_number}
                             </div>
 
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
-                              <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1.05rem' }}>
+                            <div className="tabular-nums" style={{ display: 'flex', flexDirection: 'column', gap: '2px', marginTop: '4px' }}>
+                              <span style={{ fontWeight: '800', color: 'var(--accent)', fontSize: '1rem' }}>
                                 ₹{order.total_amount}
                               </span>
-                              <span style={{ fontSize: '0.75rem', color: '#4b5563', fontWeight: '600' }}>
-                                🕒 {getElapsedMinutes(order.created_at)}
+                              <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)', fontWeight: '600', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+                                <Clock size={10} /> {getElapsedMinutes(order.created_at)}
                               </span>
                             </div>
 
@@ -6745,58 +6532,59 @@ export default function AdminPanel({ onLogout }) {
                 </div>
               </div>
 
-              {/* Department Filter Pills + Search */}
-              {departmentsList.length > 0 && (
-                <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginBottom: '8px' }}>
-                  {['All', ...departmentsList].map(dept => (
+              {/* Left Department Rail + Dish Tiles */}
+              <div className="pos-menu-split">
+                <div className="pos-dept-rail">
+                  {['All', 'Best Sellers', ...departmentsList].map(dept => (
                     <button
                       key={dept}
                       type="button"
-                      className={`btn btn-xs ${activeDepartmentFilter === dept ? 'btn-primary' : 'btn-secondary'}`}
+                      className={`pos-dept-rail-btn ${activeDepartmentFilter === dept ? 'active' : ''}`}
                       onClick={() => setActiveDepartmentFilter(dept)}
-                      style={{ fontSize: '0.74rem', padding: '4px 10px', borderRadius: '999px' }}
                     >
                       {dept}
                     </button>
                   ))}
                 </div>
-              )}
 
-              {/* Products list grid */}
-              <div className="products-scroll-grid">
-                {products.filter(p => (activeDepartmentFilter === 'All' || (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
-                  <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
-                    <div className="product-fast-card-header">
-                      <span className="product-fast-serial">#{p.serial_number}</span>
-                      <span className="product-fast-name">{p.name}</span>
-                    </div>
-                    <div className="product-partitions-container">
-                      <div
-                        className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
-                        onClick={() => {
-                          addToPOSCart(p, 'Full');
-                          triggerClickFeedback(p.id, 'Full');
-                        }}
-                        style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
-                      >
-                        {p.rate_half && <span className="partition-label">Full</span>}
-                        <span className="partition-price">₹{p.rate_full}</span>
+                <div className="products-scroll-grid">
+                  {products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                    <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
+                      <div className="product-fast-card-header">
+                        <span className="product-fast-serial">
+                          {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
+                          #{p.serial_number}
+                        </span>
+                        <span className="product-fast-name">{p.name}</span>
                       </div>
-                      {p.rate_half ? (
+                      <div className="product-partitions-container">
                         <div
-                          className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                          className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
                           onClick={() => {
-                            addToPOSCart(p, 'Half');
-                            triggerClickFeedback(p.id, 'Half');
+                            addToPOSCart(p, 'Full');
+                            triggerClickFeedback(p.id, 'Full');
                           }}
+                          style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
                         >
-                          <span className="partition-label">Half</span>
-                          <span className="partition-price">₹{p.rate_half}</span>
+                          {p.rate_half && <span className="partition-label">Full</span>}
+                          <span className="partition-price">₹{p.rate_full}</span>
                         </div>
-                      ) : null}
+                        {p.rate_half ? (
+                          <div
+                            className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
+                            onClick={() => {
+                              addToPOSCart(p, 'Half');
+                              triggerClickFeedback(p.id, 'Half');
+                            }}
+                          >
+                            <span className="partition-label">Half</span>
+                            <span className="partition-price">₹{p.rate_half}</span>
+                          </div>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -7337,9 +7125,31 @@ export default function AdminPanel({ onLogout }) {
 
         {/* -------------------- APP SETTINGS -------------------- */}
         {activeTab === 'settings' && (
-          <div>
-            <div className="settings-grid">
-              {/* Products Menu Manager CRUD + Bulk Excel Import/Export */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {/* Clean 5-Section Settings Navigator */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+              <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700 }}>Settings</h2>
+              <div className="segmented-group" style={{ flexWrap: 'wrap' }}>
+                {[
+                  { id: 'menu', label: 'Menu & Excel' },
+                  { id: 'tables', label: 'Tables & Halls' },
+                  { id: 'tax', label: 'GST, Fees & Depts' },
+                  { id: 'staff', label: 'Waiters & Security' },
+                  { id: 'branding', label: 'Receipt & Backups' },
+                ].map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className={`segmented-btn ${settingsSubTab === tab.id ? 'active' : ''}`}
+                    onClick={() => setSettingsSubTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {settingsSubTab === 'menu' && (
               <div className="settings-box">
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
                   <h3 style={{ margin: 0 }}>Products & Menu Manager</h3>
@@ -7557,8 +7367,9 @@ export default function AdminPanel({ onLogout }) {
                   ))}
                 </div>
               </div>
+            )}
 
-              {/* Tables & Sections Manager */}
+            {settingsSubTab === 'tables' && (
               <div className="settings-box" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
                 <div>
                   <h3>Dining Tables Configuration</h3>
@@ -7625,8 +7436,12 @@ export default function AdminPanel({ onLogout }) {
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
 
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
+            {settingsSubTab === 'staff' && (
+              <div className="settings-box" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                <div>
                   <h3>System Security</h3>
 
                   <div className="form-group" style={{ marginTop: '16px' }}>
@@ -7758,43 +7573,6 @@ export default function AdminPanel({ onLogout }) {
                   </div>
                 </div>
 
-                {/* Automatic Overnight Order Reset */}
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent)' }}>
-                    <RotateCcw size={18} />
-                    <span>Automatic Overnight Order Reset</span>
-                  </h3>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: '600', fontSize: '0.88rem' }}>
-                      <input
-                        type="checkbox"
-                        checked={autoResetOrders}
-                        onChange={async (e) => {
-                          const val = e.target.checked;
-                          setAutoResetOrders(val);
-                          try {
-                            await supabase.from('settings').update({ auto_reset_orders: val }).eq('id', 1);
-                            triggerNetworkAlert('success', `Auto-reset on day change ${val ? 'Enabled' : 'Disabled'}`);
-                          } catch (err) {
-                            console.error("Error updating auto-reset setting:", err);
-                          }
-                        }}
-                        style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: 'var(--accent)' }}
-                      />
-                      Auto-Reset Lingering Orders on Next Day
-                    </label>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => checkAndAutoResetPreviousDayOrders(true)}
-                      disabled={isAutoResetting}
-                    >
-                      {isAutoResetting ? 'Checking & Resetting...' : 'Reset Lingering Orders Now'}
-                    </button>
-                  </div>
-                </div>
-
-                {/* Restaurant Receipt Branding, Waiters Manager & Local PC Backups */}
                 <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
                   <h3>Waiters / Captains {isPlan2 ? '(Synced to Waiter PWA)' : '(Counter Bills)'}</h3>
                   <form onSubmit={handleAddWaiter} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 100px auto', gap: '8px', marginTop: '12px', alignItems: 'end' }}>
@@ -7840,9 +7618,48 @@ export default function AdminPanel({ onLogout }) {
                     ))}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {settingsSubTab === 'branding' && (
+              <div className="settings-box" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                <div>
+                  <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--accent)' }}>
+                    <RotateCcw size={18} />
+                    <span>Automatic Overnight Order Reset</span>
+                  </h3>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', justifyContent: 'space-between', marginTop: '12px' }}>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', fontWeight: '600', fontSize: '0.88rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={autoResetOrders}
+                        onChange={async (e) => {
+                          const val = e.target.checked;
+                          setAutoResetOrders(val);
+                          try {
+                            await supabase.from('settings').update({ auto_reset_orders: val }).eq('id', 1);
+                            triggerNetworkAlert('success', `Auto-reset on day change ${val ? 'Enabled' : 'Disabled'}`);
+                          } catch (err) {
+                            console.error("Error updating auto-reset setting:", err);
+                          }
+                        }}
+                        style={{ width: '18px', height: '18px', cursor: 'pointer', accentColor: 'var(--accent)' }}
+                      />
+                      Auto-Reset Lingering Orders on Next Day
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => checkAndAutoResetPreviousDayOrders(true)}
+                      disabled={isAutoResetting}
+                    >
+                      {isAutoResetting ? 'Checking & Resetting...' : 'Reset Lingering Orders Now'}
+                    </button>
+                  </div>
+                </div>
 
                 <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>Receipt Branding & Local Backups</h3>
+                  <h3>Receipt Branding &amp; Local Backups</h3>
                   <form onSubmit={handleSaveRestaurantProfile} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginTop: '12px' }}>
                     <input
                       type="text"
@@ -7888,10 +7705,12 @@ export default function AdminPanel({ onLogout }) {
                     </div>
                   </form>
                 </div>
+              </div>
+            )}
 
-                {/* GST Tax, Payment Gateway Fees & Departments */}
-                <div style={{ borderTop: '1px solid var(--border)', paddingTop: '24px' }}>
-                  <h3>GST Tax, Gateway Fees &amp; Menu Departments</h3>
+            {settingsSubTab === 'tax' && (
+              <div className="settings-box">
+                <h3>GST Tax, Gateway Fees &amp; Menu Departments</h3>
                   <form onSubmit={handleSaveTaxAndFees} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '0.88rem', cursor: 'pointer' }}>
@@ -7986,9 +7805,8 @@ export default function AdminPanel({ onLogout }) {
                       ))}
                     </div>
                   </div>
-                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
       </main>

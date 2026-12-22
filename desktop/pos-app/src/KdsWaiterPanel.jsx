@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   CheckCircle2,
   ChefHat,
@@ -6,6 +7,8 @@ import {
   Copy,
   ExternalLink,
   Flame,
+  Maximize2,
+  Minimize2,
   Printer,
   RefreshCw,
   Smartphone,
@@ -36,10 +39,48 @@ export default function KdsWaiterPanel({
 }) {
   const [kdsFilter, setKdsFilter] = useState('active');
   const [copiedUrl, setCopiedUrl] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState('');
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const serverBase = (posContext?.serverUrl || 'https://resto.dominal.in').replace(/\/+$/, '');
   const restaurantCode = posContext?.restaurantCode || 'REST-DEMO';
   const waiterUrl = `${serverBase}/waiter?code=${encodeURIComponent(restaurantCode)}`;
+
+  useEffect(() => {
+    let cancelled = false;
+    QRCode.toDataURL(waiterUrl, {
+      margin: 1,
+      width: 112,
+      color: { dark: '#0f172a', light: '#ffffff' },
+    })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [waiterUrl]);
+
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleFullscreen = async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen?.();
+      } else {
+        await document.exitFullscreen?.();
+      }
+    } catch {
+      // Ignored if fullscreen disallowed
+    }
+  };
 
   const copyWaiterLink = async () => {
     try {
@@ -86,8 +127,9 @@ export default function KdsWaiterPanel({
           borderRadius: 'var(--radius-md)',
           padding: '16px 18px',
           display: 'grid',
-          gridTemplateColumns: '1.4fr 1fr',
+          gridTemplateColumns: '1.45fr 1fr',
           gap: '18px',
+          alignItems: 'center',
         }}
       >
         <div>
@@ -116,40 +158,61 @@ export default function KdsWaiterPanel({
               Waiter mobile sync requires <strong>Plan 2 (POS + Waiter + KDS)</strong> in Dominal SaaS Admin. Counter KOT display below continues to operate locally.
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)' }}>
-                Waiter PWA URL · Restaurant Code <span style={{ color: 'var(--text-main)' }}>{restaurantCode}</span>
-              </div>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                <input
-                  type="text"
-                  readOnly
-                  className="input-field"
-                  value={waiterUrl}
-                  style={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: '0.78rem', padding: '7px 10px' }}
-                />
-                <button type="button" className="btn btn-secondary btn-sm" onClick={copyWaiterLink}>
-                  {copiedUrl ? <Check size={14} color="#0f766e" /> : <Copy size={14} />}
-                  {copiedUrl ? 'Copied' : 'Copy'}
-                </button>
-                <a
-                  href={waiterUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn btn-primary btn-sm"
-                  style={{ textDecoration: 'none' }}
+            <div style={{ display: 'flex', gap: '14px', alignItems: 'center' }}>
+              {qrDataUrl && (
+                <div
+                  style={{
+                    background: '#ffffff',
+                    border: '1px solid var(--border)',
+                    borderRadius: 'var(--radius-sm)',
+                    padding: '6px',
+                    flexShrink: 0,
+                    textAlign: 'center',
+                  }}
                 >
-                  <ExternalLink size={14} /> Open App
-                </a>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={onSyncWaiterCatalog}>
-                  <RefreshCw size={14} /> Sync Menu
-                </button>
-              </div>
-              <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
-                Relay status:{' '}
-                <strong style={{ color: onlineStatus ? '#0f766e' : '#d97706' }}>
-                  {onlineStatus ? 'Connected' : 'Offline'}
-                </strong>
+                  <img
+                    src={qrDataUrl}
+                    alt="Scan to open Waiter App"
+                    style={{ width: '88px', height: '88px', display: 'block' }}
+                  />
+                  <div style={{ fontSize: '0.65rem', fontWeight: 600, color: 'var(--text-muted)', marginTop: '3px' }}>
+                    Scan on Waiter Phone
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-muted)' }}>
+                  Waiter PWA URL · Code <span style={{ color: 'var(--text-main)' }}>{restaurantCode}</span> ·{' '}
+                  <strong style={{ color: onlineStatus ? '#0f766e' : '#d97706' }}>
+                    {onlineStatus ? 'Connected' : 'Offline'}
+                  </strong>
+                </div>
+                <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    readOnly
+                    className="input-field"
+                    value={waiterUrl}
+                    style={{ flex: 1, minWidth: '160px', fontFamily: 'var(--font-mono)', fontSize: '0.76rem', padding: '7px 10px' }}
+                  />
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={copyWaiterLink}>
+                    {copiedUrl ? <Check size={14} color="#0f766e" /> : <Copy size={14} />}
+                    {copiedUrl ? 'Copied' : 'Copy'}
+                  </button>
+                  <a
+                    href={waiterUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-primary btn-sm"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <ExternalLink size={14} /> Open App
+                  </a>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={onSyncWaiterCatalog}>
+                    <RefreshCw size={14} /> Sync Menu
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -166,6 +229,7 @@ export default function KdsWaiterPanel({
             flexDirection: 'column',
             justifyContent: 'space-between',
             gap: '8px',
+            height: '100%',
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -181,7 +245,7 @@ export default function KdsWaiterPanel({
               No waiters configured. Add captain logins and PINs under App Settings.
             </div>
           ) : (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '72px', overflowY: 'auto' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '78px', overflowY: 'auto' }}>
               {waiterList.map((w) => (
                 <span
                   key={w.id}
@@ -204,7 +268,7 @@ export default function KdsWaiterPanel({
         </div>
       </div>
 
-      {/* Segmented Queue Tabs */}
+      {/* Segmented Queue Tabs + Fullscreen Kitchen Toggle */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
         <div className="segmented-group">
           {[
@@ -224,6 +288,11 @@ export default function KdsWaiterPanel({
             </button>
           ))}
         </div>
+
+        <button type="button" className="btn btn-secondary btn-sm" onClick={toggleFullscreen}>
+          {isFullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen KDS'}
+        </button>
       </div>
 
       {/* Live KDS Tickets Grid */}
