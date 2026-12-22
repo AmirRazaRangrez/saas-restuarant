@@ -261,6 +261,7 @@ export default function AdminPanel({ onLogout }) {
   const [isDishModalOpen, setIsDishModalOpen] = useState(false);
   const [showModalQuickDept, setShowModalQuickDept] = useState(false);
   const [modalQuickDeptInput, setModalQuickDeptInput] = useState('');
+  const [categoryDeleteModal, setCategoryDeleteModal] = useState(null); // { name, count, step: 1 | 2 }
   const [portionPickerState, setPortionPickerState] = useState(null); // { product, mode: 'pos' | 'ongoing' }
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
@@ -4332,6 +4333,12 @@ export default function AdminPanel({ onLogout }) {
     return clean;
   };
 
+  const requestDeleteCategory = (dept) => {
+    if (!dept || dept === 'General') return;
+    const count = products.filter(p => (p.department || 'General') === dept).length;
+    setCategoryDeleteModal({ name: dept, count, step: 1 });
+  };
+
   const removeDepartment = async (d) => {
     if (d === 'General') return;
     const updated = departmentsList.filter(item => item !== d);
@@ -4344,6 +4351,8 @@ export default function AdminPanel({ onLogout }) {
     }
     if (menuMgrCategory === d) setMenuMgrCategory('All');
     saveSettings('departments', updated);
+    setCategoryDeleteModal(null);
+    triggerNetworkAlert('success', `Category "${d}" deleted${affected.length > 0 ? ` (${affected.length} dish moved to General)` : ''}.`);
   };
 
   const saveExpense = async (e) => {
@@ -7537,14 +7546,15 @@ export default function AdminPanel({ onLogout }) {
                               {dept !== 'General' && (
                                 <button
                                   type="button"
-                                  title={`Remove ${dept}`}
+                                  className="menu-cat-delete-btn"
+                                  title={`Delete category ${dept}`}
+                                  aria-label={`Delete category ${dept}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    removeDepartment(dept);
+                                    requestDeleteCategory(dept);
                                   }}
-                                  style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', padding: '0 3px', fontSize: '0.72rem' }}
                                 >
-                                  ✕
+                                  <Trash2 size={13} />
                                 </button>
                               )}
                             </div>
@@ -9658,6 +9668,94 @@ export default function AdminPanel({ onLogout }) {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- DELETE CATEGORY POP-UP & CONFIRMATION POP-UP -------------------- */}
+      {categoryDeleteModal && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1250 }}
+          onClick={() => setCategoryDeleteModal(null)}
+        >
+          <div className="modal-content" style={{ maxWidth: '410px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            {categoryDeleteModal.step === 1 ? (
+              <>
+                <div className="modal-header" style={{ marginBottom: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#fee2e2', color: '#dc2626', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <Trash2 size={17} />
+                    </span>
+                    <h3 className="modal-title" style={{ margin: 0, fontSize: '1.05rem' }}>
+                      Delete Category
+                    </h3>
+                  </div>
+                  <button type="button" className="modal-close" onClick={() => setCategoryDeleteModal(null)}>✕</button>
+                </div>
+
+                <div style={{ fontSize: '0.9rem', color: 'var(--text-main)', lineHeight: 1.5 }}>
+                  Selected category: <strong>&ldquo;{categoryDeleteModal.name}&rdquo;</strong>
+                </div>
+                <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  {categoryDeleteModal.count > 0
+                    ? `${categoryDeleteModal.count} dish(es) inside this category will be moved safely to "General" (no dishes will be deleted).`
+                    : 'This empty category will be permanently removed from Menu & Billing.'}
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '18px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setCategoryDeleteModal(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => setCategoryDeleteModal(prev => (prev ? { ...prev, step: 2 } : null))}
+                  >
+                    <Trash2 size={14} /> Delete Category
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="modal-header" style={{ marginBottom: '10px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#fef2f2', color: '#b91c1c', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #fecaca' }}>
+                      <AlertTriangle size={18} />
+                    </span>
+                    <h3 className="modal-title" style={{ margin: 0, fontSize: '1.05rem', color: '#b91c1c' }}>
+                      Final Confirmation
+                    </h3>
+                  </div>
+                  <button type="button" className="modal-close" onClick={() => setCategoryDeleteModal(null)}>✕</button>
+                </div>
+
+                <p style={{ margin: '6px 0 0 0', fontSize: '0.88rem', color: 'var(--text-main)', lineHeight: 1.5 }}>
+                  Are you sure you want to permanently remove the <strong>&ldquo;{categoryDeleteModal.name}&rdquo;</strong> category?
+                </p>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '20px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setCategoryDeleteModal(null)}
+                  >
+                    No, Keep Category
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={() => removeDepartment(categoryDeleteModal.name)}
+                  >
+                    Yes, Confirm Delete
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

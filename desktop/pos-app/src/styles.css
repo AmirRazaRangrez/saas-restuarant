@@ -2211,6 +2211,26 @@ h6 {
   color: var(--primary);
 }
 
+.menu-cat-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.menu-cat-delete-btn:hover {
+  background: #fee2e2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
 .menu-dishes-pane {
   display: flex;
   flex-direction: column;
