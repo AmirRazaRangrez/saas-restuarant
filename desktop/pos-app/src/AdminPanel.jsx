@@ -3,7 +3,7 @@ import { supabase } from './supabaseClient';
 import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
-import { switchPosCartVariant, switchOngoingVariant } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import KdsWaiterPanel from './KdsWaiterPanel';
@@ -363,7 +363,6 @@ export default function AdminPanel({ onLogout }) {
 
   // Custom visual table layout states
   const [tableSections, setTableSections] = useState([]);
-  const [showLayoutManager, setShowLayoutManager] = useState(false);
   const [editingSectionName, setEditingSectionName] = useState(null);
   const [renameSectionInput, setRenameSectionInput] = useState('');
   const [addingTableSection, setAddingTableSection] = useState(null);
@@ -371,6 +370,8 @@ export default function AdminPanel({ onLogout }) {
   const [editingTableObj, setEditingTableObj] = useState(null);
   const [isAddingSectionInline, setIsAddingSectionInline] = useState(false);
   const [newSectionNameInput, setNewSectionNameInput] = useState('');
+  const [transferDishModal, setTransferDishModal] = useState(null); // { sourceOrderId, qtyByIdx, destKey }
+  const [isTransferringDish, setIsTransferringDish] = useState(false);
   const [activeOrderTable, setActiveOrderTable] = useState(null);
   const [activeOrderSection, setActiveOrderSection] = useState('');
   const [eyePreviewOrder, setEyePreviewOrder] = useState(null);
@@ -1632,6 +1633,167 @@ export default function AdminPanel({ onLogout }) {
       triggerNetworkAlert('error', `Failed to move table: ${err.message}`);
     } finally {
       setIsExecutingAdminMove(false);
+    }
+  };
+
+  const getRunningDiningOrders = () =>
+    ongoingOrders.filter(
+      o => o.status === 'accepted' && o.table_number !== 'Parcel' && Array.isArray(o.order_items) && o.order_items.length > 0
+    );
+
+  const getTransferDestOptions = (sourceOrder) => {
+    if (!sourceOrder) return [];
+    const map = getTableSectionMap();
+    const list = [];
+    getSectionsList().forEach(secName => {
+      tables
+        .filter(t => map[t] === secName)
+        .forEach(tName => {
+          const existing = getOngoingOrderForTable(tName, secName);
+          if (existing?.id === sourceOrder.id) return;
+          if (tName === sourceOrder.table_number && secName === sourceOrder.section) return;
+          list.push({
+            key: `${secName}::${tName}`,
+            section: secName,
+            table: tName,
+            existingOrder: existing || null,
+          });
+        });
+    });
+    return list;
+  };
+
+  const openTransferDishModal = () => {
+    const running = getRunningDiningOrders();
+    if (running.length === 0) {
+      triggerNetworkAlert('error', 'No running table orders found to transfer dishes from.');
+      return;
+    }
+    const firstSource = running[0];
+    const destOpts = getTransferDestOptions(firstSource);
+    if (destOpts.length === 0) {
+      triggerNetworkAlert('error', 'Add at least two dining tables in Settings -> Tables & Halls to transfer dishes.');
+      return;
+    }
+    setTransferDishModal({
+      sourceOrderId: firstSource.id,
+      qtyByIdx: {},
+      destKey: destOpts[0].key,
+    });
+  };
+
+  const executeDishTransfer = async (overrideDestKey) => {
+    if (!transferDishModal) return;
+    const running = getRunningDiningOrders();
+    const sourceOrder = running.find(o => o.id === transferDishModal.sourceOrderId);
+    if (!sourceOrder) {
+      triggerNetworkAlert('error', 'Selected source table order is no longer active.');
+      setTransferDishModal(null);
+      return;
+    }
+
+    const [destSection, destTable] = String(overrideDestKey || transferDishModal.destKey || '').split('::');
+    if (!destSection || !destTable) {
+      triggerNetworkAlert('error', 'Please select a destination table.');
+      return;
+    }
+
+    const destOrder = getOngoingOrderForTable(destTable, destSection);
+    const {
+      movedItems,
+      remainingSourceItems,
+      mergedDestItems,
+      movedSubtotal,
+      remainingSourceTotal,
+      newDestTotal,
+    } = transferDishesBetweenOrders({
+      sourceItems: sourceOrder.order_items || [],
+      transferQtyMap: transferDishModal.qtyByIdx || {},
+      destItems: destOrder?.order_items || [],
+    });
+
+    if (movedItems.length === 0) {
+      triggerNetworkAlert('error', 'Select at least 1 dish quantity to transfer.');
+      return;
+    }
+
+    setIsTransferringDish(true);
+    try {
+      const today = getLocalDateString();
+
+      // 1. Update or clear Source Table order
+      if (remainingSourceItems.length === 0) {
+        const { error: delOrdErr } = await supabase.from('orders').delete().eq('id', sourceOrder.id);
+        if (delOrdErr) throw delOrdErr;
+      } else {
+        const { error: delSrcItemsErr } = await supabase.from('order_items').delete().eq('order_id', sourceOrder.id);
+        if (delSrcItemsErr) throw delSrcItemsErr;
+
+        const { error: insSrcErr } = await supabase.from('order_items').insert(
+          remainingSourceItems.map(i => ({ ...i, order_id: sourceOrder.id }))
+        );
+        if (insSrcErr) throw insSrcErr;
+
+        const { error: updSrcErr } = await supabase
+          .from('orders')
+          .update({ subtotal: remainingSourceTotal, total_amount: remainingSourceTotal })
+          .eq('id', sourceOrder.id);
+        if (updSrcErr) throw updSrcErr;
+      }
+
+      // 2. Merge into existing Destination Table order or create a new running order
+      if (destOrder) {
+        const { error: delDestItemsErr } = await supabase.from('order_items').delete().eq('order_id', destOrder.id);
+        if (delDestItemsErr) throw delDestItemsErr;
+
+        const { error: insDestErr } = await supabase.from('order_items').insert(
+          mergedDestItems.map(i => ({ ...i, order_id: destOrder.id }))
+        );
+        if (insDestErr) throw insDestErr;
+
+        const { error: updDestErr } = await supabase
+          .from('orders')
+          .update({ subtotal: newDestTotal, total_amount: newDestTotal })
+          .eq('id', destOrder.id);
+        if (updDestErr) throw updDestErr;
+      } else {
+        const nextToken = await getNextTokenNumber(today);
+        const { data: newDestOrder, error: newOrderErr } = await supabase
+          .from('orders')
+          .insert({
+            token_number: nextToken,
+            waiter_id: sourceOrder.waiter_id || null,
+            waiter_name: sourceOrder.waiter_name || 'Self Service',
+            table_number: destTable,
+            section: destSection,
+            payment_method: sourceOrder.payment_method || 'Cash',
+            subtotal: newDestTotal,
+            total_amount: newDestTotal,
+            status: 'accepted',
+            order_date: today,
+          })
+          .select()
+          .single();
+        if (newOrderErr) throw newOrderErr;
+
+        const { error: newItemsErr } = await supabase.from('order_items').insert(
+          mergedDestItems.map(i => ({ ...i, order_id: newDestOrder.id }))
+        );
+        if (newItemsErr) throw newItemsErr;
+      }
+
+      await fetchOngoingOrders();
+      fetchRevenueData();
+      setTransferDishModal(null);
+      triggerNetworkAlert(
+        'success',
+        `Transferred ${movedItems.reduce((s, i) => s + i.quantity, 0)} dish(es) (₹${movedSubtotal}) from Table ${sourceOrder.table_number} to Table ${destTable}.`
+      );
+    } catch (err) {
+      console.error('Dish transfer error:', err);
+      triggerNetworkAlert('error', 'Failed to transfer dish: ' + (err.message || 'Unknown error'));
+    } finally {
+      setIsTransferringDish(false);
     }
   };
 
@@ -5459,11 +5621,13 @@ export default function AdminPanel({ onLogout }) {
                 </button>
 
                 <button
+                  type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => setShowLayoutManager(true)}
+                  onClick={openTransferDishModal}
                   style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+                  title="Shift specific dishes and quantities from one running table to another"
                 >
-                  <SettingsIcon size={16} /> Manage Layout
+                  <ArrowLeftRight size={16} /> Transfer Dish
                 </button>
               </div>
             </div>
@@ -5578,7 +5742,7 @@ export default function AdminPanel({ onLogout }) {
                   </h3>
                   {secTables.length === 0 ? (
                     <div style={{ color: 'var(--text-muted)', fontSize: '0.9rem', fontStyle: 'italic', paddingLeft: '10px' }}>
-                      No tables in this section. Click "Manage Layout" to add tables.
+                      No tables in this section. Go to App Settings -&gt; Tables &amp; Halls to add tables.
                     </div>
                   ) : (
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
@@ -7685,54 +7849,387 @@ export default function AdminPanel({ onLogout }) {
             )}
 
             {settingsSubTab === 'tables' && (
-              <div className="settings-box" style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-                <div>
-                  <h3>Dining Tables Configuration</h3>
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="e.g. 1C or 5"
-                      value={newTableInput}
-                      onChange={e => setNewTableInput(e.target.value)}
-                    />
-                    <button className="btn btn-primary" onClick={addTable}>Add Table</button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                <div style={{
+                  background: 'var(--bg-panel)',
+                  borderRadius: '14px',
+                  border: '1px solid var(--border)',
+                  boxShadow: 'var(--shadow-sm)',
+                  overflow: 'hidden'
+                }}>
+                  {/* Visual Layout Manager Header (Pic 1 inside Settings -> Tables & Halls) */}
+                  <div style={{
+                    padding: '16px 22px',
+                    borderBottom: '1px solid var(--border)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '12px',
+                    background: '#ffffff'
+                  }}>
+                    <div>
+                      <h3 style={{ fontSize: '1.15rem', fontWeight: '700', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
+                        <Layers size={20} style={{ color: 'var(--primary)' }} />
+                        Restaurant Layout &amp; Table Manager
+                      </h3>
+                      <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', margin: '3px 0 0 0' }}>
+                        Manage all floors, dining sections, and tables in one visual canvas.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        setIsAddingSectionInline(true);
+                        setNewSectionNameInput('');
+                      }}
+                      style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontWeight: '600' }}
+                    >
+                      <Plus size={16} /> Add New Section
+                    </button>
                   </div>
-                  <div className="settings-list-tags">
-                    {tables.map(t => (
-                      <span key={t} className="settings-tag">
-                        Table {t}
-                        <button className="settings-tag-remove" onClick={() => removeTable(t)}>✕</button>
-                      </span>
-                    ))}
+
+                  <div style={{ padding: '20px', display: 'flex', flexDirection: 'column', gap: '20px', background: 'var(--bg-app)' }}>
+                    {isAddingSectionInline && (
+                      <div style={{
+                        background: 'var(--bg-panel)',
+                        border: '2px dashed var(--primary)',
+                        borderRadius: '12px',
+                        padding: '14px 18px',
+                        display: 'flex',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: '10px',
+                        boxShadow: 'var(--shadow-sm)'
+                      }}>
+                        <span style={{ fontWeight: '700', fontSize: '0.88rem', color: 'var(--primary)' }}>New Section Name:</span>
+                        <input
+                          type="text"
+                          className="input-field"
+                          placeholder="e.g. Rooftop, Family Hall, Garden Area"
+                          value={newSectionNameInput}
+                          onChange={e => setNewSectionNameInput(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter') handleAddNewSection();
+                            if (e.key === 'Escape') setIsAddingSectionInline(false);
+                          }}
+                          autoFocus
+                          style={{ maxWidth: '300px', padding: '7px 12px' }}
+                        />
+                        <button type="button" className="btn btn-primary btn-sm" onClick={() => handleAddNewSection()}>
+                          Save Section
+                        </button>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setIsAddingSectionInline(false)}>
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    {getSectionsList().map(secName => {
+                      const map = getTableSectionMap();
+                      const secTables = tables.filter(t => map[t] === secName);
+                      const isEditingThisSec = editingSectionName === secName;
+
+                      return (
+                        <div
+                          key={secName}
+                          style={{
+                            background: 'var(--bg-panel)',
+                            border: '1px solid var(--border)',
+                            borderRadius: '14px',
+                            padding: '18px',
+                            boxShadow: 'var(--shadow-sm)',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '14px'
+                          }}
+                        >
+                          <div style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            gap: '10px',
+                            borderBottom: '1px solid var(--border)',
+                            paddingBottom: '12px'
+                          }}>
+                            {isEditingThisSec ? (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                <input
+                                  type="text"
+                                  className="input-field"
+                                  value={renameSectionInput}
+                                  onChange={e => setRenameSectionInput(e.target.value)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') handleSaveRenameSection(secName, renameSectionInput);
+                                    if (e.key === 'Escape') setEditingSectionName(null);
+                                  }}
+                                  autoFocus
+                                  style={{ padding: '6px 12px', fontSize: '0.96rem', fontWeight: '700' }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => handleSaveRenameSection(secName, renameSectionInput)}
+                                >
+                                  <Check size={14} /> Save
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => setEditingSectionName(null)}
+                                >
+                                  <X size={14} />
+                                </button>
+                              </div>
+                            ) : (
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                                <h4 style={{
+                                  fontSize: '1.05rem',
+                                  fontWeight: '700',
+                                  color: 'var(--accent)',
+                                  letterSpacing: '0.5px',
+                                  textTransform: 'uppercase',
+                                  margin: 0
+                                }}>
+                                  {secName}
+                                </h4>
+                                <span style={{
+                                  fontSize: '0.76rem',
+                                  fontWeight: '600',
+                                  background: 'var(--primary-light)',
+                                  color: 'var(--primary)',
+                                  padding: '2px 10px',
+                                  borderRadius: '12px'
+                                }}>
+                                  {secTables.length} {secTables.length === 1 ? 'Table' : 'Tables'}
+                                </span>
+                              </div>
+                            )}
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              {!isEditingThisSec && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setEditingSectionName(secName);
+                                    setRenameSectionInput(secName);
+                                  }}
+                                  style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem' }}
+                                >
+                                  <Edit2 size={13} /> Rename
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  setAddingTableSection(secName);
+                                  setNewTableNameInput('');
+                                }}
+                                style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 12px', fontSize: '0.8rem', background: 'var(--primary-light)', color: 'var(--primary)', borderColor: 'var(--primary)' }}
+                              >
+                                <Plus size={14} /> Add Table
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => handleDeleteSection(secName)}
+                                style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem', color: 'var(--danger)', borderColor: 'rgba(239, 68, 68, 0.25)' }}
+                              >
+                                <Trash2 size={13} /> Delete Section
+                              </button>
+                            </div>
+                          </div>
+
+                          <div style={{
+                            display: 'grid',
+                            gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))',
+                            gap: '12px',
+                            alignItems: 'stretch'
+                          }}>
+                            {secTables.map(tName => (
+                              <div
+                                key={tName}
+                                style={{
+                                  background: 'var(--bg-card)',
+                                  border: '1.5px solid var(--border)',
+                                  borderRadius: '10px',
+                                  padding: '12px 10px',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  minHeight: '100px',
+                                  boxShadow: 'var(--shadow-sm)'
+                                }}
+                              >
+                                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                                  Table
+                                </span>
+                                <span style={{ fontSize: '1.3rem', fontWeight: '800', color: 'var(--text-main)', margin: '4px 0' }}>
+                                  {tName}
+                                </span>
+
+                                <div style={{ display: 'flex', gap: '6px', width: '100%', marginTop: '6px' }}>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTableObj({ oldName: tName, newName: tName, secName })}
+                                    style={{
+                                      flex: 1,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: '3px',
+                                      background: 'var(--bg-input)',
+                                      border: '1px solid var(--border)',
+                                      borderRadius: '6px',
+                                      padding: '4px 0',
+                                      cursor: 'pointer',
+                                      fontSize: '0.72rem',
+                                      color: 'var(--text-main)',
+                                      fontWeight: '600'
+                                    }}
+                                  >
+                                    <Edit2 size={11} /> Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteTableDirect(tName)}
+                                    style={{
+                                      flex: 1,
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      gap: '3px',
+                                      background: '#fee2e2',
+                                      border: '1px solid #fecaca',
+                                      borderRadius: '6px',
+                                      padding: '4px 0',
+                                      cursor: 'pointer',
+                                      fontSize: '0.72rem',
+                                      color: '#b91c1c',
+                                      fontWeight: '600'
+                                    }}
+                                  >
+                                    <Trash2 size={11} /> Delete
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+
+                            {addingTableSection === secName ? (
+                              <div
+                                style={{
+                                  background: 'var(--bg-panel)',
+                                  border: '2px solid var(--primary)',
+                                  borderRadius: '10px',
+                                  padding: '10px',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '8px',
+                                  justifyContent: 'center',
+                                  minHeight: '100px'
+                                }}
+                              >
+                                <input
+                                  type="text"
+                                  className="input-field"
+                                  placeholder="e.g. 7, T7"
+                                  value={newTableNameInput}
+                                  onChange={e => setNewTableNameInput(e.target.value)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') handleAddTableDirect(secName, newTableNameInput);
+                                    if (e.key === 'Escape') setAddingTableSection(null);
+                                  }}
+                                  autoFocus
+                                  style={{ padding: '6px 8px', fontSize: '0.85rem', textAlign: 'center', fontWeight: '700' }}
+                                />
+                                <div style={{ display: 'flex', gap: '4px' }}>
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary btn-sm"
+                                    onClick={() => handleAddTableDirect(secName, newTableNameInput)}
+                                    style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
+                                  >
+                                    Add
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={() => setAddingTableSection(null)}
+                                    style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div
+                                onClick={() => {
+                                  setAddingTableSection(secName);
+                                  setNewTableNameInput('');
+                                }}
+                                style={{
+                                  border: '2px dashed #cbd5e1',
+                                  borderRadius: '10px',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '4px',
+                                  minHeight: '100px',
+                                  cursor: 'pointer',
+                                  color: 'var(--text-muted)',
+                                  background: '#ffffff'
+                                }}
+                                title={`Add table to ${secName}`}
+                              >
+                                <Plus size={20} />
+                                <span style={{ fontSize: '0.8rem', fontWeight: '600' }}>+ Add Table</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {!isAddingSectionInline && (
+                      <div
+                        onClick={() => {
+                          setIsAddingSectionInline(true);
+                          setNewSectionNameInput('');
+                        }}
+                        style={{
+                          border: '2px dashed var(--primary)',
+                          borderRadius: '14px',
+                          padding: '20px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '8px',
+                          cursor: 'pointer',
+                          color: 'var(--primary)',
+                          background: 'var(--primary-light)',
+                          fontWeight: '700',
+                          fontSize: '0.96rem',
+                          boxShadow: 'var(--shadow-sm)'
+                        }}
+                      >
+                        <Plus size={20} />
+                        <span>Add Another Floor / Dining Section</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div>
-                  <h3>Restaurant Sections</h3>
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
-                    <input
-                      type="text"
-                      className="input-field"
-                      placeholder="e.g. AC"
-                      value={newSectionInput}
-                      onChange={e => setNewSectionInput(e.target.value)}
-                    />
-                    <button className="btn btn-primary" onClick={addSection}>Add Section</button>
-                  </div>
-                  <div className="settings-list-tags">
-                    {sections.map(s => (
-                      <span key={s} className="settings-tag">
-                        {s}
-                        <button className="settings-tag-remove" onClick={() => removeSection(s)}>✕</button>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <h3>Grocery Groups / Categories</h3>
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
+                {/* Compact Grocery Groups card */}
+                <div className="settings-box">
+                  <h3 style={{ margin: '0 0 12px 0' }}>Grocery Groups / Categories</h3>
+                  <div style={{ display: 'flex', gap: '10px' }}>
                     <input
                       type="text"
                       className="input-field"
@@ -7740,13 +8237,13 @@ export default function AdminPanel({ onLogout }) {
                       value={newGroceryGroupInput}
                       onChange={e => setNewGroceryGroupInput(e.target.value)}
                     />
-                    <button className="btn btn-primary" onClick={addGroceryGroup}>Add Group</button>
+                    <button type="button" className="btn btn-primary" onClick={addGroceryGroup}>Add Group</button>
                   </div>
                   <div className="settings-list-tags">
                     {groceryGroups.map(g => (
                       <span key={g} className="settings-tag">
                         {g}
-                        <button className="settings-tag-remove" onClick={() => removeGroceryGroup(g)}>✕</button>
+                        <button type="button" className="settings-tag-remove" onClick={() => removeGroceryGroup(g)}>✕</button>
                       </span>
                     ))}
                   </div>
@@ -8488,493 +8985,303 @@ export default function AdminPanel({ onLogout }) {
         </div>
       )}
 
-      {/* -------------------- FULL PAGE RESTAURANT LAYOUT MANAGER -------------------- */}
-      {showLayoutManager && (
-        <div className="modal-backdrop" style={{ zIndex: 2000, padding: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(15, 23, 42, 0.75)', backdropFilter: 'blur(5px)' }}>
-          <div style={{
-            background: 'var(--bg-app)',
-            width: '96vw',
-            maxWidth: '1350px',
-            height: '92vh',
-            borderRadius: '16px',
-            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.35)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            border: '1px solid var(--border)'
-          }}>
-            {/* Top Header */}
-            <div style={{
-              padding: '16px 24px',
-              background: 'var(--bg-panel)',
-              borderBottom: '1px solid var(--border)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '12px'
-            }}>
+      {/* -------------------- EDIT TABLE MODAL (SETTINGS TABLES & HALLS) -------------------- */}
+      {editingTableObj && (
+        <div className="modal-backdrop" style={{ zIndex: 2100 }} onClick={() => setEditingTableObj(null)}>
+          <div className="modal-content" style={{ maxWidth: '420px', width: '90%' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3 className="modal-title">Edit Table {editingTableObj.oldName}</h3>
+              <button className="modal-close" onClick={() => setEditingTableObj(null)}>✕</button>
+            </div>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
               <div>
-                <h2 style={{ fontSize: '1.3rem', fontWeight: '700', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
-                  <Layers size={22} style={{ color: 'var(--primary)' }} />
-                  Restaurant Layout & Table Manager
-                </h2>
-                <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: '4px 0 0 0' }}>
-                  Manage all floors, dining sections, tables, and parcels in one full-page visual canvas.
-                </p>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
+                  Table Name / Number:
+                </label>
+                <input
+                  type="text"
+                  className="input-field"
+                  value={editingTableObj.newName}
+                  onChange={e => setEditingTableObj(prev => ({ ...prev, newName: e.target.value }))}
+                  style={{ width: '100%', padding: '8px 12px' }}
+                  autoFocus
+                />
               </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => {
-                    setIsAddingSectionInline(true);
-                    setNewSectionNameInput('');
-                  }}
-                  style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontWeight: '600' }}
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
+                  Assign to Section / Floor:
+                </label>
+                <select
+                  className="input-field"
+                  value={editingTableObj.secName}
+                  onChange={e => setEditingTableObj(prev => ({ ...prev, secName: e.target.value }))}
+                  style={{ width: '100%', padding: '8px 12px' }}
                 >
-                  <Plus size={16} /> Add New Section
-                </button>
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setShowLayoutManager(false);
-                    setEditingSectionName(null);
-                    setAddingTableSection(null);
-                    setEditingTableObj(null);
-                    setIsAddingSectionInline(false);
-                    fetchSettings();
-                  }}
-                  style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', fontWeight: '600', background: 'var(--accent)', color: '#ffffff', border: 'none' }}
-                >
-                  <Check size={16} /> Done & Back to Billing
-                </button>
+                  {getSectionsList().map(s => (
+                    <option key={s} value={s}>{s}</option>
+                  ))}
+                </select>
               </div>
             </div>
+            <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+              <button className="btn btn-secondary btn-sm" onClick={() => setEditingTableObj(null)}>Cancel</button>
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => handleSaveEditTable(editingTableObj.oldName, editingTableObj.newName, editingTableObj.secName)}
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
-            {/* Body Content with all sections & tables */}
-            <div style={{
-              flex: 1,
-              overflowY: 'auto',
-              padding: '24px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '24px'
-            }}>
-              {/* Inline Add Section Form if active */}
-              {isAddingSectionInline && (
-                <div style={{
-                  background: 'var(--bg-panel)',
-                  border: '2px dashed var(--primary)',
-                  borderRadius: '12px',
-                  padding: '16px 20px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '12px',
-                  boxShadow: 'var(--shadow-sm)'
-                }}>
-                  <span style={{ fontWeight: '700', fontSize: '0.9rem', color: 'var(--primary)' }}>New Section Name:</span>
-                  <input
-                    type="text"
-                    className="input-field"
-                    placeholder="e.g. Rooftop, Family Hall, Garden Area"
-                    value={newSectionNameInput}
-                    onChange={e => setNewSectionNameInput(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') handleAddNewSection();
-                      if (e.key === 'Escape') setIsAddingSectionInline(false);
-                    }}
-                    autoFocus
-                    style={{ maxWidth: '320px', padding: '8px 14px' }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => handleAddNewSection()}
-                  >
-                    Save Section
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => setIsAddingSectionInline(false)}
-                  >
-                    Cancel
-                  </button>
+      {/* -------------------- TRANSFER DISH BETWEEN TABLES MODAL -------------------- */}
+      {transferDishModal && (() => {
+        const runningOrders = getRunningDiningOrders();
+        const sourceOrder = runningOrders.find(o => o.id === transferDishModal.sourceOrderId) || runningOrders[0];
+        const destOptions = getTransferDestOptions(sourceOrder);
+        const selectedDest = destOptions.find(d => d.key === transferDishModal.destKey) || destOptions[0];
+        const destOrder = selectedDest?.existingOrder || null;
+
+        const preview = sourceOrder
+          ? transferDishesBetweenOrders({
+              sourceItems: sourceOrder.order_items || [],
+              transferQtyMap: transferDishModal.qtyByIdx || {},
+              destItems: destOrder?.order_items || [],
+            })
+          : { movedItems: [], remainingSourceItems: [], movedSubtotal: 0, remainingSourceTotal: 0, newDestTotal: 0 };
+
+        const srcOriginalTotal = sourceOrder ? Number(sourceOrder.total_amount || 0) : 0;
+        const destOriginalTotal = destOrder ? Number(destOrder.total_amount || 0) : 0;
+
+        return (
+          <div
+            className="modal-backdrop"
+            style={{ zIndex: 1300 }}
+            onClick={() => !isTransferringDish && setTransferDishModal(null)}
+          >
+            <div
+              className="modal-content"
+              style={{ maxWidth: '640px', width: '95%', maxHeight: '90vh', display: 'flex', flexDirection: 'column', padding: '22px' }}
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="modal-header" style={{ marginBottom: '12px', flexShrink: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <ArrowLeftRight size={19} style={{ color: 'var(--primary)' }} />
+                  <h3 className="modal-title" style={{ margin: 0 }}>Transfer Dish Between Tables</h3>
                 </div>
-              )}
+                <button
+                  type="button"
+                  className="modal-close"
+                  onClick={() => !isTransferringDish && setTransferDishModal(null)}
+                >✕</button>
+              </div>
 
-              {/* Section Cards */}
-              {getSectionsList().map(secName => {
-                const map = getTableSectionMap();
-                const secTables = tables.filter(t => map[t] === secName);
-                const isEditingThisSec = editingSectionName === secName;
-
-                return (
-                  <div
-                    key={secName}
-                    style={{
-                      background: 'var(--bg-panel)',
-                      border: '1.5px solid var(--border)',
-                      borderRadius: '14px',
-                      padding: '20px',
-                      boxShadow: 'var(--shadow-sm)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '16px'
-                    }}
-                  >
-                    {/* Section Header */}
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                      gap: '12px',
-                      borderBottom: '1px solid var(--border)',
-                      paddingBottom: '12px'
-                    }}>
-                      {/* Left: Section Name or Inline Rename Field */}
-                      {isEditingThisSec ? (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <input
-                            type="text"
-                            className="input-field"
-                            value={renameSectionInput}
-                            onChange={e => setRenameSectionInput(e.target.value)}
-                            onKeyDown={e => {
-                              if (e.key === 'Enter') handleSaveRenameSection(secName, renameSectionInput);
-                              if (e.key === 'Escape') setEditingSectionName(null);
-                            }}
-                            autoFocus
-                            style={{ padding: '6px 12px', fontSize: '1rem', fontWeight: '700' }}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => handleSaveRenameSection(secName, renameSectionInput)}
-                          >
-                            <Check size={14} /> Save
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => setEditingSectionName(null)}
-                          >
-                            <X size={14} />
-                          </button>
-                        </div>
-                      ) : (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                          <h3 style={{
-                            fontSize: '1.15rem',
-                            fontWeight: '700',
-                            color: 'var(--accent)',
-                            letterSpacing: '0.5px',
-                            textTransform: 'uppercase',
-                            margin: 0
-                          }}>
-                            📍 {secName}
-                          </h3>
-                          <span style={{
-                            fontSize: '0.78rem',
-                            fontWeight: '600',
-                            background: 'var(--primary-light, rgba(184, 124, 20, 0.1))',
-                            color: 'var(--primary)',
-                            padding: '3px 10px',
-                            borderRadius: '12px'
-                          }}>
-                            {secTables.length} {secTables.length === 1 ? 'Table' : 'Tables'}
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Right: Section Actions (Rename, Add Table, Delete Section) */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        {!isEditingThisSec && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => {
-                              setEditingSectionName(secName);
-                              setRenameSectionInput(secName);
-                            }}
-                            style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem' }}
-                            title="Rename this section"
-                          >
-                            <Edit2 size={13} /> Rename
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => {
-                            setAddingTableSection(secName);
-                            setNewTableNameInput('');
-                          }}
-                          style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 12px', fontSize: '0.8rem', background: 'var(--primary-light)', color: 'var(--primary)', borderColor: 'var(--primary)' }}
-                          title="Add a new table to this section"
-                        >
-                          <Plus size={14} /> Add Table
-                        </button>
-
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => handleDeleteSection(secName)}
-                          style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '5px 10px', fontSize: '0.8rem', color: 'var(--danger)', borderColor: 'rgba(239, 68, 68, 0.2)' }}
-                          title="Delete this section"
-                        >
-                          <Trash2 size={13} /> Delete Section
-                        </button>
-                      </div>
+              {!sourceOrder ? (
+                <div style={{ padding: '24px', textAlign: 'center', color: 'var(--text-muted)' }}>
+                  No running table orders available to transfer.
+                </div>
+              ) : (
+                <>
+                  {/* Source & Destination Table Selectors */}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', flexShrink: 0 }}>
+                    <div>
+                      <label className="form-label">From Table (Running)</label>
+                      <select
+                        className="input-field"
+                        value={sourceOrder.id}
+                        onChange={e => {
+                          const nextSrc = runningOrders.find(o => String(o.id) === String(e.target.value));
+                          const nextDests = getTransferDestOptions(nextSrc);
+                          setTransferDishModal({
+                            sourceOrderId: nextSrc?.id || '',
+                            qtyByIdx: {},
+                            destKey: nextDests[0]?.key || '',
+                          });
+                        }}
+                      >
+                        {runningOrders.map(o => (
+                          <option key={o.id} value={o.id}>
+                            Table {o.table_number} ({o.section}) · ₹{o.total_amount}
+                          </option>
+                        ))}
+                      </select>
                     </div>
 
-                    {/* Tables Grid */}
-                    <div style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))',
-                      gap: '12px',
-                      alignItems: 'stretch'
-                    }}>
-                      {secTables.map(tName => (
-                        <div
-                          key={tName}
-                          style={{
-                            background: 'var(--bg-card)',
-                            border: '1.5px solid var(--border)',
-                            borderRadius: '10px',
-                            padding: '12px 10px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            minHeight: '100px',
-                            boxShadow: 'var(--shadow-sm)',
-                            position: 'relative'
-                          }}
-                        >
-                          <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                            Table
-                          </span>
-                          <span style={{ fontSize: '1.35rem', fontWeight: '800', color: 'var(--text-main)', margin: '4px 0' }}>
-                            {tName}
-                          </span>
-
-                          {/* Action buttons on table: Edit & Delete */}
-                          <div style={{ display: 'flex', gap: '6px', width: '100%', marginTop: '6px' }}>
-                            <button
-                              type="button"
-                              onClick={() => setEditingTableObj({ oldName: tName, newName: tName, secName })}
-                              style={{
-                                flex: 1,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: '3px',
-                                background: 'var(--bg-input)',
-                                border: '1px solid var(--border)',
-                                borderRadius: '6px',
-                                padding: '4px 0',
-                                cursor: 'pointer',
-                                fontSize: '0.72rem',
-                                color: 'var(--text-main)',
-                                fontWeight: '600'
-                              }}
-                              title="Rename or move table"
-                            >
-                              <Edit2 size={11} /> Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteTableDirect(tName)}
-                              style={{
-                                flex: 1,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: '3px',
-                                background: '#fee2e2',
-                                border: '1px solid #fecaca',
-                                borderRadius: '6px',
-                                padding: '4px 0',
-                                cursor: 'pointer',
-                                fontSize: '0.72rem',
-                                color: '#b91c1c',
-                                fontWeight: '600'
-                              }}
-                              title="Delete table"
-                            >
-                              <Trash2 size={11} /> Delete
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-
-                      {/* Add Table Card (Inline or dashed trigger) */}
-                      {addingTableSection === secName ? (
-                        <div
-                          style={{
-                            background: 'var(--bg-panel)',
-                            border: '2px solid var(--primary)',
-                            borderRadius: '10px',
-                            padding: '10px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '8px',
-                            justifyContent: 'center',
-                            minHeight: '100px'
-                          }}
-                        >
-                          <input
-                            type="text"
-                            className="input-field"
-                            placeholder="e.g. 7, T7, P4"
-                            value={newTableNameInput}
-                            onChange={e => setNewTableNameInput(e.target.value)}
-                            onKeyDown={e => {
-                              if (e.key === 'Enter') handleAddTableDirect(secName, newTableNameInput);
-                              if (e.key === 'Escape') setAddingTableSection(null);
-                            }}
-                            autoFocus
-                            style={{ padding: '6px 8px', fontSize: '0.85rem', textAlign: 'center', fontWeight: '700' }}
-                          />
-                          <div style={{ display: 'flex', gap: '4px' }}>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              onClick={() => handleAddTableDirect(secName, newTableNameInput)}
-                              style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
-                            >
-                              Add
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => setAddingTableSection(null)}
-                              style={{ flex: 1, padding: '4px', fontSize: '0.75rem' }}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div
-                          onClick={() => {
-                            setAddingTableSection(secName);
-                            setNewTableNameInput('');
-                          }}
-                          style={{
-                            border: '2px dashed var(--border)',
-                            borderRadius: '10px',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: '4px',
-                            minHeight: '100px',
-                            cursor: 'pointer',
-                            color: 'var(--text-muted)',
-                            transition: 'all 0.2s',
-                            background: 'transparent'
-                          }}
-                          title={`Add table to ${secName}`}
-                        >
-                          <Plus size={20} />
-                          <span style={{ fontSize: '0.8rem', fontWeight: '600' }}>+ Add Table</span>
-                        </div>
-                      )}
+                    <div>
+                      <label className="form-label">To Table</label>
+                      <select
+                        className="input-field"
+                        value={selectedDest?.key || ''}
+                        onChange={e => setTransferDishModal(prev => ({ ...prev, destKey: e.target.value }))}
+                      >
+                        {destOptions.map(opt => (
+                          <option key={opt.key} value={opt.key}>
+                            Table {opt.table} ({opt.section}) {opt.existingOrder ? `· Running ₹${opt.existingOrder.total_amount} (Merge)` : '· Available'}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   </div>
-                );
-              })}
 
-              {/* Big Add Section Card at the bottom */}
-              {!isAddingSectionInline && (
-                <div
-                  onClick={() => {
-                    setIsAddingSectionInline(true);
-                    setNewSectionNameInput('');
-                  }}
-                  style={{
-                    border: '2px dashed var(--primary)',
-                    borderRadius: '14px',
-                    padding: '24px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '8px',
-                    cursor: 'pointer',
-                    color: 'var(--primary)',
-                    background: 'var(--primary-light)',
-                    fontWeight: '700',
-                    fontSize: '1rem',
-                    boxShadow: 'var(--shadow-sm)'
-                  }}
-                >
-                  <Plus size={22} />
-                  <span>Add Another Floor / Dining Section</span>
-                </div>
+                  {/* Dishes Selection List */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '14px', marginBottom: '6px', flexShrink: 0 }}>
+                    <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-main)' }}>
+                      Select Dishes to Shift from Table {sourceOrder.table_number}
+                    </span>
+                    <div style={{ display: 'flex', gap: '6px' }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => {
+                          const allMap = {};
+                          (sourceOrder.order_items || []).forEach((it, idx) => {
+                            allMap[idx] = Number(it.quantity || 0);
+                          });
+                          setTransferDishModal(prev => ({ ...prev, destKey: selectedDest?.key || '', qtyByIdx: allMap }));
+                        }}
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => setTransferDishModal(prev => ({ ...prev, destKey: selectedDest?.key || '', qtyByIdx: {} }))}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ flex: 1, overflowY: 'auto', minHeight: '140px', maxHeight: '280px', display: 'flex', flexDirection: 'column', gap: '7px', paddingRight: '2px' }}>
+                    {(sourceOrder.order_items || []).map((item, idx) => {
+                      const maxQty = Number(item.quantity || 0);
+                      const chosenQty = Math.max(0, Math.min(maxQty, Number(transferDishModal.qtyByIdx?.[idx] || 0)));
+                      const shiftAmt = Math.round((chosenQty * Number(item.rate || 0)) * 100) / 100;
+                      return (
+                        <div
+                          key={idx}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '10px',
+                            padding: '10px 12px',
+                            borderRadius: '8px',
+                            border: chosenQty > 0 ? '1.5px solid #0f766e' : '1px solid var(--border)',
+                            background: chosenQty > 0 ? '#f0fdfa' : '#ffffff',
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
+                              {item.product_name} {item.variant ? `(${item.variant})` : ''}
+                            </div>
+                            <div className="tabular-nums" style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                              ₹{item.rate} each · On table: <strong>{maxQty}</strong>
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="cart-qty-btn"
+                              disabled={chosenQty <= 0}
+                              onClick={() =>
+                                setTransferDishModal(prev => ({
+                                  ...prev,
+                                  destKey: selectedDest?.key || '',
+                                  qtyByIdx: { ...prev.qtyByIdx, [idx]: Math.max(0, chosenQty - 1) },
+                                }))
+                              }
+                            >
+                              -
+                            </button>
+                            <span className="tabular-nums" style={{ minWidth: '40px', textAlign: 'center', fontWeight: 700, fontSize: '0.86rem' }}>
+                              {chosenQty} / {maxQty}
+                            </span>
+                            <button
+                              type="button"
+                              className="cart-qty-btn"
+                              disabled={chosenQty >= maxQty}
+                              onClick={() =>
+                                setTransferDishModal(prev => ({
+                                  ...prev,
+                                  destKey: selectedDest?.key || '',
+                                  qtyByIdx: { ...prev.qtyByIdx, [idx]: Math.min(maxQty, chosenQty + 1) },
+                                }))
+                              }
+                            >
+                              +
+                            </button>
+                            <div className="tabular-nums" style={{ minWidth: '58px', textAlign: 'right', fontWeight: 700, color: chosenQty > 0 ? '#0f766e' : 'var(--text-muted)' }}>
+                              ₹{shiftAmt}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Live Accurate Bill Preview */}
+                  <div
+                    className="tabular-nums"
+                    style={{
+                      marginTop: '12px',
+                      padding: '10px 14px',
+                      borderRadius: '10px',
+                      background: '#f8fafc',
+                      border: '1px solid var(--border)',
+                      display: 'grid',
+                      gridTemplateColumns: '1fr 1fr',
+                      gap: '10px',
+                      fontSize: '0.82rem',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <div>
+                      <div style={{ color: 'var(--text-muted)' }}>Table {sourceOrder.table_number} Bill</div>
+                      <div style={{ fontWeight: 700, marginTop: '2px' }}>
+                        ₹{srcOriginalTotal} →{' '}
+                        <span style={{ color: preview.remainingSourceItems.length === 0 ? '#64748b' : 'var(--text-main)' }}>
+                          {preview.remainingSourceItems.length === 0 ? '₹0 (Becomes Available)' : `₹${preview.remainingSourceTotal}`}
+                        </span>
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ color: 'var(--text-muted)' }}>
+                        Table {selectedDest?.table || '-'} Bill
+                      </div>
+                      <div style={{ fontWeight: 700, marginTop: '2px', color: '#0f766e' }}>
+                        ₹{destOriginalTotal} → ₹{preview.newDestTotal}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '14px', flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setTransferDishModal(null)}
+                      disabled={isTransferringDish}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => executeDishTransfer(selectedDest?.key)}
+                      disabled={preview.movedItems.length === 0 || !selectedDest || isTransferringDish}
+                    >
+                      {isTransferringDish ? 'Transferring...' : `Confirm Transfer (₹${preview.movedSubtotal})`}
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           </div>
-
-          {/* Edit Table Modal */}
-          {editingTableObj && (
-            <div className="modal-backdrop" style={{ zIndex: 2100 }}>
-              <div className="modal-content" style={{ maxWidth: '420px', width: '90%' }}>
-                <div className="modal-header">
-                  <h3 className="modal-title">Edit Table {editingTableObj.oldName}</h3>
-                  <button className="modal-close" onClick={() => setEditingTableObj(null)}>✕</button>
-                </div>
-                <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                  <div>
-                    <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
-                      Table Name / Number:
-                    </label>
-                    <input
-                      type="text"
-                      className="input-field"
-                      value={editingTableObj.newName}
-                      onChange={e => setEditingTableObj(prev => ({ ...prev, newName: e.target.value }))}
-                      style={{ width: '100%', padding: '8px 12px' }}
-                      autoFocus
-                    />
-                  </div>
-                  <div>
-                    <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: '600' }}>
-                      Assign to Section / Floor:
-                    </label>
-                    <select
-                      className="input-field"
-                      value={editingTableObj.secName}
-                      onChange={e => setEditingTableObj(prev => ({ ...prev, secName: e.target.value }))}
-                      style={{ width: '100%', padding: '8px 12px' }}
-                    >
-                      {getSectionsList().map(s => (
-                        <option key={s} value={s}>{s}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <div className="modal-footer" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                  <button className="btn btn-secondary btn-sm" onClick={() => setEditingTableObj(null)}>Cancel</button>
-                  <button
-                    className="btn btn-primary btn-sm"
-                    onClick={() => handleSaveEditTable(editingTableObj.oldName, editingTableObj.newName, editingTableObj.secName)}
-                  >
-                    Save Changes
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+        );
+      })()}
 
       {/* -------------------- ADD/EDIT GROCERY MODAL -------------------- */}
       {showGroceryModal && (

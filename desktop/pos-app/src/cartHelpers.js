@@ -72,3 +72,89 @@ export function switchOngoingVariant(items, index, targetVariant, product) {
       : item
   );
 }
+
+const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+/**
+ * Pure calculation for shifting selected quantities of dishes from a source table order
+ * onto a destination table order (empty or occupied), merging identical lines and
+ * recalculating both bills with zero rupee drift.
+ */
+export function transferDishesBetweenOrders({
+  sourceItems = [],
+  transferQtyMap = {},
+  destItems = [],
+}) {
+  const remainingSourceItems = [];
+  const movedItems = [];
+
+  (sourceItems || []).forEach((item, idx) => {
+    const curQty = Math.max(0, Number(item.quantity || 0));
+    const rate = Number(item.rate || 0);
+    const moveQty = Math.max(0, Math.min(curQty, Math.floor(Number(transferQtyMap[idx] || 0))));
+    const keepQty = curQty - moveQty;
+
+    if (keepQty > 0) {
+      remainingSourceItems.push({
+        product_id: item.product_id,
+        product_name: item.product_name,
+        variant: item.variant || '',
+        quantity: keepQty,
+        rate,
+        subtotal: r2(keepQty * rate),
+      });
+    }
+
+    if (moveQty > 0) {
+      movedItems.push({
+        product_id: item.product_id,
+        product_name: item.product_name,
+        variant: item.variant || '',
+        quantity: moveQty,
+        rate,
+        subtotal: r2(moveQty * rate),
+      });
+    }
+  });
+
+  const mergedDestItems = (destItems || []).map((item) => ({
+    product_id: item.product_id,
+    product_name: item.product_name,
+    variant: item.variant || '',
+    quantity: Number(item.quantity || 0),
+    rate: Number(item.rate || 0),
+    subtotal: r2(Number(item.quantity || 0) * Number(item.rate || 0)),
+  }));
+
+  movedItems.forEach((moved) => {
+    const matchIdx = mergedDestItems.findIndex(
+      (d) =>
+        d.product_id === moved.product_id &&
+        (d.variant || '') === (moved.variant || '') &&
+        Number(d.rate) === Number(moved.rate)
+    );
+    if (matchIdx !== -1) {
+      const nextQty = mergedDestItems[matchIdx].quantity + moved.quantity;
+      mergedDestItems[matchIdx] = {
+        ...mergedDestItems[matchIdx],
+        quantity: nextQty,
+        subtotal: r2(nextQty * Number(mergedDestItems[matchIdx].rate)),
+      };
+    } else {
+      mergedDestItems.push({ ...moved });
+    }
+  });
+
+  const movedSubtotal = r2(movedItems.reduce((sum, i) => sum + Number(i.subtotal || 0), 0));
+  const remainingSourceTotal = r2(remainingSourceItems.reduce((sum, i) => sum + Number(i.subtotal || 0), 0));
+  const newDestTotal = r2(mergedDestItems.reduce((sum, i) => sum + Number(i.subtotal || 0), 0));
+
+  return {
+    movedItems,
+    remainingSourceItems,
+    mergedDestItems,
+    movedSubtotal,
+    remainingSourceTotal,
+    newDestTotal,
+  };
+}
