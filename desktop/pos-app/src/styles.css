@@ -258,6 +258,19 @@ h6 {
   background: var(--bg-card-hover);
 }
 
+.btn-dark {
+  background: #0f172a;
+  color: #ffffff;
+  border: 1px solid #0f172a;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
+}
+
+.btn-dark:hover {
+  background: #1e293b;
+  border-color: #1e293b;
+  color: #ffffff;
+}
+
 .btn-sm {
   padding: 7px 12px;
   font-size: 0.8rem;
@@ -551,7 +564,7 @@ h6 {
   gap: 10px;
   overflow-y: auto;
   flex-grow: 1;
-  padding: 2px;
+  padding: 10px 6px 14px;
   align-content: start;
 }
 
@@ -576,11 +589,11 @@ h6 {
 
 .product-fast-card {
   background: var(--bg-card);
-  border: 1px solid var(--border);
+  border: 1px solid #e2e8f0;
   border-radius: var(--radius-md);
   padding: 0 !important;
-  cursor: default;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -593,7 +606,12 @@ h6 {
 .product-fast-card:hover {
   background: #ffffff;
   box-shadow: var(--shadow-md);
-  border-color: var(--primary);
+  border-color: #94a3b8;
+}
+
+.product-fast-card.card-clicked {
+  background: rgba(225, 29, 72, 0.08) !important;
+  border-color: var(--primary) !important;
 }
 
 .ongoing-table-card {
@@ -715,15 +733,43 @@ h6 {
   font-variant-numeric: tabular-nums;
 }
 
+.product-price-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 11px;
+  border-top: 1px solid var(--border);
+  background: #f8fafc;
+}
+
+.product-price-main {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+
+.product-half-hint {
+  font-size: 0.68rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: #eef2f7;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .product-fast-card.best-seller-card {
   background-color: #ffffff !important;
-  border-color: rgba(225, 29, 72, 0.28) !important;
-  box-shadow: inset 3px 0 0 var(--primary), var(--shadow-sm);
+  border: 1px solid #e2e8f0 !important;
+  box-shadow: var(--shadow-sm);
 }
 
 .product-fast-card.best-seller-card:hover {
   background-color: #ffffff !important;
-  border-color: var(--primary) !important;
+  border-color: #94a3b8 !important;
 }
 
 /* POS Active Cart Details */
@@ -1802,12 +1848,12 @@ h6 {
 
 /* Keyboard Navigation Highlight and Shortcut Badges */
 .keyboard-selected-card {
-  outline: 3px solid var(--accent) !important;
-  outline-offset: -1px;
-  box-shadow: 0 0 14px rgba(16, 185, 129, 0.4) !important;
-  transform: translateY(-2px) scale(1.015);
-  z-index: 5;
-  transition: all 0.15s ease-in-out;
+  outline: none !important;
+  border: 1px solid var(--accent) !important;
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16), var(--shadow-sm) !important;
+  transform: none;
+  z-index: 2;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .key-badge {
@@ -1914,4 +1960,73 @@ h6 {
 
 .diet-filter-pill.active.diet-pill-egg {
   color: #b45309;
+}
+
+/* Full-Page Ordering Workspace */
+.pos-fullpage-shell {
+  position: fixed;
+  inset: 0;
+  z-index: 1050;
+  background: var(--bg-app);
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+.pos-fullpage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  background: #ffffff;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.pos-fullpage-body {
+  flex: 1;
+  min-height: 0;
+  padding: 14px 18px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Dotted Table Card Styling */
+.dashboard-table-card:hover {
+  border-color: #475569 !important;
+  background: #f8fafc !important;
+}
+
+/* Option A Cart Portion Switcher Pill */
+.cart-variant-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 2px;
+  margin-top: 4px;
+}
+
+.cart-variant-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: all 0.12s ease;
+}
+
+.cart-variant-btn.active {
+  background: #0f766e;
+  color: #ffffff;
 }

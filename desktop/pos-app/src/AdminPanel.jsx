@@ -3,6 +3,7 @@ import { supabase } from './supabaseClient';
 import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
+import { switchPosCartVariant, switchOngoingVariant } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import KdsWaiterPanel from './KdsWaiterPanel';
@@ -12,7 +13,7 @@ import {
   ShoppingBag, FolderMinus, CreditCard, BarChart2, History, Settings as SettingsIcon,
   Search, Plus, Minus, Trash2, ShieldAlert, Check, X, Printer, Filter, Calendar,
   ArrowRight, Download, Upload, FileSpreadsheet, RefreshCw, KeyRound, AlertTriangle, Layers, Carrot,
-  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive, ChefHat, Clock, Star
+  Volume2, VolumeX, Lock, Package, Eye, Move, ArrowLeft, ArrowLeftRight, GripVertical, RotateCcw, Edit2, HardDrive, ChefHat, Clock, Star
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -83,6 +84,76 @@ const filterPosProducts = (list, deptFilter, foodTypeFilter, query) =>
     if (foodTypeFilter && foodTypeFilter !== 'All' && (p.food_type || 'Veg') !== foodTypeFilter) return false;
     return matchSearchQuery(p, query);
   });
+
+const PosProductCard = ({ product, isSelected = false, isClicked = false, onAdd }) => (
+  <div
+    role="button"
+    tabIndex={0}
+    onClick={onAdd}
+    onKeyDown={(e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onAdd();
+      }
+    }}
+    className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
+  >
+    <div className="product-fast-card-header">
+      <FoodTypeMark type={product.food_type} className="product-fast-diet" />
+      <span className="product-fast-serial">
+        {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
+        #{product.serial_number}
+      </span>
+      <span className="product-fast-name">{product.name}</span>
+    </div>
+    <div className="product-price-footer">
+      <span className="product-price-main">₹{product.rate_full}</span>
+      {product.rate_half ? (
+        <span className="product-half-hint">Half ₹{product.rate_half}</span>
+      ) : null}
+    </div>
+  </div>
+);
+
+const PosCartItemRow = ({ item, index, onAdjustQty, onSwitchVariant }) => {
+  const hasHalf = Boolean(item.product?.rate_half);
+  return (
+    <div className="cart-item-row">
+      <div className="cart-item-info">
+        <span className="cart-item-name">{item.product.name}</span>
+        {hasHalf ? (
+          <div className="cart-variant-toggle">
+            <button
+              type="button"
+              className={`cart-variant-btn ${item.variant !== 'Half' ? 'active' : ''}`}
+              onClick={() => onSwitchVariant(index, 'Full')}
+            >
+              Full ₹{item.product.rate_full}
+            </button>
+            <button
+              type="button"
+              className={`cart-variant-btn ${item.variant === 'Half' ? 'active' : ''}`}
+              onClick={() => onSwitchVariant(index, 'Half')}
+            >
+              Half ₹{item.product.rate_half}
+            </button>
+          </div>
+        ) : (
+          <div className="cart-item-subtext">
+            <span>₹{item.rate} each</span>
+          </div>
+        )}
+      </div>
+      <div className="cart-item-actions">
+        <button className="cart-qty-btn" onClick={() => onAdjustQty(index, -1)}>-</button>
+        <span style={{ minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
+        <button className="cart-qty-btn" onClick={() => onAdjustQty(index, 1)}>+</button>
+        <Trash2 size={14} style={{ color: 'var(--danger)', cursor: 'pointer', marginLeft: '10px' }} onClick={() => onAdjustQty(index, -item.quantity)} />
+      </div>
+      <div className="cart-item-price">₹{item.subtotal}</div>
+    </div>
+  );
+};
 
 const isParcel = (section) => {
   if (!section) return false;
@@ -3279,16 +3350,9 @@ export default function AdminPanel({ onLogout }) {
     if (posCart.length === 0) return;
     const lastIndex = posCart.length - 1;
     const item = posCart[lastIndex];
-    if (!item.product.rate_half) return; // half variant doesn't exist
-
+    if (!item.product.rate_half) return;
     const nextVariant = item.variant === 'Full' ? 'Half' : 'Full';
-    const rate = nextVariant === 'Full' ? item.product.rate_full : item.product.rate_half;
-
-    setPosCart(posCart.map((c, i) =>
-      i === lastIndex
-        ? { ...c, variant: nextVariant, rate, subtotal: c.quantity * rate }
-        : c
-    ));
+    setPosCart(prev => switchPosCartVariant(prev, prev.length - 1, nextVariant));
   };
 
   const clearPOSCart = () => {
@@ -5454,13 +5518,14 @@ export default function AdminPanel({ onLogout }) {
                             style={{
                               background: isTapSource
                                 ? 'var(--warning-light)'
-                                : (isDragTarget ? 'var(--accent-light)' : '#ffffff'),
+                                : (isDragTarget ? 'var(--accent-light)' : (isYellow ? '#f0fdfa' : '#ffffff')),
                               border: selectedOrderIds.includes(activeOrder?.id)
-                                ? '2px solid var(--danger)'
+                                ? '1.5px dashed var(--danger)'
                                 : isTapSource
-                                  ? '2px solid var(--warning)'
-                                  : (isDragTarget ? '2px dashed var(--accent)' : (isAdminMoveMode && isYellow ? '2px dashed var(--warning)' : '1px solid var(--border)')),
-                              borderLeft: isYellow && !isTapSource && !isDragTarget ? '4px solid var(--accent)' : undefined,
+                                  ? '1.5px dashed var(--warning)'
+                                  : (isDragTarget || isYellow)
+                                    ? '1.5px dashed var(--accent)'
+                                    : (isAdminMoveMode ? '1.5px dashed #cbd5e1' : '1.5px dashed #94a3b8'),
                               borderRadius: 'var(--radius-md)',
                               padding: '12px',
                               textAlign: 'center',
@@ -5471,9 +5536,9 @@ export default function AdminPanel({ onLogout }) {
                               justifyContent: 'space-between',
                               minHeight: '128px',
                               boxShadow: selectedOrderIds.includes(activeOrder?.id)
-                                ? '0 0 0 3px rgba(220, 38, 38, 0.16)'
-                                : isYellow ? 'var(--shadow-md)' : 'var(--shadow-sm)',
-                              transition: 'border-color 0.15s ease, box-shadow 0.15s ease'
+                                ? '0 0 0 2px rgba(220, 38, 38, 0.14)'
+                                : 'none',
+                              transition: 'border-color 0.15s ease, background-color 0.15s ease'
                             }}
                           >
                             {activeOrder && (isBatchCancelMode || selectedOrderIds.includes(activeOrder.id)) && (
@@ -5684,9 +5749,8 @@ export default function AdminPanel({ onLogout }) {
                       }}
                       className="dashboard-table-card"
                       style={{
-                        background: '#ffffff',
-                        border: selectedOrderIds.includes(order.id) ? '2px solid var(--danger)' : '1px solid var(--border)',
-                        borderLeft: selectedOrderIds.includes(order.id) ? undefined : '4px solid var(--accent)',
+                        background: '#f0fdfa',
+                        border: selectedOrderIds.includes(order.id) ? '1.5px dashed var(--danger)' : '1.5px dashed var(--accent)',
                         borderRadius: 'var(--radius-md)',
                         padding: '12px',
                         textAlign: 'center',
@@ -5696,8 +5760,8 @@ export default function AdminPanel({ onLogout }) {
                         flexDirection: 'column',
                         justifyContent: 'space-between',
                         minHeight: '128px',
-                        boxShadow: 'var(--shadow-sm)',
-                        transition: 'border-color 0.15s ease'
+                        boxShadow: 'none',
+                        transition: 'border-color 0.15s ease, background-color 0.15s ease'
                       }}
                     >
                       {(isBatchCancelMode || selectedOrderIds.includes(order.id)) && (
@@ -5814,25 +5878,42 @@ export default function AdminPanel({ onLogout }) {
           </div>
         )}
 
-        {/* -------------------- BILLING (POS) TARIFF (ORDERING WORKSPACE) -------------------- */}
+        {/* -------------------- BILLING (POS) TARIFF (FULL-PAGE ORDERING WORKSPACE) -------------------- */}
         {activeTab === 'billing' && activeOrderTable !== null && (
-          <div className="modal-backdrop" style={{ zIndex: 1050, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="modal-content" style={{ width: '92%', height: '95%', maxWidth: '92%', maxHeight: '95%', display: 'flex', flexDirection: 'column', padding: 0, overflow: 'hidden' }}>
-              <div className="modal-header" style={{ flexShrink: 0, padding: '12px 24px', borderBottom: '1px solid var(--border)' }}>
-                <h3 className="modal-title">
+          <div className="pos-fullpage-shell">
+            <div className="pos-fullpage-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-dark btn-sm"
+                  onClick={() => {
+                    clearPOSCart();
+                    setActiveOrderTable(null);
+                    setSelectedOngoingOrder(null);
+                    setPosSearch('');
+                  }}
+                >
+                  <ArrowLeft size={14} /> Back to Tables
+                </button>
+                <h3 className="modal-title" style={{ margin: 0 }}>
                   {activeOrderTable === 'Parcel'
                     ? `Ordering: Parcel ${activeParcelId === 'new' ? 'New' : (selectedOngoingOrder?.token_number ? '#' + selectedOngoingOrder.token_number : '')}`
                     : `Ordering: Table ${activeOrderTable}${tableSuffix} (${activeOrderSection})`}
                 </h3>
-                <button className="modal-close" onClick={() => {
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => {
                   clearPOSCart();
                   setActiveOrderTable(null);
                   setSelectedOngoingOrder(null);
                   setPosSearch('');
-                }}>✕</button>
-              </div>
-              <div className="modal-body" style={{ flex: 1, padding: '20px', overflow: 'hidden', minHeight: 0 }}>
-                <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
+                }}
+              >✕</button>
+            </div>
+            <div className="pos-fullpage-body">
+              <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
                   <div className="pos-menu-column">
                     {/* Search Menu Panel */}
                     <div className="search-bar-container">
@@ -5869,41 +5950,16 @@ export default function AdminPanel({ onLogout }) {
 
                       <div className="products-scroll-grid">
                         {filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch).map((p, pIdx) => (
-                          <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
-                            <div className="product-fast-card-header">
-                              <FoodTypeMark type={p.food_type} className="product-fast-diet" />
-                              <span className="product-fast-serial">
-                                {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
-                                #{p.serial_number}
-                              </span>
-                              <span className="product-fast-name">{p.name}</span>
-                            </div>
-                            <div className="product-partitions-container">
-                              <div
-                                className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
-                                onClick={() => {
-                                  addToPOSCart(p, 'Full');
-                                  triggerClickFeedback(p.id, 'Full');
-                                }}
-                                style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
-                              >
-                                {p.rate_half && <span className="partition-label">Full</span>}
-                                <span className="partition-price">₹{p.rate_full}</span>
-                              </div>
-                              {p.rate_half ? (
-                                <div
-                                  className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
-                                  onClick={() => {
-                                    addToPOSCart(p, 'Half');
-                                    triggerClickFeedback(p.id, 'Half');
-                                  }}
-                                >
-                                  <span className="partition-label">Half</span>
-                                  <span className="partition-price">₹{p.rate_half}</span>
-                                </div>
-                              ) : null}
-                            </div>
-                          </div>
+                          <PosProductCard
+                            key={p.id}
+                            product={p}
+                            isSelected={pIdx === selectedProductIndex}
+                            isClicked={clickedFeedback?.id === p.id}
+                            onAdd={() => {
+                              addToPOSCart(p, 'Full');
+                              triggerClickFeedback(p.id, 'Full');
+                            }}
+                          />
                         ))}
                       </div>
                     </div>
@@ -5997,27 +6053,15 @@ export default function AdminPanel({ onLogout }) {
                           </div>
                         ) : (
                           posCart.map((item, index) => (
-                            <div key={index} className="cart-item-row">
-                              <div className="cart-item-info">
-                                <span className="cart-item-name">{item.product.name}</span>
-                                <div className="cart-item-subtext">
-                                  {item.product.rate_half ? (
-                                    <>
-                                      <span>{item.variant}</span>
-                                      <span>•</span>
-                                    </>
-                                  ) : null}
-                                  <span>₹{item.rate} each</span>
-                                </div>
-                              </div>
-                              <div className="cart-item-actions">
-                                <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, -1)}>-</button>
-                                <span style={{ minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
-                                <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, 1)}>+</button>
-                                <Trash2 size={14} style={{ color: 'var(--danger)', cursor: 'pointer', marginLeft: '10px' }} onClick={() => adjustPOSQty(index, -item.quantity)} />
-                              </div>
-                              <div className="cart-item-price">₹{item.subtotal}</div>
-                            </div>
+                            <PosCartItemRow
+                              key={index}
+                              item={item}
+                              index={index}
+                              onAdjustQty={adjustPOSQty}
+                              onSwitchVariant={(idx, nextVariant) =>
+                                setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant))
+                              }
+                            />
                           ))
                         )}
                       </div>
@@ -6102,7 +6146,6 @@ export default function AdminPanel({ onLogout }) {
                 </div>
               </div>
             </div>
-          </div>
         )}
 
         {/* -------------------- ONGOING TABLES DASHBOARD (COMPLETED ORDERS) -------------------- */}
@@ -6590,9 +6633,38 @@ export default function AdminPanel({ onLogout }) {
           );
         })()}
 
-        {/* -------------------- PARCEL ORDERING WORKSPACE -------------------- */}
+        {/* -------------------- PARCEL ORDERING WORKSPACE (FULL PAGE) -------------------- */}
         {activeTab === 'parcel' && activeParcelId !== null && (
-          <div className="pos-grid">
+          <div className="pos-fullpage-shell">
+            <div className="pos-fullpage-header">
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-dark btn-sm"
+                  onClick={() => {
+                    clearPOSCart();
+                    setActiveParcelId(null);
+                    setSelectedOngoingOrder(null);
+                  }}
+                >
+                  <ArrowLeft size={14} /> Back to Parcels
+                </button>
+                <h3 className="modal-title" style={{ margin: 0 }}>
+                  Ordering: Parcel #{selectedOngoingOrder ? selectedOngoingOrder.token_number : 'New'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => {
+                  clearPOSCart();
+                  setActiveParcelId(null);
+                  setSelectedOngoingOrder(null);
+                }}
+              >✕</button>
+            </div>
+            <div className="pos-fullpage-body">
+              <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
             <div className="pos-menu-column">
               {/* Search Menu Panel */}
               <div className="search-bar-container">
@@ -6629,41 +6701,16 @@ export default function AdminPanel({ onLogout }) {
 
                 <div className="products-scroll-grid">
                   {filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch).map((p, pIdx) => (
-                    <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
-                      <div className="product-fast-card-header">
-                        <FoodTypeMark type={p.food_type} className="product-fast-diet" />
-                        <span className="product-fast-serial">
-                          {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
-                          #{p.serial_number}
-                        </span>
-                        <span className="product-fast-name">{p.name}</span>
-                      </div>
-                      <div className="product-partitions-container">
-                        <div
-                          className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
-                          onClick={() => {
-                            addToPOSCart(p, 'Full');
-                            triggerClickFeedback(p.id, 'Full');
-                          }}
-                          style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
-                        >
-                          {p.rate_half && <span className="partition-label">Full</span>}
-                          <span className="partition-price">₹{p.rate_full}</span>
-                        </div>
-                        {p.rate_half ? (
-                          <div
-                            className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
-                            onClick={() => {
-                              addToPOSCart(p, 'Half');
-                              triggerClickFeedback(p.id, 'Half');
-                            }}
-                          >
-                            <span className="partition-label">Half</span>
-                            <span className="partition-price">₹{p.rate_half}</span>
-                          </div>
-                        ) : null}
-                      </div>
-                    </div>
+                    <PosProductCard
+                      key={p.id}
+                      product={p}
+                      isSelected={pIdx === selectedProductIndex}
+                      isClicked={clickedFeedback?.id === p.id}
+                      onAdd={() => {
+                        addToPOSCart(p, 'Full');
+                        triggerClickFeedback(p.id, 'Full');
+                      }}
+                    />
                   ))}
                 </div>
               </div>
@@ -6701,27 +6748,15 @@ export default function AdminPanel({ onLogout }) {
                     </div>
                   ) : (
                     posCart.map((item, index) => (
-                      <div key={index} className="cart-item-row">
-                        <div className="cart-item-info">
-                          <span className="cart-item-name">{item.product.name}</span>
-                          <div className="cart-item-subtext">
-                            {item.product.rate_half ? (
-                              <>
-                                <span>{item.variant}</span>
-                                <span>•</span>
-                              </>
-                            ) : null}
-                            <span>₹{item.rate} each</span>
-                          </div>
-                        </div>
-                        <div className="cart-item-actions">
-                          <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, -1)}>-</button>
-                          <span style={{ minWidth: '20px', textAlign: 'center' }}>{item.quantity}</span>
-                          <button className="cart-qty-btn" onClick={() => adjustPOSQty(index, 1)}>+</button>
-                          <Trash2 size={14} style={{ color: 'var(--danger)', cursor: 'pointer', marginLeft: '10px' }} onClick={() => adjustPOSQty(index, -item.quantity)} />
-                        </div>
-                        <div className="cart-item-price">₹{item.subtotal}</div>
-                      </div>
+                      <PosCartItemRow
+                        key={index}
+                        item={item}
+                        index={index}
+                        onAdjustQty={adjustPOSQty}
+                        onSwitchVariant={(idx, nextVariant) =>
+                          setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant))
+                        }
+                      />
                     ))
                   )}
                 </div>
@@ -6751,15 +6786,17 @@ export default function AdminPanel({ onLogout }) {
                     <button className="btn btn-primary" onClick={handleParcelCheckoutAction} disabled={posCart.length === 0} style={{ gridColumn: selectedOngoingOrder ? '' : 'span 2' }}>
                       Bill (Checkout)
                     </button>
-                    <button className="btn btn-secondary" onClick={() => {
+                    <button className="btn btn-dark btn-sm" onClick={() => {
                       clearPOSCart();
                       setActiveParcelId(null);
                       setSelectedOngoingOrder(null);
                     }} style={{ gridColumn: 'span 2' }}>
-                      Back to Parcels
+                      <ArrowLeft size={14} /> Back to Parcels
                     </button>
                   </div>
                 </div>
+              </div>
+            </div>
               </div>
             </div>
           </div>
@@ -7996,26 +8033,49 @@ export default function AdminPanel({ onLogout }) {
                       No items. Add items using the selector.
                     </div>
                   ) : (
-                    ongoingOrderItems.map((item, index) => (
-                      <div key={index} style={{ background: 'var(--bg-input)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', flexShrink: 0 }}>
-                        <div style={{ flex: 1, marginRight: '8px' }}>
-                          <div style={{ fontWeight: '700', fontSize: '1.05rem', color: 'var(--text-main)' }}>{item.product_name}</div>
-                          <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                            {item.variant ? `${item.variant} • ` : ''}₹{item.rate} each • <strong>Qty: {item.quantity}</strong>
+                    ongoingOrderItems.map((item, index) => {
+                      const matchedProd = products.find(pr => pr.id === item.product_id);
+                      return (
+                        <div key={index} style={{ background: 'var(--bg-input)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', flexShrink: 0 }}>
+                          <div style={{ flex: 1, marginRight: '8px' }}>
+                            <div style={{ fontWeight: '700', fontSize: '1.05rem', color: 'var(--text-main)' }}>{item.product_name}</div>
+                            {matchedProd?.rate_half ? (
+                              <div className="cart-variant-toggle">
+                                <button
+                                  type="button"
+                                  className={`cart-variant-btn ${item.variant !== 'Half' ? 'active' : ''}`}
+                                  onClick={() => setOngoingOrderItems(prev => switchOngoingVariant(prev, index, 'Full', matchedProd))}
+                                >
+                                  Full ₹{matchedProd.rate_full}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`cart-variant-btn ${item.variant === 'Half' ? 'active' : ''}`}
+                                  onClick={() => setOngoingOrderItems(prev => switchOngoingVariant(prev, index, 'Half', matchedProd))}
+                                >
+                                  Half ₹{matchedProd.rate_half}
+                                </button>
+                                <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginLeft: '8px' }}>Qty: {item.quantity}</span>
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: '0.9rem', color: 'var(--text-muted)', marginTop: '4px' }}>
+                                {item.variant ? `${item.variant} • ` : ''}₹{item.rate} each • <strong>Qty: {item.quantity}</strong>
+                              </div>
+                            )}
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center' }}>
+                            <button
+                              className="cart-qty-btn"
+                              style={{ background: 'var(--danger-light)', color: 'var(--danger)', width: '32px', height: '32px', borderRadius: '6px', padding: 0, display: 'flex', justifyContent: 'center', alignItems: 'center' }}
+                              onClick={() => removeOngoingItem(index)}
+                              title="Remove item"
+                            >
+                              <Trash2 size={15} />
+                            </button>
                           </div>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center' }}>
-                          <button
-                            className="cart-qty-btn"
-                            style={{ background: 'var(--danger-light)', color: 'var(--danger)', width: '32px', height: '32px', borderRadius: '6px', padding: 0, display: 'flex', justifyContent: 'center', alignItems: 'center' }}
-                            onClick={() => removeOngoingItem(index)}
-                            title="Remove item"
-                          >
-                            <Trash2 size={15} />
-                          </button>
-                        </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -8087,42 +8147,19 @@ export default function AdminPanel({ onLogout }) {
                     style={{ marginBottom: '12px', padding: '10px 14px', fontSize: '0.95rem', flexShrink: 0 }}
                   />
 
-                  <div className="products-scroll-grid" style={{ flex: 1, overflowY: 'auto', gap: '12px', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', paddingRight: '4px' }}>
+                  <div className="products-scroll-grid" style={{ flex: 1, overflowY: 'auto', gap: '12px', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', padding: '10px 6px 14px' }}>
                     {products
                       .filter(p => matchSearchQuery(p, ongoingProductSearch))
                       .map(p => (
-                        <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''}`} style={{ margin: 0, flexShrink: 0 }}>
-                          <div className="product-fast-card-header">
-                            <FoodTypeMark type={p.food_type} className="product-fast-diet" />
-                            <span className="product-fast-serial">#{p.serial_number}</span>
-                            <span className="product-fast-name" style={{ fontSize: '0.85rem' }}>{p.name}</span>
-                          </div>
-                          <div className="product-partitions-container">
-                            <div
-                              className={`product-partition full ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Full' ? 'clicked-active' : ''}`}
-                              onClick={() => {
-                                addProductToOngoing(p, 'Full');
-                                triggerClickFeedback(p.id, 'Full');
-                              }}
-                              style={!p.rate_half ? { gridColumn: 'span 2', width: '100%' } : {}}
-                            >
-                              {p.rate_half && <span className="partition-label">Full</span>}
-                              <span className="partition-price">₹{p.rate_full}</span>
-                            </div>
-                            {p.rate_half ? (
-                              <div
-                                className={`product-partition half ${clickedFeedback?.id === p.id && clickedFeedback?.variant === 'Half' ? 'clicked-active' : ''}`}
-                                onClick={() => {
-                                  addProductToOngoing(p, 'Half');
-                                  triggerClickFeedback(p.id, 'Half');
-                                }}
-                              >
-                                <span className="partition-label">Half</span>
-                                <span className="partition-price">₹{p.rate_half}</span>
-                              </div>
-                            ) : null}
-                          </div>
-                        </div>
+                        <PosProductCard
+                          key={p.id}
+                          product={p}
+                          isClicked={clickedFeedback?.id === p.id}
+                          onAdd={() => {
+                            addProductToOngoing(p, 'Full');
+                            triggerClickFeedback(p.id, 'Full');
+                          }}
+                        />
                       ))}
                   </div>
                 </div>

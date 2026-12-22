@@ -247,7 +247,7 @@ export default function ReportsPanel({
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="btn btn-dark btn-sm"
             onClick={() => setSelectedReportId(null)}
           >
             <ArrowLeft size={14} /> Reports
