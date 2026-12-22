@@ -262,6 +262,7 @@ export default function AdminPanel({ onLogout }) {
   const [showModalQuickDept, setShowModalQuickDept] = useState(false);
   const [modalQuickDeptInput, setModalQuickDeptInput] = useState('');
   const [categoryDeleteModal, setCategoryDeleteModal] = useState(null); // { name, count, step: 1 | 2 }
+  const [dishDeleteModal, setDishDeleteModal] = useState(null); // product object to confirm delete
   const [portionPickerState, setPortionPickerState] = useState(null); // { product, mode: 'pos' | 'ongoing' }
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
@@ -3875,9 +3876,14 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const deleteProduct = async (id) => {
+  const deleteProduct = async (productOrId) => {
+    const id = typeof productOrId === 'object' ? productOrId?.id : productOrId;
+    const dishName = typeof productOrId === 'object' ? productOrId?.name : null;
+    if (!id) return;
     await supabase.from('products').delete().eq('id', id);
+    setDishDeleteModal(null);
     fetchProducts();
+    triggerNetworkAlert('success', dishName ? `Deleted dish "${dishName}" from menu.` : 'Dish deleted from menu.');
   };
 
   const mergeDiscoveredDepartments = async (incomingDepts = []) => {
@@ -7663,8 +7669,8 @@ export default function AdminPanel({ onLogout }) {
                               <button
                                 type="button"
                                 className="btn btn-danger btn-xs"
-                                onClick={() => deleteProduct(p.id)}
-                                title="Delete dish"
+                                onClick={() => setDishDeleteModal(p)}
+                                title={`Delete ${p.name}`}
                               >
                                 <Trash2 size={12} />
                               </button>
@@ -9756,6 +9762,67 @@ export default function AdminPanel({ onLogout }) {
                 </div>
               </>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- DELETE DISH CONFIRMATION POP-UP -------------------- */}
+      {dishDeleteModal && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1250 }}
+          onClick={() => setDishDeleteModal(null)}
+        >
+          <div className="modal-content" style={{ maxWidth: '410px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#fee2e2', color: '#dc2626', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Trash2 size={17} />
+                </span>
+                <h3 className="modal-title" style={{ margin: 0, fontSize: '1.05rem', color: '#b91c1c' }}>
+                  Delete Dish?
+                </h3>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setDishDeleteModal(null)}>✕</button>
+            </div>
+
+            <div style={{ padding: '10px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                <FoodTypeMark type={dishDeleteModal.food_type} />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-main)' }}>
+                    #{dishDeleteModal.serial_number} · {dishDeleteModal.name}
+                  </div>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                    {dishDeleteModal.department || 'General'}
+                  </div>
+                </div>
+              </div>
+              <div className="tabular-nums" style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-main)', flexShrink: 0 }}>
+                ₹{dishDeleteModal.rate_full}{dishDeleteModal.rate_half ? ` / ₹${dishDeleteModal.rate_half}` : ''}
+              </div>
+            </div>
+
+            <p style={{ margin: '12px 0 0 0', fontSize: '0.86rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              Are you sure you want to remove this dish from your POS menu?
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '18px' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setDishDeleteModal(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => deleteProduct(dishDeleteModal)}
+              >
+                <Trash2 size={14} /> Yes, Delete Dish
+              </button>
+            </div>
           </div>
         </div>
       )}
