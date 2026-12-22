@@ -1,3 +1,5 @@
+import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
+
 /**
  * Local Disk Database Adapter + Hybrid Plan 2 Waiter Relay Engine.
  * All operational restaurant data (settings, menu, waiters, orders, grocery, expenses)
@@ -88,18 +90,22 @@ function buildDefaultDatabase(ctx) {
         gst_rate: 5,
         gst_mode: 'exclusive',
         payment_fees: { cash: 0, upi: 0, card: 1.8 },
-        departments: ['General', 'Starters', 'Main Course', 'Breads', 'Beverages', 'Desserts'],
+        departments: [...DEMO_DEPARTMENTS],
         expense_categories: ['Grocery', 'Staff', 'Gas & Fuel', 'Utilities', 'Maintenance', 'Other'],
       },
     ],
-    products: [],
+    products: DEMO_50_DISHES.map((d, idx) => ({
+      id: idx + 1,
+      ...d,
+      created_at: new Date().toISOString(),
+    })),
     waiters: [{ id: 1, name: 'Captain 1', mobile: '', passkey: '1234', created_at: new Date().toISOString() }],
     orders: [],
     order_items: [],
     grocery_inventory: [],
     expenses: [],
     _nextIds: {
-      products: 1,
+      products: DEMO_50_DISHES.length + 1,
       waiters: 2,
       orders: 1,
       order_items: 1,
@@ -136,6 +142,7 @@ function normalizeDatabase(raw, ctx) {
     products: (Array.isArray(raw.products) ? raw.products : []).map((p) => ({
       ...p,
       department: p.department || 'General',
+      food_type: p.food_type || 'Veg',
     })),
     waiters: Array.isArray(raw.waiters) && raw.waiters.length > 0 ? raw.waiters : base.waiters,
     orders: Array.isArray(raw.orders) ? raw.orders : [],

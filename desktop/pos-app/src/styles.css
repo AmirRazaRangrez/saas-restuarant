@@ -470,16 +470,18 @@ h6 {
 /* Fast Search Bar */
 .search-bar-container {
   display: flex;
-  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
   background: var(--bg-panel);
-  padding: 12px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
 }
 
 .search-input-wrapper {
   position: relative;
-  flex-grow: 1;
+  flex: 1 1 220px;
 }
 
 .search-input-icon {
@@ -1821,4 +1823,95 @@ h6 {
   box-shadow: 0 2px 4px rgba(0,0,0,0.3);
   display: inline-block;
   margin: 2px;
+}
+
+/* FSSAI Dietary Indicators & Segmented Filter Pills */
+.diet-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  background: #ffffff;
+  border: 1.5px solid #16a34a;
+  flex-shrink: 0;
+}
+
+.diet-mark-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #16a34a;
+}
+
+.diet-mark-nonveg {
+  border-color: #dc2626;
+}
+
+.diet-mark-nonveg .diet-mark-dot {
+  background: #dc2626;
+}
+
+.diet-mark-egg {
+  border-color: #d97706;
+}
+
+.diet-mark-egg .diet-mark-dot {
+  background: #d97706;
+}
+
+.product-fast-diet {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+}
+
+.diet-filter-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px;
+  flex-shrink: 0;
+}
+
+.diet-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+  white-space: nowrap;
+}
+
+.diet-filter-pill:hover {
+  color: var(--text-main);
+}
+
+.diet-filter-pill.active {
+  background: #ffffff;
+  color: var(--text-main);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+}
+
+.diet-filter-pill.active.diet-pill-veg {
+  color: #15803d;
+}
+
+.diet-filter-pill.active.diet-pill-nonveg {
+  color: #b91c1c;
+}
+
+.diet-filter-pill.active.diet-pill-egg {
+  color: #b45309;
 }

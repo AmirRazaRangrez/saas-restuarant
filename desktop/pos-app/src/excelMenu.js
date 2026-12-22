@@ -5,6 +5,7 @@ const SAMPLE_ROWS = [
     'Serial Number': '101',
     'Dish Name': 'Paneer Tikka Masala',
     Department: 'Main Course',
+    'Food Type': 'Veg',
     'Full Rate': 260,
     'Half Rate': 150,
     'Best Selling': 'Yes',
@@ -12,17 +13,39 @@ const SAMPLE_ROWS = [
   },
   {
     'Serial Number': '102',
-    'Dish Name': 'Butter Naan',
-    Department: 'Breads',
-    'Full Rate': 45,
-    'Half Rate': '',
-    'Best Selling': 'No',
+    'Dish Name': 'Butter Chicken',
+    Department: 'Main Course',
+    'Food Type': 'Non-Veg',
+    'Full Rate': 320,
+    'Half Rate': 185,
+    'Best Selling': 'Yes',
     'Print KOT': 'Yes',
   },
   {
     'Serial Number': '103',
+    'Dish Name': 'Egg Masala Curry',
+    Department: 'Main Course',
+    'Food Type': 'Egg',
+    'Full Rate': 190,
+    'Half Rate': 110,
+    'Best Selling': 'No',
+    'Print KOT': 'Yes',
+  },
+  {
+    'Serial Number': '104',
+    'Dish Name': 'Butter Naan',
+    Department: 'Breads',
+    'Food Type': 'Veg',
+    'Full Rate': 50,
+    'Half Rate': '',
+    'Best Selling': 'Yes',
+    'Print KOT': 'Yes',
+  },
+  {
+    'Serial Number': '105',
     'Dish Name': 'Mineral Water (1L)',
     Department: 'Beverages',
+    'Food Type': 'Veg',
     'Full Rate': 25,
     'Half Rate': '',
     'Best Selling': 'No',
@@ -38,6 +61,23 @@ function parseBooleanCell(value, defaultValue) {
   if (['yes', 'true', '1', 'y'].includes(normalized)) return true;
   if (['no', 'false', '0', 'n'].includes(normalized)) return false;
   return defaultValue;
+}
+
+export function normalizeFoodType(value, fallbackDishName = '') {
+  const s = String(value || '').trim().toLowerCase();
+  if (s) {
+    if (s.includes('non') || s === 'nv' || s === 'nonveg' || /\b(chicken|mutton|fish|meat|prawn|prawns|seafood|keema|lamb)\b/.test(s)) {
+      return 'Non-Veg';
+    }
+    if (/\begg\b/.test(s) || s.includes('eggetarian') || s.includes('omelette')) {
+      return 'Egg';
+    }
+    return 'Veg';
+  }
+  const nameHint = String(fallbackDishName || '').trim().toLowerCase();
+  if (/\b(chicken|mutton|fish|meat|prawn|prawns|seafood|keema|lamb)\b/.test(nameHint)) return 'Non-Veg';
+  if (/\b(egg|eggs|omelette)\b/.test(nameHint)) return 'Egg';
+  return 'Veg';
 }
 
 function pickCell(row, candidates) {
@@ -58,7 +98,8 @@ function pickCell(row, candidates) {
 }
 
 /**
- * Downloads a pre-formatted Excel sample template for first-time bulk menu onboarding.
+ * Downloads a pre-formatted Excel sample template showing Veg/Non-Veg/Egg, Departments,
+ * Half/Full vs Single Rate, and KOT routing.
  */
 export function downloadSampleMenuExcel() {
   const worksheet = XLSX.utils.json_to_sheet(SAMPLE_ROWS);
@@ -67,7 +108,8 @@ export function downloadSampleMenuExcel() {
     { wch: 28 },
     { wch: 18 },
     { wch: 14 },
-    { wch: 14 },
+    { wch: 12 },
+    { wch: 12 },
     { wch: 14 },
     { wch: 12 },
   ];
@@ -84,6 +126,7 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
     'Serial Number': String(item.serial_number ?? ''),
     'Dish Name': String(item.name ?? ''),
     Department: String(item.department || 'General'),
+    'Food Type': String(item.food_type || 'Veg'),
     'Full Rate': Number(item.rate_full || 0),
     'Half Rate': item.rate_half ? Number(item.rate_half) : '',
     'Best Selling': item.is_best_selling ? 'Yes' : 'No',
@@ -96,7 +139,8 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
     { wch: 30 },
     { wch: 18 },
     { wch: 14 },
-    { wch: 14 },
+    { wch: 12 },
+    { wch: 12 },
     { wch: 14 },
     { wch: 12 },
   ];
@@ -113,24 +157,30 @@ export function exportMenuToExcel(products, restaurantName = 'Restaurant') {
 }
 
 /**
- * Parses an uploaded .xlsx, .xls, or .csv sheet into validated POS product rows.
+ * Parses an uploaded .xlsx, .xls, or .csv sheet into validated POS product rows + discovered departments.
  */
-export function parseMenuExcelBuffer(arrayBuffer) {
+export function parseMenuExcelBuffer(arrayBuffer, existingProducts = []) {
   const workbook = XLSX.read(arrayBuffer, { type: 'array' });
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) {
-    return { validRows: [], errors: ['The uploaded spreadsheet contains no sheets.'] };
+    return { validRows: [], discoveredDepartments: [], errors: ['The uploaded spreadsheet contains no sheets.'] };
   }
 
   const sheet = workbook.Sheets[firstSheetName];
   const rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
   if (!Array.isArray(rawRows) || rawRows.length === 0) {
-    return { validRows: [], errors: ['No product rows found in the spreadsheet.'] };
+    return { validRows: [], discoveredDepartments: [], errors: ['No product rows found in the spreadsheet.'] };
   }
 
   const validRows = [];
   const errors = [];
   const seenSerials = new Set();
+  const discoveredDepts = new Set();
+
+  let autoSerialCursor = (existingProducts || []).reduce((max, p) => {
+    const n = parseInt(p.serial_number, 10);
+    return Number.isFinite(n) && n > max ? n : max;
+  }, 100);
 
   rawRows.forEach((rawRow, idx) => {
     const rowNumber = idx + 2;
@@ -140,6 +190,7 @@ export function parseMenuExcelBuffer(arrayBuffer) {
     const rawDept = String(
       pickCell(rawRow, ['Department', 'Category', 'Dept', 'Group', 'Kitchen'])
     ).trim();
+    const rawFoodType = pickCell(rawRow, ['Food Type', 'Dietary', 'Diet', 'Veg / Non-Veg', 'Veg', 'Type']);
     const rawSerial = String(
       pickCell(rawRow, ['Serial Number', 'Serial', 'Code', 'Item Code', 'No'])
     ).trim();
@@ -160,7 +211,11 @@ export function parseMenuExcelBuffer(arrayBuffer) {
       return;
     }
 
-    const serialNumber = rawSerial || String(101 + idx);
+    let serialNumber = rawSerial;
+    if (!serialNumber) {
+      autoSerialCursor += 1;
+      serialNumber = String(autoSerialCursor);
+    }
     const dedupKey = serialNumber.toLowerCase();
     if (seenSerials.has(dedupKey)) {
       errors.push(`Row ${rowNumber} (${rawName}): Duplicate Serial Number "${serialNumber}" skipped.`);
@@ -170,10 +225,13 @@ export function parseMenuExcelBuffer(arrayBuffer) {
 
     const parsedHalf = rawHalf !== '' ? Number(rawHalf) : null;
     const rateHalf = parsedHalf && Number.isFinite(parsedHalf) && parsedHalf > 0 ? parsedHalf : null;
+    const cleanDept = rawDept || 'General';
+    discoveredDepts.add(cleanDept);
 
     validRows.push({
       name: rawName,
-      department: rawDept || 'General',
+      department: cleanDept,
+      food_type: normalizeFoodType(rawFoodType, rawName),
       serial_number: serialNumber,
       rate_full: rateFull,
       rate_half: rateHalf,
@@ -182,5 +240,9 @@ export function parseMenuExcelBuffer(arrayBuffer) {
     });
   });
 
-  return { validRows, errors };
+  return {
+    validRows,
+    discoveredDepartments: Array.from(discoveredDepts),
+    errors,
+  };
 }

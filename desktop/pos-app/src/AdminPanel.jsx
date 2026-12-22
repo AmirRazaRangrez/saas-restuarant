@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMe
 import { supabase } from './supabaseClient';
 import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
+import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import KdsWaiterPanel from './KdsWaiterPanel';
@@ -43,6 +44,45 @@ const matchSearchQuery = (product, query) => {
   }
   return false;
 };
+
+const FOOD_TYPE_OPTIONS = ['All', 'Veg', 'Non-Veg', 'Egg'];
+
+const FoodTypeMark = ({ type, className = '' }) => {
+  const clean = String(type || 'Veg').trim();
+  const variantClass = clean === 'Non-Veg' ? 'diet-mark-nonveg' : clean === 'Egg' ? 'diet-mark-egg' : 'diet-mark-veg';
+  return (
+    <span className={`diet-mark ${variantClass} ${className}`.trim()} title={clean} aria-label={clean}>
+      <span className="diet-mark-dot" />
+    </span>
+  );
+};
+
+const DietFilterBar = ({ value, onChange }) => (
+  <div className="diet-filter-bar" role="group" aria-label="Filter dishes by food type">
+    {FOOD_TYPE_OPTIONS.map(opt => {
+      const cls = opt === 'Veg' ? 'diet-pill-veg' : opt === 'Non-Veg' ? 'diet-pill-nonveg' : opt === 'Egg' ? 'diet-pill-egg' : '';
+      return (
+        <button
+          key={opt}
+          type="button"
+          className={`diet-filter-pill ${cls} ${value === opt ? 'active' : ''}`}
+          onClick={() => onChange(opt)}
+        >
+          {opt !== 'All' && <FoodTypeMark type={opt} />}
+          <span>{opt}</span>
+        </button>
+      );
+    })}
+  </div>
+);
+
+const filterPosProducts = (list, deptFilter, foodTypeFilter, query) =>
+  list.filter(p => {
+    if (deptFilter === 'Best Sellers' && !p.is_best_selling) return false;
+    if (deptFilter !== 'All' && deptFilter !== 'Best Sellers' && (p.department || 'General') !== deptFilter) return false;
+    if (foodTypeFilter && foodTypeFilter !== 'All' && (p.food_type || 'Veg') !== foodTypeFilter) return false;
+    return matchSearchQuery(p, query);
+  });
 
 const isParcel = (section) => {
   if (!section) return false;
@@ -140,10 +180,11 @@ export default function AdminPanel({ onLogout }) {
   // Products CRUD State
   const [products, setProducts] = useState([]);
   const [editingProduct, setEditingProduct] = useState(null);
-  const [productForm, setProductForm] = useState({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+  const [productForm, setProductForm] = useState({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
   const [pricingMode, setPricingMode] = useState('single'); // 'single' or 'double'
   const [activeDepartmentFilter, setActiveDepartmentFilter] = useState('All');
-  const [departmentsList, setDepartmentsList] = useState(['General', 'Starters', 'Main Course', 'Breads', 'Beverages', 'Desserts']);
+  const [activeFoodTypeFilter, setActiveFoodTypeFilter] = useState('All');
+  const [departmentsList, setDepartmentsList] = useState([...DEMO_DEPARTMENTS]);
   const [newDeptInput, setNewDeptInput] = useState('');
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
@@ -3170,7 +3211,7 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const handlePOSInputKeyDown = (e) => {
-    const filtered = products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch));
+    const filtered = filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch);
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedProductIndex(prev => Math.min(filtered.length - 1, prev + 1));
@@ -3613,6 +3654,7 @@ export default function AdminPanel({ onLogout }) {
       const payload = {
         name: productForm.name,
         department: productForm.department || 'General',
+        food_type: productForm.food_type || 'Veg',
         serial_number: productForm.serial_number,
         rate_full: parseFloat(productForm.rate_full),
         rate_half: pricingMode === 'double' && productForm.rate_half ? parseFloat(productForm.rate_half) : null,
@@ -3626,7 +3668,7 @@ export default function AdminPanel({ onLogout }) {
         await supabase.from('products').insert(payload);
       }
 
-      setProductForm({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+      setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
       setPricingMode('single');
       setEditingProduct(null);
       fetchProducts();
@@ -3641,6 +3683,24 @@ export default function AdminPanel({ onLogout }) {
     fetchProducts();
   };
 
+  const mergeDiscoveredDepartments = async (incomingDepts = []) => {
+    const merged = [...departmentsList];
+    let addedCount = 0;
+    incomingDepts.forEach(dept => {
+      const clean = String(dept || '').trim();
+      if (clean && !merged.includes(clean)) {
+        merged.push(clean);
+        addedCount += 1;
+      }
+    });
+    if (addedCount > 0) {
+      await supabase.from('settings').update({ departments: merged }).eq('id', 1);
+      setDepartmentsList(merged);
+      setSettingsObj(prev => ({ ...prev, departments: merged }));
+    }
+    return addedCount;
+  };
+
   const handleBulkExcelUpload = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -3648,7 +3708,7 @@ export default function AdminPanel({ onLogout }) {
 
     try {
       const buffer = await file.arrayBuffer();
-      const { validRows, errors } = parseMenuExcelBuffer(buffer);
+      const { validRows, discoveredDepartments, errors } = parseMenuExcelBuffer(buffer, products);
       if (validRows.length === 0) {
         triggerNetworkAlert('error', errors[0] || 'No valid menu items found in this Excel/CSV file.');
         return;
@@ -3659,12 +3719,29 @@ export default function AdminPanel({ onLogout }) {
         .upsert(validRows, { onConflict: 'serial_number' });
       if (error) throw error;
 
+      const addedDepts = await mergeDiscoveredDepartments(discoveredDepartments);
       fetchProducts();
+      const deptNote = addedDepts > 0 ? ` • ${addedDepts} new department(s) added` : '';
       const errNote = errors.length > 0 ? ` (${errors.length} skipped rows)` : '';
-      triggerNetworkAlert('success', `Imported / updated ${validRows.length} menu item(s) from Excel${errNote}.`);
+      triggerNetworkAlert('success', `Imported / updated ${validRows.length} dish(es) from Excel${deptNote}${errNote}.`);
     } catch (err) {
       console.error('Excel menu import error:', err);
       triggerNetworkAlert('error', 'Failed to parse Excel file: ' + (err.message || 'Invalid format'));
+    }
+  };
+
+  const handleLoadDemo50Dishes = async () => {
+    try {
+      const { error } = await supabase
+        .from('products')
+        .upsert(DEMO_50_DISHES, { onConflict: 'serial_number' });
+      if (error) throw error;
+      await mergeDiscoveredDepartments(DEMO_DEPARTMENTS);
+      fetchProducts();
+      triggerNetworkAlert('success', `Loaded ${DEMO_50_DISHES.length} demo dishes (#101-#150) across 8 departments!`);
+    } catch (err) {
+      console.error('Failed to load 50 demo dishes:', err);
+      triggerNetworkAlert('error', 'Could not load 50 demo dishes: ' + (err.message || 'Error'));
     }
   };
 
@@ -5772,6 +5849,7 @@ export default function AdminPanel({ onLogout }) {
                           autoFocus
                         />
                       </div>
+                      <DietFilterBar value={activeFoodTypeFilter} onChange={setActiveFoodTypeFilter} />
                     </div>
 
                     {/* Left Department Rail + Dish Tiles */}
@@ -5790,9 +5868,10 @@ export default function AdminPanel({ onLogout }) {
                       </div>
 
                       <div className="products-scroll-grid">
-                        {products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                        {filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch).map((p, pIdx) => (
                           <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
                             <div className="product-fast-card-header">
+                              <FoodTypeMark type={p.food_type} className="product-fast-diet" />
                               <span className="product-fast-serial">
                                 {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
                                 #{p.serial_number}
@@ -6530,6 +6609,7 @@ export default function AdminPanel({ onLogout }) {
                     autoFocus
                   />
                 </div>
+                <DietFilterBar value={activeFoodTypeFilter} onChange={setActiveFoodTypeFilter} />
               </div>
 
               {/* Left Department Rail + Dish Tiles */}
@@ -6548,9 +6628,10 @@ export default function AdminPanel({ onLogout }) {
                 </div>
 
                 <div className="products-scroll-grid">
-                  {products.filter(p => (activeDepartmentFilter === 'All' ? true : activeDepartmentFilter === 'Best Sellers' ? p.is_best_selling : (p.department || 'General') === activeDepartmentFilter) && matchSearchQuery(p, posSearch)).map((p, pIdx) => (
+                  {filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch).map((p, pIdx) => (
                     <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''} ${pIdx === selectedProductIndex ? 'keyboard-selected-card' : ''}`}>
                       <div className="product-fast-card-header">
+                        <FoodTypeMark type={p.food_type} className="product-fast-diet" />
                         <span className="product-fast-serial">
                           {p.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
                           #{p.serial_number}
@@ -7157,6 +7238,15 @@ export default function AdminPanel({ onLogout }) {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
+                      onClick={handleLoadDemo50Dishes}
+                      title="Load or restore 50 sample Indian restaurant dishes (#101-#150)"
+                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                    >
+                      <Star size={14} /> Load 50 Demo Dishes
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
                       onClick={() => downloadSampleMenuExcel()}
                       title="Download starter Excel menu template"
                       style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
@@ -7191,6 +7281,13 @@ export default function AdminPanel({ onLogout }) {
                   </div>
                 </div>
 
+                <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: 'var(--bg-input)', border: '1px solid var(--border)', fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+                  <strong style={{ color: 'var(--text-main)' }}>Bulk Excel Columns:</strong>{' '}
+                  <code>Serial Number</code> · <code>Dish Name</code> · <code>Department</code> (new ones auto-added) ·{' '}
+                  <code>Food Type</code> (Veg / Non-Veg / Egg) · <code>Full Rate</code> ·{' '}
+                  <code>Half Rate</code> (blank = Single Price, filled = Half &amp; Full) · <code>Best Selling</code> · <code>Print KOT</code> (Yes/No)
+                </div>
+
                 <form onSubmit={saveProduct} style={{ marginTop: '16px', borderBottom: '1px solid var(--border)', paddingBottom: '20px', marginBottom: '20px' }}>
                   <div className="form-group">
                     <label className="form-label">Dish / Product Name</label>
@@ -7204,7 +7301,7 @@ export default function AdminPanel({ onLogout }) {
                     />
                   </div>
 
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
                     <div className="form-group">
                       <label className="form-label">Serial Number (Code)</label>
                       <input
@@ -7231,16 +7328,29 @@ export default function AdminPanel({ onLogout }) {
                     </div>
 
                     <div className="form-group">
+                      <label className="form-label">Food Type (Dietary)</label>
+                      <select
+                        className="input-field"
+                        value={productForm.food_type || 'Veg'}
+                        onChange={e => setProductForm({ ...productForm, food_type: e.target.value })}
+                      >
+                        <option value="Veg">Veg</option>
+                        <option value="Non-Veg">Non-Veg</option>
+                        <option value="Egg">Egg</option>
+                      </select>
+                    </div>
+
+                    <div className="form-group">
                       <label className="form-label">Best Selling Pinned</label>
-                      <div style={{ display: 'flex', alignItems: 'center', height: '100%', paddingLeft: '8px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', height: '40px', paddingLeft: '4px' }}>
                         <input
                           type="checkbox"
                           id="best-selling-check"
                           checked={productForm.is_best_selling}
                           onChange={e => setProductForm({ ...productForm, is_best_selling: e.target.checked })}
-                          style={{ width: '20px', height: '20px', cursor: 'pointer' }}
+                          style={{ width: '18px', height: '18px', cursor: 'pointer' }}
                         />
-                        <label htmlFor="best-selling-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>Pin to Top</label>
+                        <label htmlFor="best-selling-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.88rem' }}>Pin to Top</label>
                       </div>
                     </div>
                   </div>
@@ -7329,7 +7439,7 @@ export default function AdminPanel({ onLogout }) {
                         className="btn btn-secondary"
                         onClick={() => {
                           setEditingProduct(null);
-                          setProductForm({ name: '', department: 'General', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
+                          setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
                           setPricingMode('single');
                         }}
                       >
@@ -7344,7 +7454,11 @@ export default function AdminPanel({ onLogout }) {
                   {products.map(p => (
                     <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '10px 14px', borderRadius: '8px', marginBottom: '8px' }}>
                       <div>
-                        <div style={{ fontWeight: 600 }}>#{p.serial_number} - {p.name} <span className="badge badge-blue" style={{ fontSize: '0.7rem', marginLeft: '6px' }}>{p.department || 'General'}</span></div>
+                        <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <FoodTypeMark type={p.food_type} />
+                          <span>#{p.serial_number} - {p.name}</span>
+                          <span className="badge badge-blue" style={{ fontSize: '0.7rem' }}>{p.department || 'General'}</span>
+                        </div>
                         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Full: ₹{p.rate_full} {p.rate_half ? `| Half: ₹${p.rate_half}` : ''} {p.is_best_selling ? '(Best Selling) ' : ''}{p.print_kot === false ? '• (No KOT)' : ''}</div>
                       </div>
                       <div>
@@ -7353,6 +7467,7 @@ export default function AdminPanel({ onLogout }) {
                           setProductForm({
                             name: p.name,
                             department: p.department || 'General',
+                            food_type: p.food_type || 'Veg',
                             serial_number: p.serial_number,
                             rate_full: p.rate_full,
                             rate_half: p.rate_half || '',
@@ -7978,6 +8093,7 @@ export default function AdminPanel({ onLogout }) {
                       .map(p => (
                         <div key={p.id} className={`product-fast-card ${p.is_best_selling ? 'best-seller-card' : ''}`} style={{ margin: 0, flexShrink: 0 }}>
                           <div className="product-fast-card-header">
+                            <FoodTypeMark type={p.food_type} className="product-fast-diet" />
                             <span className="product-fast-serial">#{p.serial_number}</span>
                             <span className="product-fast-name" style={{ fontSize: '0.85rem' }}>{p.name}</span>
                           </div>
