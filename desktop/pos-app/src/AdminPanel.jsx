@@ -85,7 +85,7 @@ const filterPosProducts = (list, deptFilter, foodTypeFilter, query) =>
     return matchSearchQuery(p, query);
   });
 
-const PosProductCard = ({ product, isSelected = false, isClicked = false, onAdd }) => (
+const PosProductCard = ({ product, isSelected = false, isClicked = false, inCartQty = 0, onAdd }) => (
   <div
     role="button"
     tabIndex={0}
@@ -96,21 +96,19 @@ const PosProductCard = ({ product, isSelected = false, isClicked = false, onAdd 
         onAdd();
       }
     }}
-    className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
+    className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${inCartQty > 0 ? 'in-cart-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
   >
     <div className="product-fast-card-header">
       <FoodTypeMark type={product.food_type} className="product-fast-diet" />
       <span className="product-fast-serial">
         {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
         #{product.serial_number}
+        {inCartQty > 0 && <span className="product-cart-qty-badge">{inCartQty}×</span>}
       </span>
       <span className="product-fast-name">{product.name}</span>
     </div>
     <div className="product-price-footer">
       <span className="product-price-main">₹{product.rate_full}</span>
-      {product.rate_half ? (
-        <span className="product-half-hint">Half ₹{product.rate_half}</span>
-      ) : null}
     </div>
   </div>
 );
@@ -257,6 +255,13 @@ export default function AdminPanel({ onLogout }) {
   const [activeFoodTypeFilter, setActiveFoodTypeFilter] = useState('All');
   const [departmentsList, setDepartmentsList] = useState([...DEMO_DEPARTMENTS]);
   const [newDeptInput, setNewDeptInput] = useState('');
+  const [menuMgrCategory, setMenuMgrCategory] = useState('All');
+  const [menuMgrSearch, setMenuMgrSearch] = useState('');
+  const [menuMgrFoodFilter, setMenuMgrFoodFilter] = useState('All');
+  const [isDishModalOpen, setIsDishModalOpen] = useState(false);
+  const [showModalQuickDept, setShowModalQuickDept] = useState(false);
+  const [modalQuickDeptInput, setModalQuickDeptInput] = useState('');
+  const [portionPickerState, setPortionPickerState] = useState(null); // { product, mode: 'pos' | 'ongoing' }
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
   const [expenseCategories, setExpenseCategories] = useState(['Grocery', 'Staff', 'Gas & Fuel', 'Utilities', 'Maintenance', 'Other']);
@@ -3293,7 +3298,7 @@ export default function AdminPanel({ onLogout }) {
       e.preventDefault();
       if (filtered.length > 0) {
         const productToAdd = filtered[selectedProductIndex] || filtered[0];
-        addToPOSCart(productToAdd, 'Full');
+        handleDishCardSelect(productToAdd, 'pos');
         setPosSearch('');
         setSelectedProductIndex(0);
       }
@@ -3302,27 +3307,48 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
+  const inCartQtyMap = useMemo(() => {
+    const map = new Map();
+    posCart.forEach(item => {
+      const id = item.product?.id;
+      if (id !== undefined && id !== null) {
+        map.set(id, (map.get(id) || 0) + Number(item.quantity || 0));
+      }
+    });
+    return map;
+  }, [posCart]);
+
+  const ongoingQtyMap = useMemo(() => {
+    const map = new Map();
+    ongoingOrderItems.forEach(item => {
+      if (item.product_id !== undefined && item.product_id !== null) {
+        map.set(item.product_id, (map.get(item.product_id) || 0) + Number(item.quantity || 0));
+      }
+    });
+    return map;
+  }, [ongoingOrderItems]);
+
   // POS Cart functions
   const addToPOSCart = (product, variant = 'Full') => {
     const actualVariant = product.rate_half ? variant : '';
     const rate = actualVariant === 'Half' ? product.rate_half : product.rate_full;
-    const existing = posCart.find(item => item.product.id === product.id && item.variant === actualVariant);
-
-    if (existing) {
-      setPosCart(posCart.map(item =>
-        (item.product.id === product.id && item.variant === actualVariant)
-          ? { ...item, quantity: item.quantity + 1, subtotal: (item.quantity + 1) * rate }
-          : item
-      ));
-    } else {
-      setPosCart([...posCart, {
+    setPosCart(prev => {
+      const existing = prev.find(item => item.product.id === product.id && item.variant === actualVariant);
+      if (existing) {
+        return prev.map(item =>
+          (item.product.id === product.id && item.variant === actualVariant)
+            ? { ...item, quantity: item.quantity + 1, subtotal: (item.quantity + 1) * rate }
+            : item
+        );
+      }
+      return [...prev, {
         product,
         variant: actualVariant,
         quantity: 1,
         rate,
         subtotal: rate
-      }]);
-    }
+      }];
+    });
   };
 
   const adjustPOSQty = (index, delta) => {
@@ -3354,6 +3380,57 @@ export default function AdminPanel({ onLogout }) {
     const nextVariant = item.variant === 'Full' ? 'Half' : 'Full';
     setPosCart(prev => switchPosCartVariant(prev, prev.length - 1, nextVariant));
   };
+
+  const handleDishCardSelect = (product, mode = 'pos') => {
+    if (!product) return;
+    if (Number(product.rate_half) > 0) {
+      setPortionPickerState({ product, mode });
+      return;
+    }
+    if (mode === 'ongoing') {
+      addProductToOngoing(product, 'Full');
+    } else {
+      addToPOSCart(product, 'Full');
+    }
+    triggerClickFeedback(product.id, 'Full');
+  };
+
+  const confirmPortionSelection = (variant) => {
+    if (!portionPickerState?.product) return;
+    const { product, mode } = portionPickerState;
+    if (mode === 'ongoing') {
+      addProductToOngoing(product, variant);
+    } else {
+      addToPOSCart(product, variant);
+    }
+    triggerClickFeedback(product.id, variant);
+    setPortionPickerState(null);
+    if (mode === 'pos') {
+      setTimeout(() => posSearchInputRef.current?.focus(), 20);
+    }
+  };
+
+  const confirmPortionRef = useRef(confirmPortionSelection);
+  confirmPortionRef.current = confirmPortionSelection;
+
+  useEffect(() => {
+    if (!portionPickerState) return;
+    const onPortionKey = (e) => {
+      const key = e.key.toLowerCase();
+      if (key === 'f' || key === 'enter') {
+        e.preventDefault();
+        confirmPortionRef.current('Full');
+      } else if (key === 'h') {
+        e.preventDefault();
+        confirmPortionRef.current('Half');
+      } else if (key === 'escape') {
+        e.preventDefault();
+        setPortionPickerState(null);
+      }
+    };
+    window.addEventListener('keydown', onPortionKey);
+    return () => window.removeEventListener('keydown', onPortionKey);
+  }, [portionPickerState]);
 
   const clearPOSCart = () => {
     setPosCart([]);
@@ -3735,10 +3812,65 @@ export default function AdminPanel({ onLogout }) {
       setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
       setPricingMode('single');
       setEditingProduct(null);
+      setIsDishModalOpen(false);
+      setShowModalQuickDept(false);
       fetchProducts();
+      triggerNetworkAlert('success', editingProduct ? `Updated "${payload.name}"` : `Added "${payload.name}" to ${payload.department}`);
     } catch (err) {
       console.error(err);
       triggerNetworkAlert('error', 'Error saving product. Serial number might be duplicate.');
+    }
+  };
+
+  const openAddDishModal = (presetCategory = menuMgrCategory) => {
+    const maxSerial = products.reduce((max, p) => {
+      const n = parseInt(p.serial_number, 10);
+      return Number.isFinite(n) && n > max ? n : max;
+    }, 100);
+    const defaultDept = presetCategory && presetCategory !== 'All' && presetCategory !== 'Best Sellers'
+      ? presetCategory
+      : (departmentsList[0] || 'General');
+    setEditingProduct(null);
+    setProductForm({
+      name: '',
+      department: defaultDept,
+      food_type: 'Veg',
+      serial_number: String(maxSerial + 1),
+      rate_full: '',
+      rate_half: '',
+      is_best_selling: false,
+      print_kot: true
+    });
+    setPricingMode('single');
+    setShowModalQuickDept(false);
+    setModalQuickDeptInput('');
+    setIsDishModalOpen(true);
+  };
+
+  const openEditDishModal = (p) => {
+    setEditingProduct(p);
+    setProductForm({
+      name: p.name,
+      department: p.department || 'General',
+      food_type: p.food_type || 'Veg',
+      serial_number: p.serial_number,
+      rate_full: p.rate_full,
+      rate_half: p.rate_half || '',
+      is_best_selling: p.is_best_selling,
+      print_kot: p.print_kot !== false
+    });
+    setPricingMode(p.rate_half ? 'double' : 'single');
+    setShowModalQuickDept(false);
+    setModalQuickDeptInput('');
+    setIsDishModalOpen(true);
+  };
+
+  const toggleProductBestSeller = async (p) => {
+    try {
+      await supabase.from('products').update({ is_best_selling: !p.is_best_selling }).eq('id', p.id);
+      fetchProducts();
+    } catch (err) {
+      console.error('Failed to toggle best seller:', err);
     }
   };
 
@@ -4188,16 +4320,29 @@ export default function AdminPanel({ onLogout }) {
     triggerNetworkAlert('success', 'GST Tax & Gateway Fee settings saved!');
   };
 
-  const addDepartment = () => {
-    const clean = newDeptInput.trim();
-    if (!clean || departmentsList.some(d => d.toLowerCase() === clean.toLowerCase())) return;
+  const addDepartment = (customName) => {
+    const clean = String(typeof customName === 'string' ? customName : newDeptInput).trim();
+    if (!clean) return null;
+    const existing = departmentsList.find(d => d.toLowerCase() === clean.toLowerCase());
+    if (existing) return existing;
     const updated = [...departmentsList, clean];
     saveSettings('departments', updated);
-    setNewDeptInput('');
+    if (typeof customName !== 'string') setNewDeptInput('');
+    triggerNetworkAlert('success', `Category "${clean}" added`);
+    return clean;
   };
 
-  const removeDepartment = (d) => {
+  const removeDepartment = async (d) => {
+    if (d === 'General') return;
     const updated = departmentsList.filter(item => item !== d);
+    const affected = products.filter(p => (p.department || 'General') === d);
+    if (affected.length > 0) {
+      await Promise.all(
+        affected.map(p => supabase.from('products').update({ department: 'General' }).eq('id', p.id))
+      );
+      fetchProducts();
+    }
+    if (menuMgrCategory === d) setMenuMgrCategory('All');
     saveSettings('departments', updated);
   };
 
@@ -4715,7 +4860,7 @@ export default function AdminPanel({ onLogout }) {
               {printBillData.gst_amount > 0 && !printBillData.is_nc && (
                 <>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span>Taxable Value:</span>
+                    <span>{printBillData.gst_mode === 'inclusive' ? 'Taxable Value (GST Incl.):' : 'Taxable Value:'}</span>
                     <span>₹{printBillData.taxable_amount}</span>
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -5955,10 +6100,8 @@ export default function AdminPanel({ onLogout }) {
                             product={p}
                             isSelected={pIdx === selectedProductIndex}
                             isClicked={clickedFeedback?.id === p.id}
-                            onAdd={() => {
-                              addToPOSCart(p, 'Full');
-                              triggerClickFeedback(p.id, 'Full');
-                            }}
+                            inCartQty={inCartQtyMap.get(p.id) || 0}
+                            onAdd={() => handleDishCardSelect(p, 'pos')}
                           />
                         ))}
                       </div>
@@ -6706,10 +6849,8 @@ export default function AdminPanel({ onLogout }) {
                       product={p}
                       isSelected={pIdx === selectedProductIndex}
                       isClicked={clickedFeedback?.id === p.id}
-                      onAdd={() => {
-                        addToPOSCart(p, 'Full');
-                        triggerClickFeedback(p.id, 'Full');
-                      }}
+                      inCartQty={inCartQtyMap.get(p.id) || 0}
+                      onAdd={() => handleDishCardSelect(p, 'pos')}
                     />
                   ))}
                 </div>
@@ -7249,9 +7390,9 @@ export default function AdminPanel({ onLogout }) {
               <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700 }}>Settings</h2>
               <div className="segmented-group" style={{ flexWrap: 'wrap' }}>
                 {[
-                  { id: 'menu', label: 'Menu & Excel' },
+                  { id: 'menu', label: 'Menu & Categories' },
                   { id: 'tables', label: 'Tables & Halls' },
-                  { id: 'tax', label: 'GST, Fees & Depts' },
+                  { id: 'tax', label: 'GST & Gateway Fees' },
                   { id: 'staff', label: 'Waiters & Security' },
                   { id: 'branding', label: 'Receipt & Backups' },
                 ].map(tab => (
@@ -7268,43 +7409,45 @@ export default function AdminPanel({ onLogout }) {
             </div>
 
             {settingsSubTab === 'menu' && (
-              <div className="settings-box">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                  <h3 style={{ margin: 0 }}>Products & Menu Manager</h3>
-                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              <div className="menu-studio-shell">
+                {/* One-Frame Top Toolbar */}
+                <div className="menu-studio-topbar">
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: '1.08rem', fontWeight: 700 }}>Menu &amp; Categories</h3>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '2px' }}>
+                      {products.length} Dishes · {departmentsList.length} Categories
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={handleLoadDemo50Dishes}
                       title="Load or restore 50 sample Indian restaurant dishes (#101-#150)"
-                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
                     >
-                      <Star size={14} /> Load 50 Demo Dishes
+                      <Star size={14} /> Load 50 Demo
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => downloadSampleMenuExcel()}
                       title="Download starter Excel menu template"
-                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
                     >
-                      <FileSpreadsheet size={14} /> Sample Template
+                      <FileSpreadsheet size={14} /> Template
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => exportMenuToExcel(products, restaurantProfile.restaurant_name)}
-                      title="Export all current dishes to Excel (.xlsx)"
-                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
+                      title="Export all dishes to Excel (.xlsx)"
                     >
-                      <Download size={14} /> Export Excel
+                      <Download size={14} /> Export
                     </button>
                     <button
                       type="button"
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-secondary btn-sm"
                       onClick={() => excelInputRef.current?.click()}
                       title="Bulk upload dishes from Excel (.xlsx, .xls, or .csv)"
-                      style={{ display: 'flex', alignItems: 'center', gap: '5px' }}
                     >
                       <Upload size={14} /> Import Excel
                     </button>
@@ -7315,208 +7458,212 @@ export default function AdminPanel({ onLogout }) {
                       style={{ display: 'none' }}
                       onChange={handleBulkExcelUpload}
                     />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => openAddDishModal(menuMgrCategory)}
+                    >
+                      <Plus size={15} /> Add Dish
+                    </button>
                   </div>
                 </div>
 
-                <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: 'var(--bg-input)', border: '1px solid var(--border)', fontSize: '0.78rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
-                  <strong style={{ color: 'var(--text-main)' }}>Bulk Excel Columns:</strong>{' '}
-                  <code>Serial Number</code> · <code>Dish Name</code> · <code>Department</code> (new ones auto-added) ·{' '}
-                  <code>Food Type</code> (Veg / Non-Veg / Egg) · <code>Full Rate</code> ·{' '}
-                  <code>Half Rate</code> (blank = Single Price, filled = Half &amp; Full) · <code>Best Selling</code> · <code>Print KOT</code> (Yes/No)
-                </div>
-
-                <form onSubmit={saveProduct} style={{ marginTop: '16px', borderBottom: '1px solid var(--border)', paddingBottom: '20px', marginBottom: '20px' }}>
-                  <div className="form-group">
-                    <label className="form-label">Dish / Product Name</label>
-                    <input
-                      type="text"
-                      className="input-field"
-                      value={productForm.name}
-                      onChange={e => setProductForm({ ...productForm, name: e.target.value })}
-                      required
-                      placeholder="e.g. Paneer Tikka Masala"
-                    />
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                    <div className="form-group">
-                      <label className="form-label">Serial Number (Code)</label>
+                {/* One-Frame Split: Left Categories | Right Dishes */}
+                <div className="menu-studio-split">
+                  {/* Categories Rail with inline Add Category */}
+                  <div className="menu-cat-sidebar">
+                    <div className="menu-cat-addbar">
                       <input
                         type="text"
                         className="input-field"
-                        value={productForm.serial_number}
-                        onChange={e => setProductForm({ ...productForm, serial_number: e.target.value })}
-                        required
-                        placeholder="e.g. 101"
+                        placeholder="New category..."
+                        value={newDeptInput}
+                        onChange={e => setNewDeptInput(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const added = addDepartment();
+                            if (added) setMenuMgrCategory(added);
+                          }
+                        }}
+                        style={{ padding: '6px 10px', fontSize: '0.82rem' }}
                       />
-                    </div>
-
-                    <div className="form-group">
-                      <label className="form-label">Department</label>
-                      <select
-                        className="input-field"
-                        value={productForm.department || 'General'}
-                        onChange={e => setProductForm({ ...productForm, department: e.target.value })}
-                      >
-                        {departmentsList.map(d => (
-                          <option key={d} value={d}>{d}</option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="form-group">
-                      <label className="form-label">Food Type (Dietary)</label>
-                      <select
-                        className="input-field"
-                        value={productForm.food_type || 'Veg'}
-                        onChange={e => setProductForm({ ...productForm, food_type: e.target.value })}
-                      >
-                        <option value="Veg">Veg</option>
-                        <option value="Non-Veg">Non-Veg</option>
-                        <option value="Egg">Egg</option>
-                      </select>
-                    </div>
-
-                    <div className="form-group">
-                      <label className="form-label">Best Selling Pinned</label>
-                      <div style={{ display: 'flex', alignItems: 'center', height: '40px', paddingLeft: '4px' }}>
-                        <input
-                          type="checkbox"
-                          id="best-selling-check"
-                          checked={productForm.is_best_selling}
-                          onChange={e => setProductForm({ ...productForm, is_best_selling: e.target.checked })}
-                          style={{ width: '18px', height: '18px', cursor: 'pointer' }}
-                        />
-                        <label htmlFor="best-selling-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.88rem' }}>Pin to Top</label>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="form-group" style={{ marginBottom: '12px' }}>
-                    <label className="form-label">Pricing Type</label>
-                    <div style={{ display: 'flex', gap: '20px', marginTop: '6px' }}>
-                      <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.9rem' }}>
-                        <input
-                          type="radio"
-                          name="pricingMode"
-                          value="single"
-                          checked={pricingMode === 'single'}
-                          onChange={() => {
-                            setPricingMode('single');
-                            setProductForm(prev => ({ ...prev, rate_half: '' }));
-                          }}
-                          style={{ marginRight: '6px', cursor: 'pointer' }}
-                        />
-                        Single Price / Piece Only
-                      </label>
-                      <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.9rem' }}>
-                        <input
-                          type="radio"
-                          name="pricingMode"
-                          value="double"
-                          checked={pricingMode === 'double'}
-                          onChange={() => setPricingMode('double')}
-                          style={{ marginRight: '6px', cursor: 'pointer' }}
-                        />
-                        Half & Full Plate Available
-                      </label>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                    <div className="form-group">
-                      <label className="form-label">
-                        {pricingMode === 'single' ? 'Price / Rate (₹)' : 'Full Plate Rate (₹)'}
-                      </label>
-                      <input
-                        type="number"
-                        className="input-field"
-                        value={productForm.rate_full}
-                        onChange={e => setProductForm({ ...productForm, rate_full: e.target.value })}
-                        required
-                        placeholder={pricingMode === 'single' ? "e.g. 150" : "e.g. 240"}
-                      />
-                    </div>
-                    {pricingMode === 'double' && (
-                      <div className="form-group">
-                        <label className="form-label">Half Plate Rate (₹)</label>
-                        <input
-                          type="number"
-                          className="input-field"
-                          value={productForm.rate_half}
-                          onChange={e => setProductForm({ ...productForm, rate_half: e.target.value })}
-                          placeholder="e.g. 130"
-                        />
-                      </div>
-                    )}
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginTop: '10px', marginBottom: '15px' }}>
-                    <div className="form-group">
-                      <label className="form-label">Print Kitchen KOT</label>
-                      <div style={{ display: 'flex', alignItems: 'center', height: '100%', paddingLeft: '8px' }}>
-                        <input
-                          type="checkbox"
-                          id="print-kot-check"
-                          checked={productForm.print_kot !== false}
-                          onChange={e => setProductForm({ ...productForm, print_kot: e.target.checked })}
-                          style={{ width: '20px', height: '20px', cursor: 'pointer' }}
-                        />
-                        <label htmlFor="print-kot-check" style={{ marginLeft: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>Print KOT</label>
-                      </div>
-                    </div>
-                    <div></div>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: '10px' }}>
-                    <button type="submit" className="btn btn-primary flex-grow-1">Save Product</button>
-                    {editingProduct && (
                       <button
                         type="button"
-                        className="btn btn-secondary"
+                        className="btn btn-dark btn-xs"
                         onClick={() => {
-                          setEditingProduct(null);
-                          setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', is_best_selling: false, print_kot: true });
-                          setPricingMode('single');
+                          const added = addDepartment();
+                          if (added) setMenuMgrCategory(added);
                         }}
+                        style={{ flexShrink: 0, padding: '6px 10px' }}
                       >
-                        Cancel
+                        + Add
                       </button>
-                    )}
-                  </div>
-                </form>
+                    </div>
 
-                {/* Products list overview */}
-                <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
-                  {products.map(p => (
-                    <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: 'var(--bg-card)', border: '1px solid var(--border)', padding: '10px 14px', borderRadius: '8px', marginBottom: '8px' }}>
-                      <div>
-                        <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <FoodTypeMark type={p.food_type} />
-                          <span>#{p.serial_number} - {p.name}</span>
-                          <span className="badge badge-blue" style={{ fontSize: '0.7rem' }}>{p.department || 'General'}</span>
-                        </div>
-                        <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Full: ₹{p.rate_full} {p.rate_half ? `| Half: ₹${p.rate_half}` : ''} {p.is_best_selling ? '(Best Selling) ' : ''}{p.print_kot === false ? '• (No KOT)' : ''}</div>
+                    <div className="menu-cat-list">
+                      <button
+                        type="button"
+                        className={`menu-cat-row ${menuMgrCategory === 'All' ? 'active' : ''}`}
+                        onClick={() => setMenuMgrCategory('All')}
+                      >
+                        <span>All Dishes</span>
+                        <span className="menu-cat-count">{products.length}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`menu-cat-row ${menuMgrCategory === 'Best Sellers' ? 'active' : ''}`}
+                        onClick={() => setMenuMgrCategory('Best Sellers')}
+                      >
+                        <span>Best Sellers</span>
+                        <span className="menu-cat-count">{products.filter(p => p.is_best_selling).length}</span>
+                      </button>
+
+                      <div style={{ fontSize: '0.68rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'var(--text-muted)', padding: '8px 10px 4px' }}>
+                        Categories
                       </div>
-                      <div>
-                        <button className="btn btn-secondary btn-sm" style={{ marginRight: '6px' }} onClick={() => {
-                          setEditingProduct(p);
-                          setProductForm({
-                            name: p.name,
-                            department: p.department || 'General',
-                            food_type: p.food_type || 'Veg',
-                            serial_number: p.serial_number,
-                            rate_full: p.rate_full,
-                            rate_half: p.rate_half || '',
-                            is_best_selling: p.is_best_selling,
-                            print_kot: p.print_kot !== false
-                          });
-                          setPricingMode(p.rate_half ? 'double' : 'single');
-                        }}>Edit</button>
-                        <button className="btn btn-danger btn-sm" onClick={() => deleteProduct(p.id)}><Trash2 size={12} /></button>
+
+                      {departmentsList.map(dept => {
+                        const deptCount = products.filter(p => (p.department || 'General') === dept).length;
+                        return (
+                          <div
+                            key={dept}
+                            onClick={() => setMenuMgrCategory(dept)}
+                            className={`menu-cat-row ${menuMgrCategory === dept ? 'active' : ''}`}
+                          >
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{dept}</span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                              <span className="menu-cat-count">{deptCount}</span>
+                              {dept !== 'General' && (
+                                <button
+                                  type="button"
+                                  title={`Remove ${dept}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    removeDepartment(dept);
+                                  }}
+                                  style={{ border: 'none', background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', padding: '0 3px', fontSize: '0.72rem' }}
+                                >
+                                  ✕
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Dishes Pane */}
+                  <div className="menu-dishes-pane">
+                    <div className="menu-dishes-filterbar">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 220px' }}>
+                        <div className="search-input-wrapper" style={{ flex: 1, minWidth: '180px' }}>
+                          <Search className="search-input-icon" size={14} />
+                          <input
+                            type="text"
+                            className="input-field search-input"
+                            placeholder={`Search in ${menuMgrCategory}...`}
+                            value={menuMgrSearch}
+                            onChange={e => setMenuMgrSearch(e.target.value)}
+                            style={{ paddingTop: '6px', paddingBottom: '6px', fontSize: '0.84rem' }}
+                          />
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <DietFilterBar value={menuMgrFoodFilter} onChange={setMenuMgrFoodFilter} />
                       </div>
                     </div>
-                  ))}
+
+                    <div className="menu-dishes-list">
+                      {(() => {
+                        const visibleDishes = filterPosProducts(products, menuMgrCategory, menuMgrFoodFilter, menuMgrSearch);
+                        if (visibleDishes.length === 0) {
+                          return (
+                            <div style={{ textAlign: 'center', padding: '48px 20px', color: 'var(--text-muted)' }}>
+                              <div style={{ fontWeight: 600, fontSize: '0.95rem', color: 'var(--text-main)' }}>
+                                No dishes in {menuMgrCategory}
+                              </div>
+                              <div style={{ fontSize: '0.8rem', marginTop: '4px', marginBottom: '14px' }}>
+                                Add a dish directly to this category or clear filters.
+                              </div>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() => openAddDishModal(menuMgrCategory)}
+                              >
+                                <Plus size={14} /> Add Dish to {menuMgrCategory === 'All' ? 'General' : menuMgrCategory}
+                              </button>
+                            </div>
+                          );
+                        }
+                        return visibleDishes.map(p => (
+                          <div key={p.id} className="menu-dish-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                              <FoodTypeMark type={p.food_type} />
+                              <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', border: '1px solid #e2e8f0', padding: '2px 7px', borderRadius: '5px', flexShrink: 0 }}>
+                                #{p.serial_number}
+                              </span>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                  <span>{p.name}</span>
+                                  <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#475569', background: '#f1f5f9', padding: '1px 7px', borderRadius: '999px' }}>
+                                    {p.department || 'General'}
+                                  </span>
+                                  {p.print_kot === false && (
+                                    <span style={{ fontSize: '0.68rem', fontWeight: 600, color: '#b45309', background: '#fef3c7', padding: '1px 6px', borderRadius: '999px' }}>
+                                      No KOT
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                              <div className="tabular-nums" style={{ textAlign: 'right', minWidth: '90px' }}>
+                                <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-main)' }}>₹{p.rate_full}</div>
+                                {p.rate_half ? (
+                                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Half ₹{p.rate_half}</div>
+                                ) : null}
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => toggleProductBestSeller(p)}
+                                title={p.is_best_selling ? 'Remove from Best Sellers' : 'Pin to Best Sellers'}
+                                style={{
+                                  border: '1px solid var(--border)',
+                                  background: p.is_best_selling ? '#fff1f2' : '#ffffff',
+                                  borderRadius: '6px',
+                                  padding: '5px 7px',
+                                  cursor: 'pointer',
+                                  display: 'inline-flex',
+                                  alignItems: 'center'
+                                }}
+                              >
+                                <Star size={14} style={{ color: p.is_best_selling ? 'var(--primary)' : '#94a3b8', fill: p.is_best_selling ? 'var(--primary)' : 'none' }} />
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-xs"
+                                onClick={() => openEditDishModal(p)}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-xs"
+                                onClick={() => deleteProduct(p.id)}
+                                title="Delete dish"
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        ));
+                      })()}
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -7862,49 +8009,67 @@ export default function AdminPanel({ onLogout }) {
 
             {settingsSubTab === 'tax' && (
               <div className="settings-box">
-                <h3>GST Tax, Gateway Fees &amp; Menu Departments</h3>
-                  <form onSubmit={handleSaveTaxAndFees} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '0.88rem', cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={taxConfig.gst_enabled}
-                          onChange={e => setTaxConfig(prev => ({ ...prev, gst_enabled: e.target.checked }))}
-                          style={{ width: '18px', height: '18px', accentColor: 'var(--accent)' }}
-                        />
-                        Enable GST on Bills
-                      </label>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <span style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>Rate %:</span>
-                        <input
-                          type="number"
-                          step="0.5"
-                          className="input-field"
-                          value={taxConfig.gst_rate}
-                          onChange={e => setTaxConfig(prev => ({ ...prev, gst_rate: Number(e.target.value) || 0 }))}
-                          style={{ width: '75px', padding: '5px 8px' }}
-                        />
-                      </div>
-                      <select
-                        className="input-field"
-                        value={taxConfig.gst_mode}
-                        onChange={e => setTaxConfig(prev => ({ ...prev, gst_mode: e.target.value }))}
-                        style={{ width: 'auto', padding: '5px 10px' }}
-                      >
-                        <option value="exclusive">Exclusive (+Tax on Bill)</option>
-                        <option value="inclusive">Inclusive (Tax inside MRP)</option>
-                      </select>
+                <h3 style={{ margin: '0 0 4px 0' }}>GST Billing Mode &amp; Gateway Fees</h3>
+                <p style={{ margin: '0 0 14px 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                  Choose whether this restaurant charges no GST, adds GST on top of menu rates, or includes GST inside MRP.
+                </p>
+                <form onSubmit={handleSaveTaxAndFees} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                  <div>
+                    <label className="form-label" style={{ marginBottom: '8px', display: 'block' }}>GST Billing Type</label>
+                    <div className="gst-mode-pills">
+                      {[
+                        { id: 'none', title: 'No GST', sub: 'Non-GST restaurant (0% tax on bills)' },
+                        { id: 'exclusive', title: 'GST Excluded', sub: '+GST added on top of menu price' },
+                        { id: 'inclusive', title: 'GST Included', sub: 'GST already included inside price' },
+                      ].map(opt => {
+                        const activeMode = !taxConfig.gst_enabled ? 'none' : taxConfig.gst_mode === 'inclusive' ? 'inclusive' : 'exclusive';
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`gst-mode-card ${activeMode === opt.id ? 'active' : ''}`}
+                            onClick={() => {
+                              if (opt.id === 'none') {
+                                setTaxConfig(prev => ({ ...prev, gst_enabled: false }));
+                              } else {
+                                setTaxConfig(prev => ({ ...prev, gst_enabled: true, gst_mode: opt.id, gst_rate: prev.gst_rate || 5 }));
+                              }
+                            }}
+                          >
+                            <div style={{ fontWeight: 700, fontSize: '0.86rem' }}>{opt.title}</div>
+                            <span style={{ display: 'block', fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>{opt.sub}</span>
+                          </button>
+                        );
+                      })}
                     </div>
+                  </div>
 
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                  {taxConfig.gst_enabled && (
+                    <div style={{ maxWidth: '220px' }}>
+                      <label className="form-label">GST Rate % (Split CGST + SGST)</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        max="28"
+                        className="input-field"
+                        value={taxConfig.gst_rate}
+                        onChange={e => setTaxConfig(prev => ({ ...prev, gst_rate: Number(e.target.value) || 0 }))}
+                      />
+                    </div>
+                  )}
+
+                  <div style={{ borderTop: '1px solid var(--border)', paddingTop: '14px' }}>
+                    <label className="form-label" style={{ marginBottom: '8px', display: 'block' }}>Payment Gateway Fees % (Used in Report #4)</label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
                       <div>
                         <label className="form-label" style={{ fontSize: '0.72rem' }}>Cash Fee %</label>
                         <input
                           type="number"
                           step="0.1"
                           className="input-field"
-                          value={paymentFees.Cash}
-                          onChange={e => setPaymentFees(prev => ({ ...prev, Cash: Number(e.target.value) || 0 }))}
+                          value={paymentFees.cash}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, cash: Number(e.target.value) || 0 }))}
                         />
                       </div>
                       <div>
@@ -7913,8 +8078,8 @@ export default function AdminPanel({ onLogout }) {
                           type="number"
                           step="0.1"
                           className="input-field"
-                          value={paymentFees.UPI}
-                          onChange={e => setPaymentFees(prev => ({ ...prev, UPI: Number(e.target.value) || 0 }))}
+                          value={paymentFees.upi}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, upi: Number(e.target.value) || 0 }))}
                         />
                       </div>
                       <div>
@@ -7923,40 +8088,17 @@ export default function AdminPanel({ onLogout }) {
                           type="number"
                           step="0.1"
                           className="input-field"
-                          value={paymentFees.Card}
-                          onChange={e => setPaymentFees(prev => ({ ...prev, Card: Number(e.target.value) || 0 }))}
+                          value={paymentFees.card}
+                          onChange={e => setPaymentFees(prev => ({ ...prev, card: Number(e.target.value) || 0 }))}
                         />
                       </div>
                     </div>
-
-                    <div>
-                      <button type="submit" className="btn btn-primary btn-sm">Save Tax &amp; Gateway Fees</button>
-                    </div>
-                  </form>
-
-                  <div style={{ marginTop: '16px' }}>
-                    <label className="form-label" style={{ fontSize: '0.8rem' }}>Kitchen / Menu Departments</label>
-                    <div style={{ display: 'flex', gap: '8px', marginTop: '6px' }}>
-                      <input
-                        type="text"
-                        className="input-field"
-                        placeholder="e.g. Fast Food, Chinese, Beverages, Dessert"
-                        value={newDeptInput}
-                        onChange={e => setNewDeptInput(e.target.value)}
-                      />
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={addDepartment}>Add Dept</button>
-                    </div>
-                    <div className="settings-list-tags" style={{ marginTop: '10px' }}>
-                      {departmentsList.map(d => (
-                        <span key={d} className="settings-tag">
-                          {d}
-                          {d !== 'General' && (
-                            <button type="button" className="settings-tag-remove" onClick={() => removeDepartment(d)}>✕</button>
-                          )}
-                        </span>
-                      ))}
-                    </div>
                   </div>
+
+                  <div>
+                    <button type="submit" className="btn btn-primary btn-sm">Save GST &amp; Fee Settings</button>
+                  </div>
+                </form>
               </div>
             )}
           </div>
@@ -8155,10 +8297,8 @@ export default function AdminPanel({ onLogout }) {
                           key={p.id}
                           product={p}
                           isClicked={clickedFeedback?.id === p.id}
-                          onAdd={() => {
-                            addProductToOngoing(p, 'Full');
-                            triggerClickFeedback(p.id, 'Full');
-                          }}
+                          inCartQty={ongoingQtyMap.get(p.id) || 0}
+                          onAdd={() => handleDishCardSelect(p, 'ongoing')}
                         />
                       ))}
                   </div>
@@ -9269,6 +9409,255 @@ export default function AdminPanel({ onLogout }) {
                 {isExecutingAdminMove ? 'Moving...' : 'Move Table'}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- HALF / FULL PORTION SELECTOR POPUP -------------------- */}
+      {portionPickerState?.product && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1200 }}
+          onClick={() => setPortionPickerState(null)}
+        >
+          <div className="modal-content portion-modal-card" onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <FoodTypeMark type={portionPickerState.product.food_type} />
+                <h3 className="modal-title" style={{ margin: 0, fontSize: '1.08rem' }}>
+                  {portionPickerState.product.name}
+                </h3>
+                <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', padding: '2px 7px', borderRadius: '5px' }}>
+                  #{portionPickerState.product.serial_number}
+                </span>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setPortionPickerState(null)}>✕</button>
+            </div>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+              Select plate size to add to order:
+            </div>
+            <div className="portion-choice-grid">
+              <button
+                type="button"
+                className="portion-choice-btn"
+                onClick={() => confirmPortionSelection('Full')}
+              >
+                <span className="portion-choice-title">Full Plate</span>
+                <span className="portion-choice-price">₹{portionPickerState.product.rate_full}</span>
+                <span className="portion-choice-hint">Press F or Enter</span>
+              </button>
+              <button
+                type="button"
+                className="portion-choice-btn"
+                onClick={() => confirmPortionSelection('Half')}
+              >
+                <span className="portion-choice-title">Half Plate</span>
+                <span className="portion-choice-price">₹{portionPickerState.product.rate_half}</span>
+                <span className="portion-choice-hint">Press H</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- ADD / EDIT DISH MODAL (SETTINGS) -------------------- */}
+      {isDishModalOpen && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1200 }}
+          onClick={() => setIsDishModalOpen(false)}
+        >
+          <div className="modal-content" style={{ maxWidth: '520px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '14px' }}>
+              <h3 className="modal-title" style={{ margin: 0 }}>
+                {editingProduct ? `Edit Dish #${editingProduct.serial_number}` : 'Add New Dish'}
+              </h3>
+              <button type="button" className="modal-close" onClick={() => setIsDishModalOpen(false)}>✕</button>
+            </div>
+
+            <form onSubmit={saveProduct} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: '10px' }}>
+                <div>
+                  <label className="form-label">Dish Name</label>
+                  <input
+                    type="text"
+                    className="input-field"
+                    value={productForm.name}
+                    onChange={e => setProductForm({ ...productForm, name: e.target.value })}
+                    required
+                    autoFocus
+                    placeholder="e.g. Paneer Tikka Masala"
+                  />
+                </div>
+                <div>
+                  <label className="form-label">Serial #</label>
+                  <input
+                    type="text"
+                    className="input-field tabular-nums"
+                    value={productForm.serial_number}
+                    onChange={e => setProductForm({ ...productForm, serial_number: e.target.value })}
+                    required
+                    placeholder="151"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                  <label className="form-label" style={{ margin: 0 }}>Category</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowModalQuickDept(v => !v)}
+                    style={{ border: 'none', background: 'transparent', color: 'var(--primary)', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', padding: 0 }}
+                  >
+                    {showModalQuickDept ? 'Cancel' : '+ New Category'}
+                  </button>
+                </div>
+                {showModalQuickDept ? (
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g. South Indian, Fast Food"
+                      value={modalQuickDeptInput}
+                      onChange={e => setModalQuickDeptInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-dark btn-sm"
+                      onClick={() => {
+                        const created = addDepartment(modalQuickDeptInput);
+                        if (created) {
+                          setProductForm(prev => ({ ...prev, department: created }));
+                          setModalQuickDeptInput('');
+                          setShowModalQuickDept(false);
+                        }
+                      }}
+                    >
+                      Create
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    className="input-field"
+                    value={productForm.department || 'General'}
+                    onChange={e => setProductForm({ ...productForm, department: e.target.value })}
+                  >
+                    {departmentsList.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div>
+                <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Dietary Food Type</label>
+                <div className="diet-filter-bar" style={{ display: 'inline-flex' }}>
+                  {['Veg', 'Non-Veg', 'Egg'].map(opt => {
+                    const cls = opt === 'Veg' ? 'diet-pill-veg' : opt === 'Non-Veg' ? 'diet-pill-nonveg' : 'diet-pill-egg';
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={`diet-filter-pill ${cls} ${productForm.food_type === opt ? 'active' : ''}`}
+                        onClick={() => setProductForm({ ...productForm, food_type: opt })}
+                      >
+                        <FoodTypeMark type={opt} />
+                        <span>{opt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Portion &amp; Pricing</label>
+                <div style={{ display: 'flex', gap: '16px', marginBottom: '8px' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.86rem' }}>
+                    <input
+                      type="radio"
+                      name="modalPricingMode"
+                      checked={pricingMode === 'single'}
+                      onChange={() => {
+                        setPricingMode('single');
+                        setProductForm(prev => ({ ...prev, rate_half: '' }));
+                      }}
+                      style={{ marginRight: '6px' }}
+                    />
+                    Single Price
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.86rem' }}>
+                    <input
+                      type="radio"
+                      name="modalPricingMode"
+                      checked={pricingMode === 'double'}
+                      onChange={() => setPricingMode('double')}
+                      style={{ marginRight: '6px' }}
+                    />
+                    Half &amp; Full Plate
+                  </label>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: pricingMode === 'double' ? '1fr 1fr' : '1fr', gap: '10px' }}>
+                  <div>
+                    <label className="form-label">{pricingMode === 'single' ? 'Rate (₹)' : 'Full Plate Rate (₹)'}</label>
+                    <input
+                      type="number"
+                      className="input-field"
+                      value={productForm.rate_full}
+                      onChange={e => setProductForm({ ...productForm, rate_full: e.target.value })}
+                      required
+                      placeholder="e.g. 240"
+                    />
+                  </div>
+                  {pricingMode === 'double' && (
+                    <div>
+                      <label className="form-label">Half Plate Rate (₹)</label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={productForm.rate_half}
+                        onChange={e => setProductForm({ ...productForm, rate_half: e.target.value })}
+                        required
+                        placeholder="e.g. 140"
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: '20px', paddingTop: '4px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '0.86rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={productForm.is_best_selling}
+                    onChange={e => setProductForm({ ...productForm, is_best_selling: e.target.checked })}
+                  />
+                  Pin to Best Sellers
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '0.86rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={productForm.print_kot !== false}
+                    onChange={e => setProductForm({ ...productForm, print_kot: e.target.checked })}
+                  />
+                  Print Kitchen KOT
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setIsDishModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  {editingProduct ? 'Save Dish Changes' : 'Add Dish to Menu'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

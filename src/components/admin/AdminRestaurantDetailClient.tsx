@@ -119,6 +119,7 @@ export function AdminRestaurantDetailClient({
   const [gstin, setGstin] = useState('');
   const [fssaiNo, setFssaiNo] = useState('');
   const [invoicePrefix, setInvoicePrefix] = useState('INV');
+  const [gstMode, setGstMode] = useState<'none' | 'exclusive' | 'inclusive'>('none');
   const [defaultTaxRate, setDefaultTaxRate] = useState('5');
   const [taxInclusive, setTaxInclusive] = useState(false);
   const [receiptFooter, setReceiptFooter] = useState('');
@@ -172,8 +173,10 @@ export function AdminRestaurantDetailClient({
       setGstin(o.gstin ?? '');
       setFssaiNo(o.fssai_no ?? '');
       setInvoicePrefix(o.invoice_prefix ?? 'INV');
-      setDefaultTaxRate(String(o.default_tax_rate ?? 5));
+      const loadedRate = Number(o.default_tax_rate ?? 0);
+      setDefaultTaxRate(String(loadedRate > 0 ? loadedRate : 5));
       setTaxInclusive(Boolean(o.tax_inclusive));
+      setGstMode(loadedRate <= 0 ? 'none' : o.tax_inclusive ? 'inclusive' : 'exclusive');
       setReceiptFooter(o.receipt_footer ?? '');
     }
   }, []);
@@ -246,8 +249,8 @@ export function AdminRestaurantDetailClient({
         gstin: gstin.trim() || null,
         fssaiNo: fssaiNo.trim() || null,
         invoicePrefix: invoicePrefix.trim() || 'INV',
-        defaultTaxRate: Number(defaultTaxRate) || 0,
-        taxInclusive,
+        defaultTaxRate: gstMode === 'none' ? 0 : Math.max(0, Number(defaultTaxRate) || 5),
+        taxInclusive: gstMode === 'inclusive',
         receiptFooter: receiptFooter.trim(),
       };
       if (newOwnerPassword.trim()) {
@@ -942,11 +945,45 @@ export function AdminRestaurantDetailClient({
                       type="number"
                       step="0.5"
                       min={0}
-                      max={100}
-                      value={defaultTaxRate}
+                      max={28}
+                      disabled={gstMode === 'none'}
+                      value={gstMode === 'none' ? '0' : defaultTaxRate}
                       onChange={(e) => setDefaultTaxRate(e.target.value)}
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm tabular-nums"
+                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm tabular-nums disabled:opacity-50"
                     />
+                  </div>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                    GST Billing Type
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'none', title: 'No GST', sub: 'Non-GST / 0% Tax' },
+                        { id: 'exclusive', title: 'GST Excluded', sub: '+GST added on bill' },
+                        { id: 'inclusive', title: 'GST Included', sub: 'Tax inside menu price' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setGstMode(opt.id);
+                          setTaxInclusive(opt.id === 'inclusive');
+                        }}
+                        className={`text-left px-3 py-2 rounded-xl border text-xs transition cursor-pointer ${
+                          gstMode === opt.id
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <div className="font-semibold">{opt.title}</div>
+                        <div className={`text-[11px] mt-0.5 ${gstMode === opt.id ? 'text-slate-300' : 'text-slate-500'}`}>
+                          {opt.sub}
+                        </div>
+                      </button>
+                    ))}
                   </div>
                 </div>
                 <div className="sm:col-span-2">
@@ -959,17 +996,6 @@ export function AdminRestaurantDetailClient({
                     onChange={(e) => setReceiptFooter(e.target.value)}
                     className="w-full rounded-xl border border-slate-200 bg-slate-50/70 focus:bg-white px-3.5 py-2.5 text-sm"
                   />
-                </div>
-                <div className="sm:col-span-2">
-                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={taxInclusive}
-                      onChange={(e) => setTaxInclusive(e.target.checked)}
-                      className="rounded border-slate-300 accent-rose-600"
-                    />
-                    Menu prices are tax-inclusive
-                  </label>
                 </div>
               </div>
 
