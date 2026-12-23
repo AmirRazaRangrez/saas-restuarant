@@ -417,6 +417,52 @@ export function buildUpiPaymentUri({ upiMobileOrId = '', upiHandle = '@ybl', pay
 }
 
 /**
+ * Builds a unified `{ [tableName]: sectionName }` map from both array
+ * (`['1:FAM', '3:COM']`) and object (`{ '1': 'FAM' }`) table_sections configs.
+ */
+export function buildTableSectionMap({ tables = [], sections = [], tableSections = [] } = {}) {
+  const secList = Array.isArray(sections) && sections.length > 0
+    ? sections
+    : ['Ground Floor', 'BASEMENT', 'Party Hall'];
+  const map = {};
+
+  (Array.isArray(tables) ? tables : []).forEach((rawTbl) => {
+    const t = String(rawTbl);
+    const num = parseInt(t, 10);
+    if (!Number.isNaN(num)) {
+      if (num >= 1 && num <= 10) {
+        map[t] = secList[0] || 'Ground Floor';
+      } else if (num >= 11 && num <= 20) {
+        map[t] = secList[1] || secList[0] || 'Ground Floor';
+      } else {
+        map[t] = secList[0] || 'Ground Floor';
+      }
+    } else {
+      map[t] = secList[0] || 'Ground Floor';
+    }
+  });
+
+  if (Array.isArray(tableSections)) {
+    tableSections.forEach((item) => {
+      if (typeof item === 'string') {
+        const parts = item.split(':');
+        if (parts.length >= 2) {
+          map[String(parts[0])] = parts.slice(1).join(':');
+        }
+      }
+    });
+  } else if (tableSections && typeof tableSections === 'object') {
+    Object.entries(tableSections).forEach(([tbl, sec]) => {
+      if (tbl !== undefined && tbl !== null && sec) {
+        map[String(tbl)] = sec;
+      }
+    });
+  }
+
+  return map;
+}
+
+/**
  * Navigates Dashboard cards by section row (`FAM` / `COM` / `PARCEL`):
  * - left / right wrap strictly across cards inside the active section row.
  * - up / down jump cleanly between section rows while preserving column alignment.

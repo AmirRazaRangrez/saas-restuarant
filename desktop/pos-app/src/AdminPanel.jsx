@@ -4,7 +4,7 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
-import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor, buildTableSectionMap } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import CustomerLookupFields from './CustomerLookupFields';
@@ -1157,40 +1157,11 @@ export default function AdminPanel({ onLogout }) {
     return ['Ground Floor', 'BASEMENT', 'Party Hall'];
   };
 
-  const getTableSectionMap = () => {
-    const map = {};
-    const defaultSections = getSectionsList();
-    tables.forEach(t => {
-      const num = parseInt(t);
-      if (!isNaN(num)) {
-        if (num >= 1 && num <= 10) {
-          map[t] = defaultSections[0] || 'Ground Floor';
-        } else if (num >= 11 && num <= 20) {
-          map[t] = defaultSections[1] || 'BASEMENT';
-        } else {
-          map[t] = defaultSections[0] || 'Ground Floor';
-        }
-      } else {
-        map[t] = defaultSections[0] || 'Ground Floor';
-      }
-    });
-
-    if (Array.isArray(tableSections)) {
-      tableSections.forEach(item => {
-        if (typeof item === 'string') {
-          const parts = item.split(':');
-          if (parts.length >= 2) {
-            map[parts[0]] = parts.slice(1).join(':');
-          }
-        }
-      });
-    } else if (tableSections && typeof tableSections === 'object') {
-      Object.entries(tableSections).forEach(([tbl, sec]) => {
-        map[tbl] = sec;
-      });
-    }
-    return map;
-  };
+  const getTableSectionMap = () => buildTableSectionMap({
+    tables,
+    sections: getSectionsList(),
+    tableSections,
+  });
 
   const getKOTDiff = (currentItems, originalItems) => {
     const diff = [];
@@ -4267,22 +4238,25 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const dashboardCards = useMemo(() => {
-    const map = {};
-    if (typeof tableSections === 'object' && tableSections !== null && !Array.isArray(tableSections)) {
-      Object.assign(map, tableSections);
-    } else if (typeof settingsObj?.table_sections === 'object' && settingsObj?.table_sections !== null) {
-      Object.assign(map, settingsObj.table_sections);
-    }
-    const secList = (sections && sections.length > 0) ? sections : ['FAM', 'COM'];
+    const secList = getSectionsList();
+    const effectiveTableSections =
+      (Array.isArray(tableSections) && tableSections.length > 0) ||
+      (!Array.isArray(tableSections) && tableSections && typeof tableSections === 'object' && Object.keys(tableSections).length > 0)
+        ? tableSections
+        : (settingsObj?.table_sections || []);
+    const map = buildTableSectionMap({
+      tables,
+      sections: secList,
+      tableSections: effectiveTableSections,
+    });
     const cards = [];
     secList.forEach(secName => {
       tables
-        .filter(t => (map[t] || secList[0] || 'FAM') === secName)
+        .filter(t => map[String(t)] === secName)
         .forEach(tName => {
-          const activeOrder = ongoingOrders.find(
-            o => o.status === 'accepted' && o.section === secName && (o.table_number === tName || o.table_number.startsWith(tName))
-          ) || null;
-          cards.push({ kind: 'table', table: tName, section: secName, activeOrder });
+          const cleanTable = String(tName);
+          const activeOrder = getOngoingOrderForTable(cleanTable, secName) || null;
+          cards.push({ kind: 'table', table: cleanTable, section: secName, activeOrder });
         });
     });
     cards.push({ kind: 'new_parcel', table: 'Parcel', section: 'Parcel', activeOrder: null });
@@ -4293,6 +4267,12 @@ export default function AdminPanel({ onLogout }) {
       });
     return cards;
   }, [tables, sections, tableSections, settingsObj, ongoingOrders]);
+
+  useEffect(() => {
+    if (dashboardCards.length > 0 && focusedDashboardIdx >= dashboardCards.length) {
+      setFocusedDashboardIdx(0);
+    }
+  }, [dashboardCards.length, focusedDashboardIdx]);
 
   const openPreBilledEdit = (ord, tName, secName) => {
     if (!ord) return;
@@ -7301,10 +7281,8 @@ export default function AdminPanel({ onLogout }) {
             )}
 
             {getSectionsList().map(secName => {
-              const secTables = tables.filter(t => {
-                const map = getTableSectionMap();
-                return map[t] === secName;
-              });
+              const map = getTableSectionMap();
+              const secTables = tables.filter(t => map[String(t)] === secName);
 
               return (
                 <div key={secName} style={{ marginBottom: '32px' }}>
@@ -7323,7 +7301,7 @@ export default function AdminPanel({ onLogout }) {
 
                         const isTapSource = adminTapSourceTable?.table === tName && adminTapSourceTable?.section === secName;
                         const isDragTarget = adminDragOverTarget?.table === tName && adminDragOverTarget?.section === secName;
-                        const dashIdx = dashboardCards.findIndex(c => c.kind === 'table' && c.table === tName && c.section === secName);
+                        const dashIdx = dashboardCards.findIndex(c => c.kind === 'table' && String(c.table) === String(tName) && c.section === secName);
                         const isDashFocused = dashIdx !== -1 && focusedDashboardIdx === dashIdx;
 
                         return (
