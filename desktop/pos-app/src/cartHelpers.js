@@ -2,25 +2,49 @@ const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const r3 = (n) => Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
 
 /**
- * Returns all configured portions for a dish:
+ * Resolves section-specific rate override object (case-insensitive section match).
+ */
+export function getSectionRateOverride(product, sectionName = '') {
+  const ratesMap = product?.section_rates;
+  const cleanSec = String(sectionName || '').trim();
+  if (!ratesMap || typeof ratesMap !== 'object' || !cleanSec) return null;
+  if (ratesMap[cleanSec] && typeof ratesMap[cleanSec] === 'object') {
+    return ratesMap[cleanSec];
+  }
+  const lower = cleanSec.toLowerCase();
+  const matchedKey = Object.keys(ratesMap).find((k) => k.trim().toLowerCase() === lower);
+  return matchedKey && ratesMap[matchedKey] && typeof ratesMap[matchedKey] === 'object'
+    ? ratesMap[matchedKey]
+    : null;
+}
+
+/**
+ * Returns all configured portions for a dish in the given section:
  * Full + optional Half + up to 2 custom key/value portion options.
  */
-export function getDishPortions(product) {
+export function getDishPortions(product, sectionName = '') {
   if (!product) return [];
+  const ov = getSectionRateOverride(product, sectionName);
   const list = [];
-  if (product.rate_full !== undefined && product.rate_full !== null && Number(product.rate_full) > 0) {
-    list.push({ key: 'Full', label: 'Full Plate', shortLabel: 'Full', rate: Number(product.rate_full) });
+
+  const fullRate = Number(ov?.rate_full) > 0 ? Number(ov.rate_full) : Number(product.rate_full);
+  if (fullRate !== undefined && fullRate !== null && Number.isFinite(fullRate) && fullRate > 0) {
+    list.push({ key: 'Full', label: 'Full Plate', shortLabel: 'Full', rate: fullRate });
   }
-  if (Number(product.rate_half) > 0) {
-    list.push({ key: 'Half', label: 'Half Plate', shortLabel: 'Half', rate: Number(product.rate_half) });
+
+  const halfRate = Number(ov?.rate_half) > 0 ? Number(ov.rate_half) : Number(product.rate_half);
+  if (Number.isFinite(halfRate) && halfRate > 0) {
+    list.push({ key: 'Half', label: 'Half Plate', shortLabel: 'Half', rate: halfRate });
   }
+
   const c1Label = String(product.custom1_label || '').trim();
-  const c1Rate = Number(product.custom1_rate);
+  const c1Rate = Number(ov?.custom1_rate) > 0 ? Number(ov.custom1_rate) : Number(product.custom1_rate);
   if (c1Label && Number.isFinite(c1Rate) && c1Rate > 0) {
     list.push({ key: c1Label, label: c1Label, shortLabel: c1Label, rate: c1Rate });
   }
+
   const c2Label = String(product.custom2_label || '').trim();
-  const c2Rate = Number(product.custom2_rate);
+  const c2Rate = Number(ov?.custom2_rate) > 0 ? Number(ov.custom2_rate) : Number(product.custom2_rate);
   if (c2Label && Number.isFinite(c2Rate) && c2Rate > 0) {
     list.push({ key: c2Label, label: c2Label, shortLabel: c2Label, rate: c2Rate });
   }
@@ -28,23 +52,24 @@ export function getDishPortions(product) {
 }
 
 /**
- * Returns the exact price for a given portion key on a product.
+ * Returns the exact price for a given portion key & section on a product.
  */
-export function getPortionRate(product, variantKey) {
-  const portions = getDishPortions(product);
+export function getPortionRate(product, variantKey, sectionName = '') {
+  const portions = getDishPortions(product, sectionName);
   const found = portions.find((p) => p.key === variantKey);
   if (found) return found.rate;
-  return Number(product?.rate_full || 0);
+  const ov = getSectionRateOverride(product, sectionName);
+  return Number(ov?.rate_full) > 0 ? Number(ov.rate_full) : Number(product?.rate_full || 0);
 }
 
 /**
  * Switches a POS cart line item at `index` between any configured portions.
  * Recalculates rate and subtotal, and merges rows if the target variant already exists.
  */
-export function switchPosCartVariant(cart, index, targetVariant) {
+export function switchPosCartVariant(cart, index, targetVariant, sectionName = '') {
   if (!Array.isArray(cart) || index < 0 || index >= cart.length) return cart;
   const current = cart[index];
-  const portions = getDishPortions(current?.product);
+  const portions = getDishPortions(current?.product, sectionName);
   if (portions.length <= 1) return cart;
   const matched = portions.find((p) => p.key === targetVariant);
   if (!matched || current.variant === targetVariant) return cart;
@@ -78,10 +103,10 @@ export function switchPosCartVariant(cart, index, targetVariant) {
  * Switches an ongoing-order item row between any configured portions on `product`.
  * Merges rows cleanly when both variants of the same dish already exist.
  */
-export function switchOngoingVariant(items, index, targetVariant, product) {
+export function switchOngoingVariant(items, index, targetVariant, product, sectionName = '') {
   if (!Array.isArray(items) || index < 0 || index >= items.length) return items;
   const current = items[index];
-  const portions = getDishPortions(product);
+  const portions = getDishPortions(product, sectionName);
   const matched = portions.find((p) => p.key === targetVariant);
   if (portions.length <= 1 || !matched || current.variant === targetVariant) return items;
 
@@ -111,14 +136,34 @@ export function switchOngoingVariant(items, index, targetVariant, product) {
 }
 
 /**
+ * Recalculates an order's item rates and subtotals when moving tables across sections.
+ */
+export function repriceItemsForSection(items = [], products = [], targetSection = '') {
+  return (items || []).map((item) => {
+    const prod = (products || []).find((p) => p.id === (item.product?.id ?? item.product_id));
+    if (!prod) return item;
+    const qty = Math.max(0, Number(item.quantity || 0));
+    const nextRate = getPortionRate(prod, item.variant || 'Full', targetSection);
+    return {
+      ...item,
+      rate: nextRate,
+      subtotal: r2(qty * nextRate),
+    };
+  });
+}
+
+/**
  * Pure calculation for shifting selected quantities of dishes from a source table order
  * onto a destination table order (empty or occupied), merging identical lines and
- * recalculating both bills with zero rupee drift.
+ * recalculating both bills cleanly (with optional destination section repricing).
  */
 export function transferDishesBetweenOrders({
   sourceItems = [],
   transferQtyMap = {},
   destItems = [],
+  products = [],
+  destSection = '',
+  repriceToDestSection = false,
 }) {
   const remainingSourceItems = [];
   const movedItems = [];
@@ -141,13 +186,20 @@ export function transferDishesBetweenOrders({
     }
 
     if (moveQty > 0) {
+      let destRate = rate;
+      if (repriceToDestSection && destSection) {
+        const prod = (products || []).find((p) => p.id === item.product_id);
+        if (prod) {
+          destRate = getPortionRate(prod, item.variant || 'Full', destSection);
+        }
+      }
       movedItems.push({
         product_id: item.product_id,
         product_name: item.product_name,
         variant: item.variant || '',
         quantity: moveQty,
-        rate,
-        subtotal: r2(moveQty * rate),
+        rate: destRate,
+        subtotal: r2(moveQty * destRate),
       });
     }
   });

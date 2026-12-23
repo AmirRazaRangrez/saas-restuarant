@@ -4,11 +4,12 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
-import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import CustomerLookupFields from './CustomerLookupFields';
 import DishRecipeMapper from './DishRecipeMapper';
+import SectionRatesManager from './SectionRatesManager';
 import KdsWaiterPanel from './KdsWaiterPanel';
 import { computeBillTotals, formatSplitPaymentLabel, PAYMENT_MODES, round2, parseOrderPaymentBuckets } from './billingMath';
 import logoImg from './assets/logo.png';
@@ -88,36 +89,46 @@ const filterPosProducts = (list, deptFilter, foodTypeFilter, query) =>
     return matchSearchQuery(p, query);
   });
 
-const PosProductCard = ({ product, isSelected = false, isClicked = false, inCartQty = 0, onAdd }) => (
-  <div
-    role="button"
-    tabIndex={0}
-    onClick={onAdd}
-    onKeyDown={(e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        onAdd();
-      }
-    }}
-    className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${inCartQty > 0 ? 'in-cart-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
-  >
-    <div className="product-fast-card-header">
-      <FoodTypeMark type={product.food_type} className="product-fast-diet" />
-      <span className="product-fast-serial">
-        {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
-        #{product.serial_number}
-        {inCartQty > 0 && <span className="product-cart-qty-badge">{inCartQty}×</span>}
-      </span>
-      <span className="product-fast-name">{product.name}</span>
+const PosProductCard = ({ product, sectionName = '', isSelected = false, isClicked = false, inCartQty = 0, onAdd }) => {
+  const fullRate = getPortionRate(product, 'Full', sectionName);
+  const hasSecOverride = Boolean(
+    sectionName &&
+    product?.section_rates &&
+    Object.keys(product.section_rates).some(k => k.trim().toLowerCase() === String(sectionName).trim().toLowerCase())
+  );
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onAdd}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onAdd();
+        }
+      }}
+      className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${inCartQty > 0 ? 'in-cart-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
+    >
+      <div className="product-fast-card-header">
+        <FoodTypeMark type={product.food_type} className="product-fast-diet" />
+        <span className="product-fast-serial">
+          {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
+          #{product.serial_number}
+          {inCartQty > 0 && <span className="product-cart-qty-badge">{inCartQty}×</span>}
+        </span>
+        <span className="product-fast-name">{product.name}</span>
+      </div>
+      <div className="product-price-footer">
+        <span className="product-price-main" title={hasSecOverride ? `${sectionName} section rate applied` : undefined}>
+          ₹{fullRate}
+        </span>
+      </div>
     </div>
-    <div className="product-price-footer">
-      <span className="product-price-main">₹{product.rate_full}</span>
-    </div>
-  </div>
-);
+  );
+};
 
-const PosCartItemRow = ({ item, index, onAdjustQty, onSwitchVariant }) => {
-  const portions = getDishPortions(item.product);
+const PosCartItemRow = ({ item, index, sectionName = '', onAdjustQty, onSwitchVariant }) => {
+  const portions = getDishPortions(item.product, sectionName);
   const hasMultiple = portions.length > 1;
   return (
     <div className="cart-item-row">
@@ -252,7 +263,7 @@ export default function AdminPanel({ onLogout }) {
   // Products CRUD State
   const [products, setProducts] = useState([]);
   const [editingProduct, setEditingProduct] = useState(null);
-  const [productForm, setProductForm] = useState({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', custom1_label: '', custom1_rate: '', custom2_label: '', custom2_rate: '', is_best_selling: false, print_kot: true });
+  const [productForm, setProductForm] = useState({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', custom1_label: '', custom1_rate: '', custom2_label: '', custom2_rate: '', section_rates: {}, is_best_selling: false, print_kot: true });
   const [pricingMode, setPricingMode] = useState('single'); // 'single' or 'double'
   const [activeDepartmentFilter, setActiveDepartmentFilter] = useState('All');
   const [activeFoodTypeFilter, setActiveFoodTypeFilter] = useState('All');
@@ -1697,6 +1708,7 @@ export default function AdminPanel({ onLogout }) {
       destTable: destTable,
       destSection: destSection,
       isDestOccupied: !!destActiveOrder,
+      repriceToDestSection: srcSection !== destSection,
       sourceOrder: srcActiveOrder
     });
   };
@@ -1706,7 +1718,7 @@ export default function AdminPanel({ onLogout }) {
     setIsExecutingAdminMove(true);
     try {
       const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-      const { sourceTable, sourceSection, destTable, destSection } = adminMoveModalData;
+      const { sourceTable, sourceSection, destTable, destSection, repriceToDestSection } = adminMoveModalData;
 
       const { data: activeOrders, error: fetchErr } = await supabase
         .from('orders')
@@ -1731,15 +1743,36 @@ export default function AdminPanel({ onLogout }) {
 
       const orderIds = matchingOrders.map(o => o.id);
 
-      const { error: updateErr } = await supabase
-        .from('orders')
-        .update({
-          table_number: destTable,
-          section: destSection
-        })
-        .in('id', orderIds);
+      if (repriceToDestSection && sourceSection !== destSection) {
+        for (const ordId of orderIds) {
+          const { data: existingOrdItems } = await supabase
+            .from('order_items')
+            .select('*')
+            .eq('order_id', ordId);
+          if (existingOrdItems && existingOrdItems.length > 0) {
+            const repriced = repriceItemsForSection(existingOrdItems, products, destSection);
+            const nextTotal = repriced.reduce((s, it) => s + Number(it.subtotal || 0), 0);
+            await supabase.from('order_items').delete().eq('order_id', ordId);
+            await supabase.from('order_items').insert(repriced.map(i => ({ ...i, order_id: ordId })));
+            await supabase
+              .from('orders')
+              .update({ table_number: destTable, section: destSection, subtotal: nextTotal, total_amount: nextTotal })
+              .eq('id', ordId);
+          } else {
+            await supabase.from('orders').update({ table_number: destTable, section: destSection }).eq('id', ordId);
+          }
+        }
+      } else {
+        const { error: updateErr } = await supabase
+          .from('orders')
+          .update({
+            table_number: destTable,
+            section: destSection
+          })
+          .in('id', orderIds);
 
-      if (updateErr) throw updateErr;
+        if (updateErr) throw updateErr;
+      }
 
       fetchOngoingOrders();
       fetchRevenueData();
@@ -1800,6 +1833,7 @@ export default function AdminPanel({ onLogout }) {
       sourceOrderId: firstSource.id,
       qtyByIdx: {},
       destKey: destOpts[0].key,
+      repriceToDestSection: true,
     });
   };
 
@@ -1820,6 +1854,7 @@ export default function AdminPanel({ onLogout }) {
     }
 
     const destOrder = getOngoingOrderForTable(destTable, destSection);
+    const shouldReprice = Boolean(transferDishModal.repriceToDestSection) && sourceOrder.section !== destSection;
     const {
       movedItems,
       remainingSourceItems,
@@ -1831,6 +1866,9 @@ export default function AdminPanel({ onLogout }) {
       sourceItems: sourceOrder.order_items || [],
       transferQtyMap: transferDishModal.qtyByIdx || {},
       destItems: destOrder?.order_items || [],
+      products,
+      destSection,
+      repriceToDestSection: shouldReprice,
     });
 
     if (movedItems.length === 0) {
@@ -3153,9 +3191,10 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const addProductToOngoing = (prod, variant = 'Full') => {
-    const portions = getDishPortions(prod);
+    const sec = selectedOngoingOrder?.section || activePricingSection;
+    const portions = getDishPortions(prod, sec);
     const actualVariant = portions.length > 1 ? variant : '';
-    const rate = getPortionRate(prod, actualVariant || 'Full');
+    const rate = getPortionRate(prod, actualVariant || 'Full', sec);
 
     // Check if item already exists in ongoingOrderItems
     const existingIdx = ongoingOrderItems.findIndex(i => i.product_id === prod.id && (i.variant || '') === actualVariant);
@@ -3177,9 +3216,10 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const addProductToPopupCart = (product, variant = 'Full') => {
-    const portions = getDishPortions(product);
+    const sec = addItemsPopupOrder?.section || activePricingSection;
+    const portions = getDishPortions(product, sec);
     const actualVariant = portions.length > 1 ? variant : '';
-    const rate = getPortionRate(product, actualVariant || 'Full');
+    const rate = getPortionRate(product, actualVariant || 'Full', sec);
     const existing = addItemsPopupCart.find(item => item.product_id === product.id && (item.variant || '') === actualVariant);
 
     if (existing) {
@@ -4062,11 +4102,20 @@ export default function AdminPanel({ onLogout }) {
     return map;
   }, [ongoingOrderItems]);
 
+  const activePricingSection = activeTab === 'parcel'
+    ? 'Parcel'
+    : orderEntryMode === 'takeaway'
+      ? 'Takeaway'
+      : activeOrderTable === 'Parcel'
+        ? 'Parcel'
+        : (activeOrderSection || selectedSection || '');
+
   // POS Cart functions
-  const addToPOSCart = (product, variant = 'Full') => {
-    const portions = getDishPortions(product);
+  const addToPOSCart = (product, variant = 'Full', explicitSection) => {
+    const sec = explicitSection !== undefined ? explicitSection : activePricingSection;
+    const portions = getDishPortions(product, sec);
     const actualVariant = portions.length > 1 ? variant : '';
-    const rate = getPortionRate(product, actualVariant || 'Full');
+    const rate = getPortionRate(product, actualVariant || 'Full', sec);
     setPosCart(prev => {
       const existing = prev.find(item => item.product.id === product.id && (item.variant || '') === actualVariant);
       if (existing) {
@@ -4111,36 +4160,37 @@ export default function AdminPanel({ onLogout }) {
     if (posCart.length === 0) return;
     const lastIndex = posCart.length - 1;
     const item = posCart[lastIndex];
-    const portions = getDishPortions(item.product);
+    const portions = getDishPortions(item.product, activePricingSection);
     if (portions.length <= 1) return;
     const currIdx = Math.max(0, portions.findIndex(p => p.key === (item.variant || 'Full')));
     const nextVariant = portions[(currIdx + 1) % portions.length].key;
-    setPosCart(prev => switchPosCartVariant(prev, prev.length - 1, nextVariant));
+    setPosCart(prev => switchPosCartVariant(prev, prev.length - 1, nextVariant, activePricingSection));
   };
 
   const handleDishCardSelect = (product, mode = 'pos') => {
     if (!product) return;
-    const portions = getDishPortions(product);
+    const sec = mode === 'ongoing' ? (selectedOngoingOrder?.section || activePricingSection) : activePricingSection;
+    const portions = getDishPortions(product, sec);
     if (portions.length > 1) {
-      setPortionPickerState({ product, mode });
+      setPortionPickerState({ product, mode, sectionName: sec });
       return;
     }
     const singleKey = portions[0]?.key || 'Full';
     if (mode === 'ongoing') {
       addProductToOngoing(product, singleKey);
     } else {
-      addToPOSCart(product, singleKey);
+      addToPOSCart(product, singleKey, sec);
     }
     triggerClickFeedback(product.id, singleKey);
   };
 
   const confirmPortionSelection = (variant) => {
     if (!portionPickerState?.product) return;
-    const { product, mode } = portionPickerState;
+    const { product, mode, sectionName } = portionPickerState;
     if (mode === 'ongoing') {
       addProductToOngoing(product, variant);
     } else {
-      addToPOSCart(product, variant);
+      addToPOSCart(product, variant, sectionName);
     }
     triggerClickFeedback(product.id, variant);
     setPortionPickerState(null);
@@ -4154,7 +4204,7 @@ export default function AdminPanel({ onLogout }) {
 
   useEffect(() => {
     if (!portionPickerState?.product) return;
-    const portions = getDishPortions(portionPickerState.product);
+    const portions = getDishPortions(portionPickerState.product, portionPickerState.sectionName || '');
     const onPortionKey = (e) => {
       const key = e.key.toLowerCase();
       if (key === 'enter' || key === 'f') {
@@ -4660,6 +4710,7 @@ export default function AdminPanel({ onLogout }) {
         custom1_rate: c1Label && c1Rate > 0 ? c1Rate : null,
         custom2_label: c2Label || '',
         custom2_rate: c2Label && c2Rate > 0 ? c2Rate : null,
+        section_rates: productForm.section_rates || {},
         is_best_selling: productForm.is_best_selling,
         print_kot: productForm.print_kot !== false
       };
@@ -4670,7 +4721,7 @@ export default function AdminPanel({ onLogout }) {
         await supabase.from('products').insert(payload);
       }
 
-      setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', custom1_label: '', custom1_rate: '', custom2_label: '', custom2_rate: '', is_best_selling: false, print_kot: true });
+      setProductForm({ name: '', department: 'General', food_type: 'Veg', serial_number: '', rate_full: '', rate_half: '', custom1_label: '', custom1_rate: '', custom2_label: '', custom2_rate: '', section_rates: {}, is_best_selling: false, print_kot: true });
       setPricingMode('single');
       setEditingProduct(null);
       setIsDishModalOpen(false);
@@ -4703,6 +4754,7 @@ export default function AdminPanel({ onLogout }) {
       custom1_rate: '',
       custom2_label: '',
       custom2_rate: '',
+      section_rates: {},
       is_best_selling: false,
       print_kot: true
     });
@@ -4725,6 +4777,7 @@ export default function AdminPanel({ onLogout }) {
       custom1_rate: p.custom1_rate || '',
       custom2_label: p.custom2_label || '',
       custom2_rate: p.custom2_rate || '',
+      section_rates: p.section_rates && typeof p.section_rates === 'object' ? { ...p.section_rates } : {},
       is_best_selling: p.is_best_selling,
       print_kot: p.print_kot !== false
     });
@@ -4771,6 +4824,21 @@ export default function AdminPanel({ onLogout }) {
     return addedCount;
   };
 
+  const handleSaveSectionRatesBatch = async (updates = []) => {
+    try {
+      await Promise.all(
+        updates.map((u) =>
+          supabase.from('products').update({ section_rates: u.section_rates || {} }).eq('id', u.id)
+        )
+      );
+      await fetchProducts();
+      triggerNetworkAlert('success', 'Section-wise dish rates saved across Menu & Waiter App!');
+    } catch (err) {
+      console.error('Error saving section rates:', err);
+      triggerNetworkAlert('error', 'Failed to save section rates: ' + (err.message || 'Error'));
+    }
+  };
+
   const handleBulkExcelUpload = async (event) => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -4778,22 +4846,187 @@ export default function AdminPanel({ onLogout }) {
 
     try {
       const buffer = await file.arrayBuffer();
-      const { validRows, discoveredDepartments, errors } = parseMenuExcelBuffer(buffer, products);
-      if (validRows.length === 0) {
-        triggerNetworkAlert('error', errors[0] || 'No valid menu items found in this Excel/CSV file.');
+      const {
+        validRows,
+        discoveredDepartments,
+        departmentPriorities: excelPriorities,
+        discoveredSections,
+        tablesConfig,
+        groceryRows,
+        recipeRows,
+        settingsPatch,
+        waiterRows,
+        errors,
+      } = parseMenuExcelBuffer(buffer, products, getSectionsList());
+
+      if (
+        validRows.length === 0 &&
+        !tablesConfig &&
+        groceryRows.length === 0 &&
+        recipeRows.length === 0 &&
+        !settingsPatch &&
+        waiterRows.length === 0
+      ) {
+        triggerNetworkAlert('error', errors[0] || 'No valid menu or setup rows found in this Excel file.');
         return;
       }
 
-      const { error } = await supabase
-        .from('products')
-        .upsert(validRows, { onConflict: 'serial_number' });
-      if (error) throw error;
+      const summaryParts = [];
 
-      const addedDepts = await mergeDiscoveredDepartments(discoveredDepartments);
-      fetchProducts();
-      const deptNote = addedDepts > 0 ? ` • ${addedDepts} new department(s) added` : '';
-      const errNote = errors.length > 0 ? ` (${errors.length} skipped rows)` : '';
-      triggerNetworkAlert('success', `Imported / updated ${validRows.length} dish(es) from Excel${deptNote}${errNote}.`);
+      // 1. Upsert Menu Items (with section_rates)
+      if (validRows.length > 0) {
+        const { error } = await supabase
+          .from('products')
+          .upsert(validRows, { onConflict: 'serial_number' });
+        if (error) throw error;
+        summaryParts.push(`${validRows.length} dish(es)`);
+      }
+
+      // 2. Build unified Settings update (Departments, Priorities, Sections/Tables, Setup)
+      const settingsUpdatePayload = {};
+      if (discoveredDepartments.length > 0) {
+        const mergedDepts = [...departmentsList];
+        discoveredDepartments.forEach((d) => {
+          if (d && !mergedDepts.includes(d)) mergedDepts.push(d);
+        });
+        settingsUpdatePayload.departments = mergedDepts;
+      }
+      if (excelPriorities && Object.keys(excelPriorities).length > 0) {
+        settingsUpdatePayload.department_priorities = {
+          ...departmentPriorities,
+          ...excelPriorities,
+        };
+      }
+
+      // Auto-discover dining sections (keep Parcel / Takeaway as order-type sections without creating dining hall tabs for them)
+      const baseSecList = tablesConfig?.sections?.length
+        ? [...tablesConfig.sections]
+        : [...getSectionsList()];
+      discoveredSections.forEach((sec) => {
+        const low = String(sec || '').trim().toLowerCase();
+        if (!low || low === 'parcel' || low === 'takeaway') return;
+        if (!baseSecList.some((s) => s.toLowerCase() === low)) {
+          baseSecList.push(sec);
+        }
+      });
+      if (baseSecList.length > 0 && (tablesConfig || discoveredSections.length > 0)) {
+        settingsUpdatePayload.sections = baseSecList;
+      }
+      if (tablesConfig?.tables?.length) {
+        settingsUpdatePayload.tables = tablesConfig.tables;
+        settingsUpdatePayload.table_sections = tablesConfig.table_sections;
+        summaryParts.push(`${tablesConfig.sections.length} section(s) & ${tablesConfig.tables.length} table(s)`);
+      }
+      if (settingsPatch) {
+        Object.assign(settingsUpdatePayload, settingsPatch);
+        if (settingsPatch.payment_fees) {
+          settingsUpdatePayload.payment_fees = { ...paymentFees, ...settingsPatch.payment_fees };
+        }
+        summaryParts.push('Tax/Profile settings');
+      }
+      if (Object.keys(settingsUpdatePayload).length > 0) {
+        await supabase.from('settings').update(settingsUpdatePayload).eq('id', 1);
+      }
+
+      // 3. Import Grocery Stock items
+      if (groceryRows.length > 0) {
+        const { data: currentGroc } = await supabase.from('grocery_inventory').select('*');
+        const grocList = currentGroc || [];
+        const newGroups = new Set(groceryGroups);
+        for (const gr of groceryRows) {
+          if (gr.grocery_group) newGroups.add(gr.grocery_group);
+          const match = grocList.find((g) => String(g.item_name || '').trim().toLowerCase() === gr.item_name.toLowerCase());
+          if (match) {
+            await supabase.from('grocery_inventory').update(gr).eq('id', match.id);
+          } else {
+            await supabase.from('grocery_inventory').insert(gr);
+          }
+        }
+        await supabase.from('settings').update({ grocery_groups: Array.from(newGroups) }).eq('id', 1);
+        summaryParts.push(`${groceryRows.length} grocery item(s)`);
+      }
+
+      // 4. Import Dish Recipes (resolve Dish Serial/Name -> product_id and Ingredient -> grocery_id)
+      if (recipeRows.length > 0) {
+        const [{ data: freshProds }, { data: freshGroc }, { data: existingRecipes }] = await Promise.all([
+          supabase.from('products').select('*'),
+          supabase.from('grocery_inventory').select('*'),
+          supabase.from('dish_recipes').select('*'),
+        ]);
+        const prodList = freshProds || [];
+        const grocList = freshGroc || [];
+        const grouped = new Map();
+
+        recipeRows.forEach((rr) => {
+          const refLow = rr.dishRef.toLowerCase();
+          const matchedProd =
+            prodList.find((p) => String(p.serial_number || '').trim().toLowerCase() === refLow) ||
+            prodList.find((p) => String(p.name || '').trim().toLowerCase() === refLow);
+          const matchedGroc = grocList.find(
+            (g) => String(g.item_name || '').trim().toLowerCase() === rr.ingredientName.toLowerCase()
+          );
+          if (!matchedProd || !matchedGroc) return;
+          const mapKey = `${matchedProd.id}::${rr.portion || 'Full'}`;
+          if (!grouped.has(mapKey)) {
+            grouped.set(mapKey, {
+              product_id: matchedProd.id,
+              product_name: matchedProd.name,
+              variant: rr.portion || 'Full',
+              ingredients: [],
+            });
+          }
+          grouped.get(mapKey).ingredients.push({
+            grocery_id: matchedGroc.id,
+            qty: rr.qty,
+            unit: rr.unit || matchedGroc.unit || 'kg',
+          });
+        });
+
+        for (const rec of grouped.values()) {
+          const exist = (existingRecipes || []).find(
+            (r) => String(r.product_id) === String(rec.product_id) && String(r.variant || 'Full') === String(rec.variant)
+          );
+          if (exist) {
+            await supabase.from('dish_recipes').update({
+              product_name: rec.product_name,
+              ingredients: rec.ingredients,
+              updated_at: new Date().toISOString(),
+            }).eq('id', exist.id);
+          } else {
+            await supabase.from('dish_recipes').insert({
+              ...rec,
+              updated_at: new Date().toISOString(),
+            });
+          }
+        }
+        if (grouped.size > 0) summaryParts.push(`${grouped.size} recipe(s)`);
+      }
+
+      // 5. Import Waiters
+      if (waiterRows.length > 0) {
+        const { data: currentWaiters } = await supabase.from('waiters').select('*');
+        const existingNames = new Set((currentWaiters || []).map((w) => String(w.name || '').trim().toLowerCase()));
+        let addedW = 0;
+        for (const wr of waiterRows) {
+          if (!existingNames.has(wr.name.toLowerCase())) {
+            await supabase.from('waiters').insert(wr);
+            existingNames.add(wr.name.toLowerCase());
+            addedW += 1;
+          }
+        }
+        if (addedW > 0) summaryParts.push(`${addedW} waiter(s)`);
+      }
+
+      await Promise.all([
+        fetchSettings(),
+        fetchProducts(),
+        fetchGrocery(),
+        fetchDishRecipes(),
+        fetchWaiters(),
+      ]);
+
+      const errNote = errors.length > 0 ? ` (${errors.length} skipped row(s))` : '';
+      triggerNetworkAlert('success', `Excel Onboarding Imported: ${summaryParts.join(' · ')}${errNote}`);
     } catch (err) {
       console.error('Excel menu import error:', err);
       triggerNetworkAlert('error', 'Failed to parse Excel file: ' + (err.message || 'Invalid format'));
@@ -7002,6 +7235,7 @@ export default function AdminPanel({ onLogout }) {
                           <PosProductCard
                             key={p.id}
                             product={p}
+                            sectionName={activePricingSection}
                             isSelected={pIdx === selectedProductIndex}
                             isClicked={clickedFeedback?.id === p.id}
                             inCartQty={inCartQtyMap.get(p.id) || 0}
@@ -7119,9 +7353,10 @@ export default function AdminPanel({ onLogout }) {
                               key={index}
                               item={item}
                               index={index}
+                              sectionName={activePricingSection}
                               onAdjustQty={adjustPOSQty}
                               onSwitchVariant={(idx, nextVariant) =>
-                                setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant))
+                                setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant, activePricingSection))
                               }
                             />
                           ))
@@ -7809,6 +8044,7 @@ export default function AdminPanel({ onLogout }) {
                     <PosProductCard
                       key={p.id}
                       product={p}
+                      sectionName="Parcel"
                       isSelected={pIdx === selectedProductIndex}
                       isClicked={clickedFeedback?.id === p.id}
                       inCartQty={inCartQtyMap.get(p.id) || 0}
@@ -7865,9 +8101,10 @@ export default function AdminPanel({ onLogout }) {
                         key={index}
                         item={item}
                         index={index}
+                        sectionName="Parcel"
                         onAdjustQty={adjustPOSQty}
                         onSwitchVariant={(idx, nextVariant) =>
-                          setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant))
+                          setPosCart(prev => switchPosCartVariant(prev, idx, nextVariant, 'Parcel'))
                         }
                       />
                     ))
@@ -8454,12 +8691,20 @@ export default function AdminPanel({ onLogout }) {
         {/* -------------------- APP SETTINGS -------------------- */}
         {activeTab === 'settings' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            {/* Clean 5-Section Settings Navigator */}
+            <input
+              ref={excelInputRef}
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              style={{ display: 'none' }}
+              onChange={handleBulkExcelUpload}
+            />
+            {/* Clean 6-Section Settings Navigator */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
               <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700 }}>Settings</h2>
               <div className="segmented-group" style={{ flexWrap: 'wrap' }}>
                 {[
                   { id: 'menu', label: 'Menu & Categories' },
+                  { id: 'sectionRates', label: 'Section Rates' },
                   { id: 'tables', label: 'Tables & Halls' },
                   { id: 'tax', label: 'GST & Gateway Fees' },
                   { id: 'staff', label: 'Waiters & Security' },
@@ -8499,16 +8744,34 @@ export default function AdminPanel({ onLogout }) {
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={() => downloadSampleMenuExcel()}
-                      title="Download starter Excel menu template"
+                      onClick={() => downloadSampleMenuExcel({
+                        sections: getSectionsList(),
+                        tables,
+                        tableSections: getTableSectionMap(),
+                        departmentPriorities,
+                        groceryItems,
+                        dishRecipes,
+                        settings: settingsObj,
+                        waiters: waiterList,
+                      })}
+                      title="Download full multi-sheet onboarding & Section Rates Excel template"
                     >
                       <FileSpreadsheet size={14} /> Template
                     </button>
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      onClick={() => exportMenuToExcel(products, restaurantProfile.restaurant_name)}
-                      title="Export all dishes to Excel (.xlsx)"
+                      onClick={() => exportMenuToExcel(products, restaurantProfile.restaurant_name, {
+                        sections: getSectionsList(),
+                        tables,
+                        tableSections: getTableSectionMap(),
+                        departmentPriorities,
+                        groceryItems,
+                        dishRecipes,
+                        settings: settingsObj,
+                        waiters: waiterList,
+                      })}
+                      title="Export all dishes, Section Rates, tables & setup to Excel (.xlsx)"
                     >
                       <Download size={14} /> Export
                     </button>
@@ -8516,17 +8779,10 @@ export default function AdminPanel({ onLogout }) {
                       type="button"
                       className="btn btn-secondary btn-sm"
                       onClick={() => excelInputRef.current?.click()}
-                      title="Bulk upload dishes from Excel (.xlsx, .xls, or .csv)"
+                      title="Bulk import Menu, Section Rates, Tables, Grocery & Settings from Excel (.xlsx)"
                     >
                       <Upload size={14} /> Import Excel
                     </button>
-                    <input
-                      ref={excelInputRef}
-                      type="file"
-                      accept=".xlsx,.xls,.csv"
-                      style={{ display: 'none' }}
-                      onChange={handleBulkExcelUpload}
-                    />
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
@@ -8757,6 +9013,36 @@ export default function AdminPanel({ onLogout }) {
                   </div>
                 </div>
               </div>
+            )}
+
+            {settingsSubTab === 'sectionRates' && (
+              <SectionRatesManager
+                products={products}
+                sections={getSectionsList()}
+                departments={departmentsList}
+                onSaveSectionRatesBatch={handleSaveSectionRatesBatch}
+                onDownloadTemplate={() => downloadSampleMenuExcel({
+                  sections: getSectionsList(),
+                  tables,
+                  tableSections: getTableSectionMap(),
+                  departmentPriorities,
+                  groceryItems,
+                  dishRecipes,
+                  settings: settingsObj,
+                  waiters: waiterList,
+                })}
+                onExportExcel={() => exportMenuToExcel(products, restaurantProfile.restaurant_name, {
+                  sections: getSectionsList(),
+                  tables,
+                  tableSections: getTableSectionMap(),
+                  departmentPriorities,
+                  groceryItems,
+                  dishRecipes,
+                  settings: settingsObj,
+                  waiters: waiterList,
+                })}
+                onImportExcelClick={() => excelInputRef.current?.click()}
+              />
             )}
 
             {settingsSubTab === 'tables' && (
@@ -9680,7 +9966,8 @@ export default function AdminPanel({ onLogout }) {
                   ) : (
                     ongoingOrderItems.map((item, index) => {
                       const matchedProd = products.find(pr => pr.id === item.product_id);
-                      const portions = getDishPortions(matchedProd);
+                      const ordSec = selectedOngoingOrder?.section || '';
+                      const portions = getDishPortions(matchedProd, ordSec);
                       return (
                         <div key={index} style={{ background: 'var(--bg-input)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px', flexShrink: 0 }}>
                           <div style={{ flex: 1, marginRight: '8px' }}>
@@ -9694,7 +9981,7 @@ export default function AdminPanel({ onLogout }) {
                                       key={por.key}
                                       type="button"
                                       className={`cart-variant-btn ${isActive ? 'active' : ''}`}
-                                      onClick={() => setOngoingOrderItems(prev => switchOngoingVariant(prev, index, por.key, matchedProd))}
+                                      onClick={() => setOngoingOrderItems(prev => switchOngoingVariant(prev, index, por.key, matchedProd, ordSec))}
                                     >
                                       {por.shortLabel} ₹{por.rate}
                                     </button>
@@ -9812,6 +10099,7 @@ export default function AdminPanel({ onLogout }) {
                         <PosProductCard
                           key={p.id}
                           product={p}
+                          sectionName={selectedOngoingOrder?.section || ''}
                           isClicked={clickedFeedback?.id === p.id}
                           inCartQty={ongoingQtyMap.get(p.id) || 0}
                           onAdd={() => handleDishCardSelect(p, 'ongoing')}
@@ -10069,6 +10357,9 @@ export default function AdminPanel({ onLogout }) {
               sourceItems: sourceOrder.order_items || [],
               transferQtyMap: transferDishModal.qtyByIdx || {},
               destItems: destOrder?.order_items || [],
+              products,
+              destSection: selectedDest?.section || '',
+              repriceToDestSection: Boolean(transferDishModal.repriceToDestSection) && selectedDest?.section !== sourceOrder.section,
             })
           : { movedItems: [], remainingSourceItems: [], movedSubtotal: 0, remainingSourceTotal: 0, newDestTotal: 0 };
 
@@ -10242,6 +10533,17 @@ export default function AdminPanel({ onLogout }) {
                       );
                     })}
                   </div>
+
+                  {selectedDest && sourceOrder && selectedDest.section !== sourceOrder.section && (
+                    <label style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '10px', padding: '8px 12px', borderRadius: '8px', background: '#fffbeb', border: '1px solid #fde68a', fontSize: '0.8rem', fontWeight: 600, color: '#92400e', cursor: 'pointer', flexShrink: 0 }}>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(transferDishModal.repriceToDestSection)}
+                        onChange={(e) => setTransferDishModal(prev => ({ ...prev, repriceToDestSection: e.target.checked }))}
+                      />
+                      Recalculate shifted items from {sourceOrder.section} rates to {selectedDest.section} rates
+                    </label>
+                  )}
 
                   {/* Live Accurate Bill Preview */}
                   <div
@@ -10729,9 +11031,20 @@ export default function AdminPanel({ onLogout }) {
             </div>
 
             {adminMoveModalData.isDestOccupied && (
-              <div style={{ fontSize: '0.8rem', background: '#fef3c7', color: '#92400e', padding: '8px 12px', borderRadius: '8px', marginBottom: '16px', textAlign: 'left' }}>
+              <div style={{ fontSize: '0.8rem', background: '#fef3c7', color: '#92400e', padding: '8px 12px', borderRadius: '8px', marginBottom: '12px', textAlign: 'left' }}>
                 <strong>Note:</strong> Table {adminMoveModalData.destTable} ({adminMoveModalData.destSection}) is currently occupied. Moving will add/merge the order items into Table {adminMoveModalData.destTable}.
               </div>
+            )}
+
+            {adminMoveModalData.sourceSection !== adminMoveModalData.destSection && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-main)', marginBottom: '14px', textAlign: 'left', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(adminMoveModalData.repriceToDestSection)}
+                  onChange={(e) => setAdminMoveModalData(prev => ({ ...prev, repriceToDestSection: e.target.checked }))}
+                />
+                <span>Recalculate bill items from {adminMoveModalData.sourceSection} to {adminMoveModalData.destSection} section rates</span>
+              </label>
             )}
 
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
@@ -10879,10 +11192,10 @@ export default function AdminPanel({ onLogout }) {
               <button type="button" className="modal-close" onClick={() => setPortionPickerState(null)}>✕</button>
             </div>
             <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              Select portion size to add to order:
+              Select portion size to add to order{portionPickerState.sectionName ? ` (${portionPickerState.sectionName} Rate)` : ''}:
             </div>
-            <div className="portion-choice-grid" style={{ gridTemplateColumns: getDishPortions(portionPickerState.product).length > 2 ? 'repeat(2, 1fr)' : 'repeat(2, 1fr)' }}>
-              {getDishPortions(portionPickerState.product).map((por, idx) => (
+            <div className="portion-choice-grid" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+              {getDishPortions(portionPickerState.product, portionPickerState.sectionName || '').map((por, idx) => (
                 <button
                   key={por.key}
                   type="button"
@@ -11111,6 +11424,55 @@ export default function AdminPanel({ onLogout }) {
                   </div>
                 </div>
               </div>
+
+                {/* Optional Section Rate Overrides inside Dish Modal */}
+                <div style={{ marginTop: '10px', padding: '10px', borderRadius: '8px', background: '#f0fdfa', border: '1px dashed #99f6e4' }}>
+                  <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#0f766e', marginBottom: '6px' }}>
+                    Optional Section Rate Overrides (Leave blank to use Base Rate)
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '140px', overflowY: 'auto' }}>
+                    {Array.from(new Set([...getSectionsList(), 'Parcel', 'Takeaway'])).map(sec => {
+                      const ov = productForm.section_rates?.[sec] || {};
+                      const updateSecField = (field, val) => {
+                        const num = val === '' ? '' : Number(val);
+                        setProductForm(prev => {
+                          const nextRates = { ...(prev.section_rates || {}) };
+                          const secObj = { ...(nextRates[sec] || {}) };
+                          if (num === '' || !Number.isFinite(num) || num <= 0) delete secObj[field];
+                          else secObj[field] = num;
+                          if (Object.keys(secObj).length === 0) delete nextRates[sec];
+                          else nextRates[sec] = secObj;
+                          return { ...prev, section_rates: nextRates };
+                        });
+                      };
+                      return (
+                        <div key={sec} style={{ display: 'grid', gridTemplateColumns: '95px 1fr 1fr', gap: '6px', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#134e4a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sec}</span>
+                          <input
+                            type="number"
+                            min="1"
+                            className="input-field tabular-nums"
+                            placeholder={`Full ₹${productForm.rate_full || '-'}`}
+                            value={ov.rate_full ?? ''}
+                            onChange={e => updateSecField('rate_full', e.target.value)}
+                            style={{ padding: '4px 6px', fontSize: '0.76rem', margin: 0 }}
+                          />
+                          {pricingMode === 'double' ? (
+                            <input
+                              type="number"
+                              min="1"
+                              className="input-field tabular-nums"
+                              placeholder={`Half ₹${productForm.rate_half || '-'}`}
+                              value={ov.rate_half ?? ''}
+                              onChange={e => updateSecField('rate_half', e.target.value)}
+                              style={{ padding: '4px 6px', fontSize: '0.76rem', margin: 0 }}
+                            />
+                          ) : <div />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
 
               <div style={{ display: 'flex', gap: '20px', paddingTop: '4px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '0.86rem' }}>

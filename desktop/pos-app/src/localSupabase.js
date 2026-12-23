@@ -146,6 +146,24 @@ function buildDefaultDatabase(ctx) {
   };
 }
 
+function normalizeSectionRates(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const clean = {};
+  Object.entries(rawMap).forEach(([secKey, entry]) => {
+    const cleanSec = String(secKey || '').trim();
+    if (!cleanSec || !entry || typeof entry !== 'object') return;
+    const item = {};
+    if (Number(entry.rate_full) > 0) item.rate_full = Number(entry.rate_full);
+    if (Number(entry.rate_half) > 0) item.rate_half = Number(entry.rate_half);
+    if (Number(entry.custom1_rate) > 0) item.custom1_rate = Number(entry.custom1_rate);
+    if (Number(entry.custom2_rate) > 0) item.custom2_rate = Number(entry.custom2_rate);
+    if (Object.keys(item).length > 0) {
+      clean[cleanSec] = item;
+    }
+  });
+  return clean;
+}
+
 function normalizeDatabase(raw, ctx) {
   const base = buildDefaultDatabase(ctx);
   if (!raw || typeof raw !== 'object') return base;
@@ -173,6 +191,7 @@ function normalizeDatabase(raw, ctx) {
       custom1_rate: p.custom1_rate ? Number(p.custom1_rate) : null,
       custom2_label: p.custom2_label || '',
       custom2_rate: p.custom2_rate ? Number(p.custom2_rate) : null,
+      section_rates: normalizeSectionRates(p.section_rates),
     })),
     waiters: Array.isArray(raw.waiters) && raw.waiters.length > 0 ? raw.waiters : base.waiters,
     orders: Array.isArray(raw.orders) ? raw.orders : [],

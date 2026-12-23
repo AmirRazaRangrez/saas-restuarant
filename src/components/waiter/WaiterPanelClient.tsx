@@ -26,14 +26,52 @@ import {
 } from 'lucide-react';
 import type { WaiterRelaySessionPayload } from '@/lib/saas/waiter-session';
 
+interface SectionRateEntry {
+  rate_full?: number;
+  rate_half?: number;
+  custom1_rate?: number;
+  custom2_rate?: number;
+}
+
 interface SyncedProduct {
   id: number | string;
   name: string;
   serial_number: string;
   rate_full: number;
   rate_half?: number | null;
+  custom1_label?: string;
+  custom1_rate?: number | null;
+  custom2_label?: string;
+  custom2_rate?: number | null;
+  section_rates?: Record<string, SectionRateEntry>;
   is_best_selling?: boolean;
   print_kot?: boolean;
+}
+
+function getWaiterSectionOverride(product: SyncedProduct, sectionName: string): SectionRateEntry | null {
+  const map = product?.section_rates;
+  const clean = String(sectionName || '').trim();
+  if (!map || typeof map !== 'object' || !clean) return null;
+  if (map[clean]) return map[clean];
+  const low = clean.toLowerCase();
+  const matchedKey = Object.keys(map).find((k) => k.trim().toLowerCase() === low);
+  return matchedKey ? map[matchedKey] : null;
+}
+
+function getWaiterProductPortions(product: SyncedProduct, sectionName: string) {
+  const ov = getWaiterSectionOverride(product, sectionName);
+  const portions: Array<{ key: string; shortLabel: string; rate: number }> = [];
+  const fullRate = Number(ov?.rate_full) > 0 ? Number(ov?.rate_full) : Number(product.rate_full || 0);
+  if (fullRate > 0) portions.push({ key: 'Full', shortLabel: 'Full', rate: fullRate });
+  const halfRate = Number(ov?.rate_half) > 0 ? Number(ov?.rate_half) : Number(product.rate_half || 0);
+  if (halfRate > 0) portions.push({ key: 'Half', shortLabel: 'Half', rate: halfRate });
+  const c1Label = String(product.custom1_label || '').trim();
+  const c1Rate = Number(ov?.custom1_rate) > 0 ? Number(ov?.custom1_rate) : Number(product.custom1_rate || 0);
+  if (c1Label && c1Rate > 0) portions.push({ key: c1Label, shortLabel: c1Label, rate: c1Rate });
+  const c2Label = String(product.custom2_label || '').trim();
+  const c2Rate = Number(ov?.custom2_rate) > 0 ? Number(ov?.custom2_rate) : Number(product.custom2_rate || 0);
+  if (c2Label && c2Rate > 0) portions.push({ key: c2Label, shortLabel: c2Label, rate: c2Rate });
+  return portions;
 }
 
 interface SyncedActiveTable {
@@ -67,7 +105,7 @@ interface WaiterRelayOrder {
   items: Array<{
     product_id: number | string;
     product_name: string;
-    variant: 'Full' | 'Half';
+    variant: string;
     quantity: number;
     rate: number;
     subtotal: number;
@@ -93,7 +131,7 @@ interface SnapshotData {
 interface CartItem {
   key: string;
   product: SyncedProduct;
-  variant: 'Full' | 'Half';
+  variant: string;
   rate: number;
   quantity: number;
 }
@@ -349,8 +387,23 @@ export function WaiterPanelClient({
     [cart]
   );
 
-  const addToCart = (product: SyncedProduct, variant: 'Full' | 'Half') => {
-    const rate = variant === 'Half' && product.rate_half ? Number(product.rate_half) : Number(product.rate_full);
+  const activePricingSection = isParcelMode ? 'Parcel' : (tableSectionMap[activeTable] || activeSection || 'FAM');
+
+  useEffect(() => {
+    setCart((prev) =>
+      prev.map((item) => {
+        const portions = getWaiterProductPortions(item.product, activePricingSection);
+        const match = portions.find((p) => p.key === item.variant);
+        const nextRate = match ? match.rate : (portions[0]?.rate ?? item.rate);
+        return nextRate !== item.rate ? { ...item, rate: nextRate } : item;
+      })
+    );
+  }, [activePricingSection]);
+
+  const addToCart = (product: SyncedProduct, variant: string) => {
+    const portions = getWaiterProductPortions(product, activePricingSection);
+    const matched = portions.find((p) => p.key === variant);
+    const rate = matched ? matched.rate : Number(product.rate_full || 0);
     const key = `${product.id}_${variant}`;
     setClickFlash(key);
     setTimeout(() => setClickFlash(null), 160);
@@ -359,7 +412,7 @@ export function WaiterPanelClient({
       const idx = prev.findIndex((c) => c.key === key);
       if (idx >= 0) {
         const next = [...prev];
-        next[idx] = { ...next[idx], quantity: next[idx].quantity + 1 };
+        next[idx] = { ...next[idx], quantity: next[idx].quantity + 1, rate };
         return next;
       }
       return [...prev, { key, product, variant, rate, quantity: 1 }];
@@ -1120,8 +1173,8 @@ export function WaiterPanelClient({
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))', gap: '10px' }}>
             {filteredProducts.map((prod) => {
-              const fullKey = `${prod.id}_Full`;
-              const halfKey = `${prod.id}_Half`;
+              const portions = getWaiterProductPortions(prod, activePricingSection);
+              const fullRate = portions[0]?.rate ?? prod.rate_full;
               return (
                 <div
                   key={prod.id}
@@ -1147,43 +1200,53 @@ export function WaiterPanelClient({
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={() => addToCart(prod, 'Full')}
-                      style={{
-                        flex: 1,
-                        padding: '8px 6px',
-                        borderRadius: '8px',
-                        border: 'none',
-                        background: clickFlash === fullKey ? '#92400e' : '#0f172a',
-                        color: '#ffffff',
-                        fontWeight: 700,
-                        fontSize: '0.78rem',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {prod.rate_half ? `Full ₹${prod.rate_full}` : `₹${prod.rate_full}`}
-                    </button>
-                    {prod.rate_half ? (
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    {portions.length <= 1 ? (
                       <button
                         type="button"
-                        onClick={() => addToCart(prod, 'Half')}
+                        onClick={() => addToCart(prod, 'Full')}
                         style={{
                           flex: 1,
                           padding: '8px 6px',
                           borderRadius: '8px',
-                          border: '1px solid #b87c14',
-                          background: clickFlash === halfKey ? '#b87c14' : '#fffbeb',
-                          color: clickFlash === halfKey ? '#ffffff' : '#92400e',
+                          border: 'none',
+                          background: clickFlash === `${prod.id}_Full` ? '#92400e' : '#0f172a',
+                          color: '#ffffff',
                           fontWeight: 700,
                           fontSize: '0.78rem',
                           cursor: 'pointer',
                         }}
                       >
-                        Half ₹{prod.rate_half}
+                        ₹{fullRate}
                       </button>
-                    ) : null}
+                    ) : (
+                      portions.map((por, pIdx) => {
+                        const pKey = `${prod.id}_${por.key}`;
+                        const isPrimary = pIdx === 0;
+                        return (
+                          <button
+                            key={por.key}
+                            type="button"
+                            onClick={() => addToCart(prod, por.key)}
+                            style={{
+                              flex: '1 1 46%',
+                              padding: '7px 6px',
+                              borderRadius: '8px',
+                              border: isPrimary ? 'none' : '1px solid #b87c14',
+                              background: clickFlash === pKey
+                                ? (isPrimary ? '#92400e' : '#b87c14')
+                                : (isPrimary ? '#0f172a' : '#fffbeb'),
+                              color: isPrimary || clickFlash === pKey ? '#ffffff' : '#92400e',
+                              fontWeight: 700,
+                              fontSize: '0.74rem',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {por.shortLabel} ₹{por.rate}
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               );
