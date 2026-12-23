@@ -2433,3 +2433,28 @@ input:focus-visible,
   width: 144px;
   min-width: 144px;
 }
+
+/* Light Inline Shortcut Hint Badge Inside POS Action Buttons */
+.btn-kbd-hint {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.65rem;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: inherit;
+  opacity: 0.68;
+  background: rgba(15, 23, 42, 0.06);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  vertical-align: middle;
+}
+
+.btn-dark .btn-kbd-hint,
+.btn-primary .btn-kbd-hint {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.28);
+  opacity: 0.88;
+}

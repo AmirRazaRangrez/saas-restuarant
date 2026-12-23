@@ -7153,7 +7153,7 @@ export default function AdminPanel({ onLogout }) {
                   }}
                 >
                   <Move size={16} />
-                  <span>{isAdminMoveMode ? 'Exit Move Mode' : 'Move Table'}</span>
+                  <span>{isAdminMoveMode ? 'Exit Move Mode' : 'Move Table'} <span className="btn-kbd-hint">F8</span></span>
                 </button>
 
                 <button
@@ -7166,7 +7166,7 @@ export default function AdminPanel({ onLogout }) {
                   style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                   title="Shift specific dishes and quantities from one running table to another"
                 >
-                  <ArrowLeftRight size={16} /> Transfer Dish
+                  <ArrowLeftRight size={16} /> Transfer Dish <span className="btn-kbd-hint">F7</span>
                 </button>
                 <button
                   type="button"
@@ -7178,7 +7178,7 @@ export default function AdminPanel({ onLogout }) {
                   style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                   title="Instant Takeaway order: settles Bill and prints KOT together"
                 >
-                  <ShoppingBag size={15} /> Takeaway
+                  <ShoppingBag size={15} /> Takeaway <span className="btn-kbd-hint">F6</span>
                 </button>
               </div>
             </div>
@@ -7708,7 +7708,7 @@ export default function AdminPanel({ onLogout }) {
                   className="btn btn-dark btn-sm"
                   onClick={attemptExitOrderingWorkspace}
                 >
-                  <ArrowLeft size={14} /> Back to Tables
+                  <ArrowLeft size={14} /> Back to Tables <span className="btn-kbd-hint">Esc</span>
                 </button>
                 <h3 className="modal-title" style={{ margin: 0 }}>
                   {orderEntryMode === 'takeaway'
@@ -7718,11 +7718,21 @@ export default function AdminPanel({ onLogout }) {
                       : `Ordering: Table ${activeOrderTable}${tableSuffix} (${activeOrderSection})`}
                 </h3>
               </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={attemptExitOrderingWorkspace}
-              >✕</button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => setShowShortcutHelp(true)}
+                  title="View all Petpooja-style POS keyboard shortcuts"
+                >
+                  Shortcuts <span className="btn-kbd-hint">F1</span>
+                </button>
+                <button
+                  type="button"
+                  className="modal-close"
+                  onClick={attemptExitOrderingWorkspace}
+                >✕</button>
+              </div>
             </div>
             <div className="pos-fullpage-body">
               <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
@@ -7735,7 +7745,7 @@ export default function AdminPanel({ onLogout }) {
                           ref={posSearchInputRef}
                           type="text"
                           className="input-field search-input"
-                          placeholder="Scan product Serial Number or type name..."
+                          placeholder="Scan product Serial Number or type name... (F2 / Ctrl+/)"
                           value={posSearch}
                           onChange={handlePOSBarcodeSearch}
                           onKeyDown={handlePOSInputKeyDown}
@@ -7909,7 +7919,7 @@ export default function AdminPanel({ onLogout }) {
                               disabled={posCart.length === 0}
                               style={{ gridColumn: 'span 2', padding: '10px 14px', fontWeight: 700 }}
                             >
-                              <Printer size={15} /> Settle &amp; Print (Bill + KOT)
+                              <Printer size={15} /> Settle &amp; Print (Bill + KOT) <span className="btn-kbd-hint">F9</span>
                             </button>
                             <button
                               type="button"
@@ -7917,7 +7927,7 @@ export default function AdminPanel({ onLogout }) {
                               onClick={triggerKOTPrint}
                               disabled={posCart.length === 0}
                             >
-                              Draft KOT Only
+                              Draft KOT Only <span className="btn-kbd-hint">F4</span>
                             </button>
                             <button
                               type="button"
@@ -7928,16 +7938,16 @@ export default function AdminPanel({ onLogout }) {
                                 setSelectedOngoingOrder(null);
                               }}
                             >
-                              Discard
+                              Discard <span className="btn-kbd-hint">Esc</span>
                             </button>
                           </div>
                         ) : (
                         <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                           <button className="btn btn-secondary btn-sm" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
-                            Add Table
+                            Add Table <span className="btn-kbd-hint">F3</span>
                           </button>
                           <button className="btn btn-kot btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
-                            Add &amp; Print KOT
+                            Add &amp; Print KOT <span className="btn-kbd-hint">F4</span>
                           </button>
 
                           {activeOrderTable === 'Parcel' ? (
@@ -7948,7 +7958,7 @@ export default function AdminPanel({ onLogout }) {
                                   onClick={triggerKOTPrint}
                                   style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
                                 >
-                                  KOT Reprint
+                                  KOT Reprint <span className="btn-kbd-hint">F5</span>
                                 </button>
                               )}
                               <button
@@ -7957,7 +7967,7 @@ export default function AdminPanel({ onLogout }) {
                                 disabled={posCart.length === 0}
                                 style={{ background: 'var(--accent)', border: 'none', padding: '8px 12px', gridColumn: selectedOngoingOrder ? '' : 'span 2' }}
                               >
-                                Bill Out
+                                Bill Out <span className="btn-kbd-hint">F9</span>
                               </button>
                               {selectedOngoingOrder && (
                                 <button
@@ -7979,15 +7989,16 @@ export default function AdminPanel({ onLogout }) {
                                 style={{ color: '#b91c1c', background: '#fff1f2', border: '1px solid #fca5a5', fontWeight: '700', padding: '8px 12px' }}
                                 title="Print Proforma Pre-Bill estimate & turn table red until settled"
                               >
-                                <Printer size={14} /> Pre-Bill
+                                <Printer size={14} /> Pre-Bill <span className="btn-kbd-hint">F8</span>
                               </button>
                               <button
                                 className="btn btn-primary btn-sm"
                                 onClick={handleTableCheckoutAction}
                                 disabled={posCart.length === 0 && !selectedOngoingOrder}
                                 style={{ background: 'var(--accent)', border: 'none', padding: '8px 12px' }}
+                                title="Open Checkout (F9) or press F10 for instant Cash bill"
                               >
-                                Bill Out
+                                Bill Out <span className="btn-kbd-hint">F9</span>
                               </button>
                               {selectedOngoingOrder && (
                                 <button
@@ -7995,7 +8006,7 @@ export default function AdminPanel({ onLogout }) {
                                   onClick={triggerKOTPrint}
                                   style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
                                 >
-                                  KOT Reprint
+                                  KOT Reprint <span className="btn-kbd-hint">F5</span>
                                 </button>
                               )}
                               {selectedOngoingOrder && (
@@ -8514,17 +8525,27 @@ export default function AdminPanel({ onLogout }) {
                   className="btn btn-dark btn-sm"
                   onClick={attemptExitOrderingWorkspace}
                 >
-                  <ArrowLeft size={14} /> Back to Parcels
+                  <ArrowLeft size={14} /> Back to Parcels <span className="btn-kbd-hint">Esc</span>
                 </button>
                 <h3 className="modal-title" style={{ margin: 0 }}>
                   Ordering: Parcel #{selectedOngoingOrder ? selectedOngoingOrder.token_number : 'New'}
                 </h3>
               </div>
-              <button
-                type="button"
-                className="modal-close"
-                onClick={attemptExitOrderingWorkspace}
-              >✕</button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => setShowShortcutHelp(true)}
+                  title="View all Petpooja-style POS keyboard shortcuts"
+                >
+                  Shortcuts <span className="btn-kbd-hint">F1</span>
+                </button>
+                <button
+                  type="button"
+                  className="modal-close"
+                  onClick={attemptExitOrderingWorkspace}
+                >✕</button>
+              </div>
             </div>
             <div className="pos-fullpage-body">
               <div className="pos-grid" style={{ height: '100%', margin: 0 }}>
@@ -8537,7 +8558,7 @@ export default function AdminPanel({ onLogout }) {
                     ref={posSearchInputRef}
                     type="text"
                     className="input-field search-input"
-                    placeholder="Scan product Serial Number or type name..."
+                    placeholder="Scan product Serial Number or type name... (F2 / Ctrl+/)"
                     value={posSearch}
                     onChange={handlePOSBarcodeSearch}
                     onKeyDown={handlePOSInputKeyDown}
@@ -8643,10 +8664,10 @@ export default function AdminPanel({ onLogout }) {
 
                   <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                     <button className="btn btn-secondary" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
-                      Add Parcel
+                      Add Parcel <span className="btn-kbd-hint">F3</span>
                     </button>
                     <button className="btn btn-kot" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
-                      Add &amp; Print KOT
+                      Add &amp; Print KOT <span className="btn-kbd-hint">F4</span>
                     </button>
                     {selectedOngoingOrder && (
                       <button
@@ -8654,14 +8675,14 @@ export default function AdminPanel({ onLogout }) {
                         onClick={triggerKOTPrint}
                         style={{ color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d', fontWeight: '600', padding: '8px 12px' }}
                       >
-                        KOT Reprint
+                        KOT Reprint <span className="btn-kbd-hint">F5</span>
                       </button>
                     )}
                     <button className="btn btn-primary" onClick={handleParcelCheckoutAction} disabled={posCart.length === 0} style={{ gridColumn: selectedOngoingOrder ? '' : 'span 2' }}>
-                      Bill (Checkout)
+                      Bill (Checkout) <span className="btn-kbd-hint">F9</span>
                     </button>
                     <button className="btn btn-dark btn-sm" onClick={attemptExitOrderingWorkspace} style={{ gridColumn: 'span 2' }}>
-                      <ArrowLeft size={14} /> Back to Parcels
+                      <ArrowLeft size={14} /> Back to Parcels <span className="btn-kbd-hint">Esc</span>
                     </button>
                   </div>
                 </div>
