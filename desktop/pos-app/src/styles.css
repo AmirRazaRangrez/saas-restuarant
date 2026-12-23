@@ -1,31 +1,33 @@
 :root {
-  /* Commercial iOS & Petpooja POS Palette (Cool Slate & Crimson) */
-  --bg-app: #f4f5f7;
+  /* Fresh Hospitality Theme (Porcelain Slate, Ocean Emerald & Warm Amber KOT) */
+  --bg-app: #f4f7f9;
   --bg-panel: #ffffff;
   --bg-card: #ffffff;
   --bg-card-hover: #f8fafc;
   --bg-input: #f1f5f9;
-  --border: rgba(15, 23, 42, 0.09);
+  --border: rgba(15, 23, 42, 0.1);
   --text-main: #0f172a;
   --text-muted: #64748b;
 
-  /* Primary Brand Accent (Petpooja Crimson) */
-  --primary: #e11d48;
-  --primary-hover: #be123c;
-  --primary-light: rgba(225, 29, 72, 0.08);
+  /* Unified Primary Hospitality Accent (Ocean Emerald Teal) */
+  --primary: #0f766e;
+  --primary-hover: #0d9488;
+  --primary-light: rgba(15, 118, 110, 0.1);
 
-  /* Semantic Financial & Kitchen Accents */
+  /* Matching Emerald Financial & Action Accent */
   --accent: #0f766e;
   --accent-hover: #115e59;
-  --accent-light: rgba(15, 118, 110, 0.1);
+  --accent-light: rgba(15, 118, 110, 0.11);
 
+  /* Crimson strictly reserved for Pre-Billed Alerts & Delete/Cancel */
   --danger: #dc2626;
   --danger-hover: #b91c1c;
   --danger-light: rgba(220, 38, 38, 0.09);
 
+  /* Amber reserved strictly for Kitchen KOT & Low-Stock Warning */
   --warning: #d97706;
   --warning-hover: #b45309;
-  --warning-light: rgba(217, 119, 6, 0.11);
+  --warning-light: rgba(217, 119, 6, 0.12);
 
   /* Status Colors for Grocery Thresholds */
   --status-red: #dc2626;
@@ -43,7 +45,7 @@
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
   --shadow-lg: 0 12px 28px -6px rgba(15, 23, 42, 0.1), 0 4px 8px -4px rgba(15, 23, 42, 0.04);
-  --glow-primary: 0 0 0 3px rgba(225, 29, 72, 0.12);
+  --glow-primary: 0 0 0 3px rgba(15, 118, 110, 0.18);
 }
 
 /* Global resets & typography */
@@ -400,8 +402,8 @@ h6 {
 .sidebar-item.active {
   background: var(--primary-light);
   color: var(--primary);
-  border-color: rgba(225, 29, 72, 0.18);
-  font-weight: 600;
+  border-color: rgba(15, 118, 110, 0.25);
+  font-weight: 700;
 }
 
 .sidebar-item-text {
@@ -554,13 +556,15 @@ h6 {
 .pos-dept-rail-btn.active {
   background: var(--primary-light);
   color: var(--primary);
-  border-color: rgba(225, 29, 72, 0.2);
+  border-color: rgba(15, 118, 110, 0.28);
+  font-weight: 700;
 }
 
 /* Product Cards Grid */
 .products-scroll-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(162px, 1fr));
+  grid-auto-rows: max-content;
   gap: 10px;
   overflow-y: auto;
   flex-grow: 1;
@@ -589,7 +593,7 @@ h6 {
 
 .product-fast-card {
   background: var(--bg-card);
-  border: 1px solid #e2e8f0;
+  border: 1px solid #cbd5e1;
   border-radius: var(--radius-md);
   padding: 0 !important;
   cursor: pointer;
@@ -597,20 +601,21 @@ h6 {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  min-height: 92px;
+  min-height: 108px;
+  height: auto;
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   box-shadow: var(--shadow-sm);
 }
 
 .product-fast-card:hover {
   background: #ffffff;
   box-shadow: var(--shadow-md);
-  border-color: #94a3b8;
+  border-color: #64748b;
 }
 
 .product-fast-card.card-clicked {
-  background: rgba(225, 29, 72, 0.08) !important;
+  background: rgba(15, 118, 110, 0.1) !important;
   border-color: var(--primary) !important;
 }
 
@@ -663,37 +668,46 @@ h6 {
 }
 
 .product-fast-card-header {
-  padding: 10px 12px 8px;
+  padding: 10px 10px 8px;
   flex-grow: 1;
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  position: relative;
+  gap: 6px;
+}
+
+.product-card-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 20px;
 }
 
 .product-fast-serial {
-  position: absolute;
-  top: 7px;
-  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  font-size: 0.68rem;
-  padding: 1px 5px;
-  border-radius: 4px;
+  font-size: 0.72rem;
+  padding: 2px 6px;
+  border-radius: 5px;
   color: var(--text-muted);
   font-family: var(--font-mono);
-  font-weight: 600;
+  font-weight: 700;
+  line-height: 1.2;
 }
 
 .product-fast-name {
   font-family: var(--font-body);
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   font-weight: 600;
-  margin-top: 12px;
-  margin-bottom: 2px;
-  line-height: 1.3;
+  margin: 0;
+  line-height: 1.32;
   color: var(--text-main);
   display: block;
+  word-break: break-word;
 }
 
 .product-partitions-container {
@@ -730,7 +744,7 @@ h6 {
 }
 
 .product-partition.full:hover {
-  background-color: rgba(225, 29, 72, 0.08);
+  background-color: rgba(15, 118, 110, 0.08);
   color: var(--primary);
 }
 
@@ -766,6 +780,9 @@ h6 {
   padding: 7px 11px;
   border-top: 1px solid var(--border);
   background: #f8fafc;
+  flex-shrink: 0;
+  border-bottom-left-radius: calc(var(--radius-md) - 2px);
+  border-bottom-right-radius: calc(var(--radius-md) - 2px);
 }
 
 .product-price-main {
@@ -1871,14 +1888,31 @@ h6 {
   }
 }
 
-/* Keyboard Navigation Highlight and Shortcut Badges */
+/* Keyboard Navigation Highlight and Global Focus Ring */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--primary) !important;
+  outline-offset: 2px;
+}
+
 .keyboard-selected-card {
   outline: none !important;
-  border: 2px solid var(--primary) !important;
-  box-shadow: 0 0 0 3px rgba(225, 29, 72, 0.14), var(--shadow-sm) !important;
+  border: 2px solid #0f766e !important;
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.2), var(--shadow-sm) !important;
   transform: none;
   z-index: 2;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.keyboard-selected-table {
+  outline: none !important;
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.28), var(--shadow-md) !important;
+  border-color: #0f766e !important;
+  border-style: solid !important;
+  z-index: 2;
 }
 
 .key-badge {
@@ -1933,9 +1967,8 @@ h6 {
 }
 
 .product-fast-diet {
-  position: absolute;
-  top: 8px;
-  left: 10px;
+  position: static;
+  flex-shrink: 0;
 }
 
 .diet-filter-bar {
@@ -2190,7 +2223,7 @@ h6 {
 
 .menu-cat-row.active {
   background: #ffffff;
-  border-color: rgba(225, 29, 72, 0.3);
+  border-color: rgba(15, 118, 110, 0.35);
   color: var(--primary);
   font-weight: 700;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);

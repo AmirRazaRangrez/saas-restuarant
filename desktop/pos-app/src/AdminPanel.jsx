@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useLayoutEffect, useCallback, useMe
 import { supabase } from './supabaseClient';
 import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, triggerImmediateWaiterCatalogSync, syncLocalPasswordsToCloud } from './localSupabase';
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
-import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
+import { DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
 import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
@@ -89,7 +89,7 @@ const filterPosProducts = (list, deptFilter, foodTypeFilter, query) =>
     return matchSearchQuery(p, query);
   });
 
-const PosProductCard = ({ product, sectionName = '', isSelected = false, isClicked = false, inCartQty = 0, onAdd }) => {
+const PosProductCard = ({ product, sectionName = '', isSelected = false, isClicked = false, inCartQty = 0, cardIndex = 0, onAdd }) => {
   const fullRate = getPortionRate(product, 'Full', sectionName);
   const hasSecOverride = Boolean(
     sectionName &&
@@ -100,6 +100,7 @@ const PosProductCard = ({ product, sectionName = '', isSelected = false, isClick
     <div
       role="button"
       tabIndex={0}
+      data-product-idx={cardIndex}
       onClick={onAdd}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -110,12 +111,14 @@ const PosProductCard = ({ product, sectionName = '', isSelected = false, isClick
       className={`product-fast-card ${product.is_best_selling ? 'best-seller-card' : ''} ${inCartQty > 0 ? 'in-cart-card' : ''} ${isSelected ? 'keyboard-selected-card' : ''} ${isClicked ? 'card-clicked' : ''}`}
     >
       <div className="product-fast-card-header">
-        <FoodTypeMark type={product.food_type} className="product-fast-diet" />
-        <span className="product-fast-serial">
-          {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
-          #{product.serial_number}
-          {inCartQty > 0 && <span className="product-cart-qty-badge">{inCartQty}×</span>}
-        </span>
+        <div className="product-card-top-row">
+          <FoodTypeMark type={product.food_type} className="product-fast-diet" />
+          <span className="product-fast-serial">
+            {product.is_best_selling && <Star size={9} style={{ marginRight: '3px', color: 'var(--primary)', verticalAlign: 'middle', fill: 'var(--primary)' }} />}
+            {product.serial_number}
+            {inCartQty > 0 && <span className="product-cart-qty-badge">{inCartQty}×</span>}
+          </span>
+        </div>
         <span className="product-fast-name">{product.name}</span>
       </div>
       <div className="product-price-footer">
@@ -278,6 +281,12 @@ export default function AdminPanel({ onLogout }) {
   const [modalQuickDeptInput, setModalQuickDeptInput] = useState('');
   const [categoryDeleteModal, setCategoryDeleteModal] = useState(null); // { name, count, step: 1 | 2 }
   const [dishDeleteModal, setDishDeleteModal] = useState(null); // product object to confirm delete
+  const [selectedMenuDishIds, setSelectedMenuDishIds] = useState([]);
+  const [bulkDishDeleteModal, setBulkDishDeleteModal] = useState(null); // array of products for bulk delete confirm
+  const [cancelledKotChoiceModal, setCancelledKotChoiceModal] = useState(null); // taken-back KOT choice prompt
+  const [focusedDashboardIdx, setFocusedDashboardIdx] = useState(0);
+  const tableJumpBufferRef = useRef('');
+  const tableJumpTimerRef = useRef(null);
   const [portionPickerState, setPortionPickerState] = useState(null); // { product, mode: 'pos' | 'ongoing' }
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
@@ -384,6 +393,7 @@ export default function AdminPanel({ onLogout }) {
   const [showAdminPass, setShowAdminPass] = useState(false);
   const [showOwnerPass, setShowOwnerPass] = useState(false);
   const [isOwnerUnlocked, setIsOwnerUnlocked] = useState(false);
+  const autoCashSettleRef = useRef(false);
   const [reportsOpenNonce, setReportsOpenNonce] = useState(0);
   const [settingsSubTab, setSettingsSubTab] = useState('menu');
 
@@ -2006,7 +2016,7 @@ export default function AdminPanel({ onLogout }) {
     return nextToken;
   };
 
-  const saveOrderToTableActionOffline = async (printKOT, calculatedTotal, today, existingToken = null) => {
+  const saveOrderToTableActionOffline = async (printKOT, calculatedTotal, today, existingToken = null, printCancelledKot = false) => {
     let finalOrder = null;
 
     if (selectedOngoingOrder) {
@@ -2046,9 +2056,9 @@ export default function AdminPanel({ onLogout }) {
         }))
       });
 
-      if (printKOT) {
-        const newItems = getKOTDiff(posCart, originalOrderItems);
-        const removedItems = getKOTRemovedDiff(posCart, originalOrderItems, products);
+      const removedItems = printCancelledKot ? getKOTRemovedDiff(posCart, originalOrderItems, products) : [];
+      if (printKOT || (printCancelledKot && removedItems.length > 0)) {
+        const newItems = printKOT ? getKOTDiff(posCart, originalOrderItems) : [];
         await emitKotSlips({
           addedItems: newItems,
           removedItems,
@@ -2137,13 +2147,32 @@ export default function AdminPanel({ onLogout }) {
     setSelectedOngoingOrder(null);
   };
 
-  const saveOrderToTableAction = async (printKOT) => {
-    if (posCart.length === 0) return;
+  const saveOrderToTableAction = async (printKOT, kotCancelChoice = null) => {
+    const removedKot = selectedOngoingOrder ? getKOTRemovedDiff(posCart, originalOrderItems, products) : [];
+    if (selectedOngoingOrder && kotCancelChoice === null && (removedKot.length > 0 || posCart.length === 0)) {
+      setCancelledKotChoiceModal({
+        source: 'pos_save',
+        printAddedKot: printKOT,
+        removedItems: removedKot,
+        table: selectedOngoingOrder.table_number,
+        section: selectedOngoingOrder.section,
+        token: selectedOngoingOrder.token_number,
+        isEmptyCart: posCart.length === 0,
+      });
+      return;
+    }
+    if (posCart.length === 0) {
+      if (selectedOngoingOrder) {
+        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', kotCancelChoice === 'print');
+      }
+      return;
+    }
     const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
     const today = getLocalDateString();
+    const printCancelledKot = kotCancelChoice === 'print';
 
     if (!isAvailable()) {
-      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today);
+      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, null, printCancelledKot);
       return;
     }
 
@@ -2174,7 +2203,6 @@ export default function AdminPanel({ onLogout }) {
         if (insertError) throw insertError;
 
         // Update amount, customer & modification log
-        const removedKot = printKOT ? getKOTRemovedDiff(posCart, originalOrderItems, products) : [];
         const prevTotal = Number(selectedOngoingOrder.total_amount || 0);
         const nextMods = Array.isArray(selectedOngoingOrder.modification_logs)
           ? [...selectedOngoingOrder.modification_logs]
@@ -2204,12 +2232,12 @@ export default function AdminPanel({ onLogout }) {
 
         finalOrder = updatedOrder;
 
-        // Print added KOT items and any cancellation KOT items
-        if (printKOT) {
-          const newItems = getKOTDiff(posCart, originalOrderItems);
+        // Print added KOT items and (if requested) cancellation KOT items
+        if (printKOT || (printCancelledKot && removedKot.length > 0)) {
+          const newItems = printKOT ? getKOTDiff(posCart, originalOrderItems) : [];
           await emitKotSlips({
             addedItems: newItems,
-            removedItems: removedKot,
+            removedItems: printCancelledKot ? removedKot : [],
             token: selectedOngoingOrder.token_number,
             table: selectedOngoingOrder.table_number,
             section: selectedOngoingOrder.section,
@@ -2284,8 +2312,32 @@ export default function AdminPanel({ onLogout }) {
       fetchOngoingOrders();
     } catch (err) {
       console.error(err);
-      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, nextToken);
+      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, nextToken, printCancelledKot);
     }
+  };
+
+  const attemptExitOrderingWorkspace = () => {
+    if (selectedOngoingOrder) {
+      const removedKot = getKOTRemovedDiff(posCart, originalOrderItems, products);
+      if (removedKot.length > 0 || posCart.length === 0) {
+        setCancelledKotChoiceModal({
+          source: 'pos_back',
+          printAddedKot: false,
+          removedItems: removedKot,
+          table: selectedOngoingOrder.table_number,
+          section: selectedOngoingOrder.section,
+          token: selectedOngoingOrder.token_number,
+          isEmptyCart: posCart.length === 0,
+        });
+        return false;
+      }
+    }
+    clearPOSCart();
+    setActiveOrderTable(null);
+    setActiveParcelId(null);
+    setSelectedOngoingOrder(null);
+    setPosSearch('');
+    return true;
   };
 
   const handleParcelCheckoutActionOffline = async (calculatedTotal, today, existingToken = null) => {
@@ -2788,13 +2840,14 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const resolveCheckoutData = (rawSubtotal, isParcelOrTakeaway = false) => {
+  const resolveCheckoutData = (rawSubtotal, isParcelOrTakeaway = false, overrideMethod = null) => {
+    const activeMethod = overrideMethod || paymentMethod;
     const math = computeBillTotals({
       subtotal: rawSubtotal,
       containerCharge: isParcelOrTakeaway ? Number(containerCharge || 0) : 0,
       discountType,
       discountValue,
-      paymentMethod,
+      paymentMethod: activeMethod,
       gstEnabled: taxConfig.gst_enabled,
       gstRate: taxConfig.gst_rate,
       gstMode: taxConfig.gst_mode,
@@ -2805,7 +2858,7 @@ export default function AdminPanel({ onLogout }) {
       customer_phone: customerPhone.trim() || null,
     };
 
-    if (paymentMethod === 'Split') {
+    if (activeMethod === 'Split') {
       const cash = parseFloat(splitCashAmount) || 0;
       const upi = parseFloat(splitOnlineAmount) || 0;
       const card = parseFloat(splitCardAmount) || 0;
@@ -2829,7 +2882,7 @@ export default function AdminPanel({ onLogout }) {
     return {
       ...math,
       ...customerMeta,
-      payment_method: paymentMethod,
+      payment_method: activeMethod,
       discount_reason: discountValue && !math.is_nc ? (discountReason.trim() || 'Counter Discount') : null,
       nc_reason: math.is_nc ? (ncReason.trim() || 'Owner Hospitality') : null,
       pax: Math.max(1, parseInt(orderPax, 10) || 2),
@@ -3071,7 +3124,7 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const submitDirectCheckout = async () => {
+  const submitDirectCheckout = async (overrideMethod = null) => {
     if (!directCheckoutOrder) return;
     const isParcelOrTakeaway =
       directCheckoutOrder.table_number === 'Parcel' ||
@@ -3079,7 +3132,7 @@ export default function AdminPanel({ onLogout }) {
       directCheckoutOrder.section === 'Parcel' ||
       directCheckoutOrder.section === 'Takeaway';
     const rawSubtotal = Number(directCheckoutOrder.subtotal ?? directCheckoutOrder.total_amount);
-    const resolved = resolveCheckoutData(rawSubtotal, isParcelOrTakeaway);
+    const resolved = resolveCheckoutData(rawSubtotal, isParcelOrTakeaway, overrideMethod);
     if (!resolved) return;
 
     const today = getLocalDateString();
@@ -3163,6 +3216,13 @@ export default function AdminPanel({ onLogout }) {
       triggerNetworkAlert('error', 'Checkout error: ' + err.message);
     }
   };
+
+  useEffect(() => {
+    if (directCheckoutOrder && autoCashSettleRef.current) {
+      autoCashSettleRef.current = false;
+      submitDirectCheckout('Cash');
+    }
+  }, [directCheckoutOrder]);
 
   const [timeTicker, setTimeTicker] = useState(0);
   useEffect(() => {
@@ -3373,7 +3433,7 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const saveOngoingOrderChanges = async () => {
+  const saveOngoingOrderChanges = async (kotCancelChoice = null) => {
     if (!selectedOngoingOrder) return;
     try {
       const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
@@ -3402,6 +3462,23 @@ export default function AdminPanel({ onLogout }) {
         }
       }
       const cancelledKotItems = getKOTRemovedDiff(ongoingOrderItems, originalOrderItems, products);
+
+      if (kotCancelChoice === null && (cancelledKotItems.length > 0 || ongoingOrderItems.length === 0)) {
+        setCancelledKotChoiceModal({
+          source: 'ongoing_save',
+          removedItems: cancelledKotItems,
+          table: selectedOngoingOrder.table_number,
+          section: selectedOngoingOrder.section,
+          token: selectedOngoingOrder.token_number,
+          isEmptyCart: ongoingOrderItems.length === 0,
+        });
+        return;
+      }
+
+      if (ongoingOrderItems.length === 0) {
+        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', kotCancelChoice === 'print');
+        return;
+      }
 
       // 1. Delete existing items
       const { error: deleteError } = await supabase
@@ -3453,10 +3530,10 @@ export default function AdminPanel({ onLogout }) {
         .eq('id', selectedOngoingOrder.id);
       if (updateError) throw updateError;
 
-      // 4. Trigger added KOT and/or cancellation KOT print
+      // 4. Trigger added KOT and (if requested) cancellation KOT print
       await emitKotSlips({
         addedItems: kotItemsToPrint,
-        removedItems: cancelledKotItems,
+        removedItems: kotCancelChoice === 'print' ? cancelledKotItems : [],
         token: selectedOngoingOrder.token_number,
         table: selectedOngoingOrder.table_number,
         section: selectedOngoingOrder.section,
@@ -3693,10 +3770,25 @@ export default function AdminPanel({ onLogout }) {
     setCancelConfirmOrder(selectedOngoingOrder);
   };
 
-  const executeCancelOrder = async (orderToCancel, customReason = cancelReason) => {
+  const executeCancelOrder = async (orderToCancel, customReason = cancelReason, printCancelledKot = false) => {
     setCancelConfirmOrder(null);
     if (!orderToCancel) return;
     try {
+      if (printCancelledKot) {
+        const kotItems = (orderToCancel.order_items || []).filter(i => {
+          const prod = products.find(p => p.id === i.product_id);
+          return prod ? prod.print_kot !== false : true;
+        });
+        if (kotItems.length > 0) {
+          await emitKotSlips({
+            addedItems: [],
+            removedItems: kotItems,
+            token: orderToCancel.token_number,
+            table: orderToCancel.table_number,
+            section: orderToCancel.section,
+          });
+        }
+      }
       const { error } = await supabase
         .from('orders')
         .update({
@@ -3721,7 +3813,7 @@ export default function AdminPanel({ onLogout }) {
 
       setSelectedOrderIds(prev => prev.filter(id => id !== orderToCancel.id));
 
-      triggerNetworkAlert('success', "Order cancelled & logged.");
+      triggerNetworkAlert('success', printCancelledKot ? "Cancelled KOT printed & order cancelled." : "Order cancelled & logged.");
       fetchOngoingOrders();
       setSelectedOngoingOrder(null);
       setActiveOrderTable(null);
@@ -3732,6 +3824,18 @@ export default function AdminPanel({ onLogout }) {
     } catch (err) {
       console.error("Error cancelling order:", err);
       triggerNetworkAlert('error', "Error: " + err.message);
+    }
+  };
+
+  const resolveCancelledKotChoice = async (printCancelledKot) => {
+    const snap = cancelledKotChoiceModal;
+    setCancelledKotChoiceModal(null);
+    if (!snap) return;
+    const choice = printCancelledKot ? 'print' : 'just';
+    if (snap.source === 'ongoing_save') {
+      await saveOngoingOrderChanges(choice);
+    } else {
+      await saveOrderToTableAction(Boolean(snap.printAddedKot), choice);
     }
   };
 
@@ -3763,7 +3867,7 @@ export default function AdminPanel({ onLogout }) {
     setBulkCancelConfirmList(targetOrders);
   };
 
-  const executeBulkCancelOrders = async (ordersToCancel, customReason = cancelReason) => {
+  const executeBulkCancelOrders = async (ordersToCancel, customReason = cancelReason, printCancelledKot = false) => {
     setBulkCancelConfirmList(null);
     if (!ordersToCancel || ordersToCancel.length === 0) return;
 
@@ -3771,6 +3875,23 @@ export default function AdminPanel({ onLogout }) {
     const idSet = new Set(ids);
 
     try {
+      if (printCancelledKot) {
+        for (const ord of ordersToCancel) {
+          const kotItems = (ord.order_items || []).filter(i => {
+            const prod = products.find(p => p.id === i.product_id);
+            return prod ? prod.print_kot !== false : true;
+          });
+          if (kotItems.length > 0) {
+            await emitKotSlips({
+              addedItems: [],
+              removedItems: kotItems,
+              token: ord.token_number,
+              table: ord.table_number,
+              section: ord.section,
+            });
+          }
+        }
+      }
       const { error } = await supabase
         .from('orders')
         .update({
@@ -3800,7 +3921,7 @@ export default function AdminPanel({ onLogout }) {
       // Clear from selectedOrderIds
       setSelectedOrderIds(prev => prev.filter(id => !idSet.has(id)));
 
-      triggerNetworkAlert('success', `${ids.length} order(s) cancelled successfully.`);
+      triggerNetworkAlert('success', `${ids.length} order(s) ${printCancelledKot ? 'cancelled with KOT print' : 'cancelled'}.`);
       fetchOngoingOrders();
       refreshAll();
     } catch (err) {
@@ -4060,16 +4181,73 @@ export default function AdminPanel({ onLogout }) {
     setPosSearch(e.target.value);
   };
 
+  const moveDomGridCursor = (attrName, totalCount, currentIdx, direction) => {
+    if (totalCount <= 0) return 0;
+    const clamped = Math.max(0, Math.min(totalCount - 1, currentIdx));
+    if (direction === 'left') return Math.max(0, clamped - 1);
+    if (direction === 'right') return Math.min(totalCount - 1, clamped + 1);
+
+    const curEl = document.querySelector(`[${attrName}="${clamped}"]`);
+    const allEls = Array.from(document.querySelectorAll(`[${attrName}]`));
+    if (!curEl || allEls.length === 0) {
+      return direction === 'up'
+        ? Math.max(0, clamped - 4)
+        : Math.min(totalCount - 1, clamped + 4);
+    }
+    const curRect = curEl.getBoundingClientRect();
+    const curCenterX = curRect.left + curRect.width / 2;
+    const candidates = allEls
+      .map(el => ({ idx: parseInt(el.getAttribute(attrName), 10), rect: el.getBoundingClientRect() }))
+      .filter(item => {
+        if (Number.isNaN(item.idx)) return false;
+        const cy = item.rect.top + item.rect.height / 2;
+        return direction === 'down' ? cy > curRect.bottom - 4 : cy < curRect.top + 4;
+      });
+    if (candidates.length === 0) return clamped;
+    const targetY = direction === 'down'
+      ? Math.min(...candidates.map(c => c.rect.top))
+      : Math.max(...candidates.map(c => c.rect.top));
+    const sameRow = candidates.filter(c => Math.abs(c.rect.top - targetY) < 28);
+    sameRow.sort((a, b) => {
+      const ax = (a.rect.left + a.rect.width / 2) - curCenterX;
+      const bx = (b.rect.left + b.rect.width / 2) - curCenterX;
+      return Math.abs(ax) - Math.abs(bx);
+    });
+    return sameRow[0] ? sameRow[0].idx : clamped;
+  };
+
+  useEffect(() => {
+    if (activeOrderTable !== null || activeParcelId !== null) {
+      document.querySelector(`[data-product-idx="${selectedProductIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [selectedProductIndex, activeOrderTable, activeParcelId]);
+
+  useEffect(() => {
+    if (activeTab === 'billing' && activeOrderTable === null) {
+      document.querySelector(`[data-dash-idx="${focusedDashboardIdx}"]`)?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [focusedDashboardIdx, activeTab, activeOrderTable]);
+
   const handlePOSInputKeyDown = (e) => {
+    const trimmed = posSearch.trim();
     const filtered = filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch);
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setSelectedProductIndex(prev => Math.min(filtered.length - 1, prev + 1));
+      setSelectedProductIndex(prev => moveDomGridCursor('data-product-idx', filtered.length, prev, 'down'));
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setSelectedProductIndex(prev => Math.max(0, prev - 1));
+      setSelectedProductIndex(prev => moveDomGridCursor('data-product-idx', filtered.length, prev, 'up'));
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      if (trimmed) {
+        const exactSerial = products.find(p => String(p.serial_number || '').trim().toLowerCase() === trimmed.toLowerCase());
+        if (exactSerial) {
+          handleDishCardSelect(exactSerial, 'pos');
+          setPosSearch('');
+          setSelectedProductIndex(0);
+          return;
+        }
+      }
       if (filtered.length > 0) {
         const productToAdd = filtered[selectedProductIndex] || filtered[0];
         handleDishCardSelect(productToAdd, 'pos');
@@ -4077,8 +4255,195 @@ export default function AdminPanel({ onLogout }) {
         setSelectedProductIndex(0);
       }
     } else if (e.key === 'Escape') {
-      e.target.blur();
+      e.preventDefault();
+      e.stopPropagation();
+      if (posSearch) {
+        setPosSearch('');
+        setSelectedProductIndex(0);
+      } else {
+        e.target.blur();
+      }
     }
+  };
+
+  const dashboardCards = useMemo(() => {
+    const map = {};
+    if (typeof tableSections === 'object' && tableSections !== null && !Array.isArray(tableSections)) {
+      Object.assign(map, tableSections);
+    } else if (typeof settingsObj?.table_sections === 'object' && settingsObj?.table_sections !== null) {
+      Object.assign(map, settingsObj.table_sections);
+    }
+    const secList = (sections && sections.length > 0) ? sections : ['FAM', 'COM'];
+    const cards = [];
+    secList.forEach(secName => {
+      tables
+        .filter(t => (map[t] || secList[0] || 'FAM') === secName)
+        .forEach(tName => {
+          const activeOrder = ongoingOrders.find(
+            o => o.status === 'accepted' && o.section === secName && (o.table_number === tName || o.table_number.startsWith(tName))
+          ) || null;
+          cards.push({ kind: 'table', table: tName, section: secName, activeOrder });
+        });
+    });
+    cards.push({ kind: 'new_parcel', table: 'Parcel', section: 'Parcel', activeOrder: null });
+    ongoingOrders
+      .filter(o => o.status === 'accepted' && o.table_number === 'Parcel')
+      .forEach(order => {
+        cards.push({ kind: 'parcel', table: 'Parcel', section: 'Parcel', activeOrder: order });
+      });
+    return cards;
+  }, [tables, sections, tableSections, settingsObj, ongoingOrders]);
+
+  const openPreBilledEdit = (ord, tName, secName) => {
+    if (!ord) return;
+    setPreBilledTablePrompt(null);
+    setOrderEntryMode('dinein');
+    setSelectedOngoingOrder(ord);
+    setOriginalOrderItems(ord.order_items || []);
+    const mapped = (ord.order_items || []).map(item => {
+      const prod = products.find(p => p.id === item.product_id) || {
+        id: item.product_id,
+        name: item.product_name,
+        rate_full: item.rate,
+        rate_half: null,
+        print_kot: true
+      };
+      return {
+        product: prod,
+        variant: item.variant,
+        quantity: item.quantity,
+        rate: item.rate,
+        subtotal: item.subtotal
+      };
+    });
+    setPosCart(mapped);
+    setTableSuffix(ord.table_number.substring(tName.length));
+    setSelectedWaiterId(ord.waiter_id || '');
+    setCustomerName(ord.customer_name || '');
+    setCustomerPhone(ord.customer_phone || '');
+    setSelectedTable(tName);
+    setSelectedSection(secName);
+    setActiveOrderTable(tName);
+    setActiveOrderSection(secName);
+    setPosSearch('');
+  };
+
+  const openPreBilledSettle = (ord) => {
+    if (!ord) return;
+    setPreBilledTablePrompt(null);
+    resetCheckoutExtras(true);
+    setCustomerPhone(ord.customer_phone || '');
+    setCustomerName(ord.customer_name || '');
+    setOrderPax(ord.pax ? String(ord.pax) : '1');
+    setDirectCheckoutOrder(ord);
+  };
+
+  const openDashboardTableCard = (tName, secName, activeOrder) => {
+    const isYellow = !!activeOrder;
+    if (isAdminMoveMode) {
+      if (!adminTapSourceTable) {
+        if (isYellow) {
+          setAdminTapSourceTable({ table: tName, section: secName });
+        } else {
+          triggerNetworkAlert('error', `Table ${tName} (${secName}) is free. Select an occupied table first to move.`);
+        }
+      } else if (adminTapSourceTable.table === tName && adminTapSourceTable.section === secName) {
+        setAdminTapSourceTable(null);
+      } else {
+        initiateAdminTableMove(adminTapSourceTable.table, adminTapSourceTable.section, tName, secName);
+      }
+      return;
+    }
+
+    if (activeOrder && Boolean(activeOrder.is_prebilled)) {
+      setPreBilledTablePrompt({ order: activeOrder, table: tName, section: secName });
+      return;
+    }
+
+    setOrderEntryMode('dinein');
+    setSelectedOngoingOrder(activeOrder || null);
+    setOriginalOrderItems(activeOrder?.order_items || []);
+    if (activeOrder) {
+      const mapped = (activeOrder.order_items || []).map(item => {
+        const prod = products.find(p => p.id === item.product_id) || {
+          id: item.product_id,
+          name: item.product_name,
+          rate_full: item.rate,
+          rate_half: null,
+          print_kot: true
+        };
+        return {
+          product: prod,
+          variant: item.variant,
+          quantity: item.quantity,
+          rate: item.rate,
+          subtotal: item.subtotal
+        };
+      });
+      setPosCart(mapped);
+      const suffix = activeOrder.table_number.substring(tName.length);
+      setTableSuffix(suffix);
+      setSelectedWaiterId(activeOrder.waiter_id || '');
+      setCustomerName(activeOrder.customer_name || '');
+      setCustomerPhone(activeOrder.customer_phone || '');
+    } else {
+      setPosCart([]);
+      setTableSuffix('');
+      setSelectedWaiterId('');
+      setCustomerName('');
+      setCustomerPhone('');
+    }
+    setSelectedTable(tName);
+    setSelectedSection(secName);
+    setActiveOrderTable(tName);
+    setActiveOrderSection(secName);
+    setPosSearch('');
+  };
+
+  const openNewParcelCard = () => {
+    setOrderEntryMode('parcel');
+    setPosCart([]);
+    setTableSuffix('');
+    setCustomerName('');
+    setCustomerPhone('');
+    setSelectedTable('Parcel');
+    setSelectedSection('Parcel');
+    setActiveOrderTable('Parcel');
+    setActiveOrderSection('Parcel');
+    setActiveParcelId('new');
+    setSelectedOngoingOrder(null);
+    setOriginalOrderItems([]);
+    setPosSearch('');
+  };
+
+  const openExistingParcelCard = (order) => {
+    if (!order) return;
+    setSelectedOngoingOrder(order);
+    setOriginalOrderItems(order.order_items || []);
+    const mapped = (order.order_items || []).map(item => {
+      const prod = products.find(p => p.id === item.product_id) || {
+        id: item.product_id,
+        name: item.product_name,
+        rate_full: item.rate,
+        rate_half: null,
+        print_kot: true
+      };
+      return {
+        product: prod,
+        variant: item.variant,
+        quantity: item.quantity,
+        rate: item.rate,
+        subtotal: item.subtotal
+      };
+    });
+    setPosCart(mapped);
+    setTableSuffix('');
+    setSelectedTable('Parcel');
+    setSelectedSection('Parcel');
+    setActiveOrderTable('Parcel');
+    setActiveOrderSection('Parcel');
+    setActiveParcelId(order.id);
+    setPosSearch('');
   };
 
   const inCartQtyMap = useMemo(() => {
@@ -4137,15 +4502,27 @@ export default function AdminPanel({ onLogout }) {
 
   const adjustPOSQty = (index, delta) => {
     const item = posCart[index];
+    if (!item) return;
     const newQty = item.quantity + delta;
-    if (newQty <= 0) {
-      setPosCart(posCart.filter((_, i) => i !== index));
-    } else {
-      setPosCart(posCart.map((c, i) =>
-        i === index
-          ? { ...c, quantity: newQty, subtotal: newQty * c.rate }
-          : c
-      ));
+    const nextCart = newQty <= 0
+      ? posCart.filter((_, i) => i !== index)
+      : posCart.map((c, i) =>
+          i === index
+            ? { ...c, quantity: newQty, subtotal: newQty * c.rate }
+            : c
+        );
+    setPosCart(nextCart);
+    if (nextCart.length === 0 && selectedOngoingOrder) {
+      const removedKot = getKOTRemovedDiff(nextCart, originalOrderItems, products);
+      setCancelledKotChoiceModal({
+        source: 'pos_save',
+        printAddedKot: false,
+        removedItems: removedKot,
+        table: selectedOngoingOrder.table_number,
+        section: selectedOngoingOrder.section,
+        token: selectedOngoingOrder.token_number,
+        isEmptyCart: true,
+      });
     }
   };
 
@@ -4802,8 +5179,43 @@ export default function AdminPanel({ onLogout }) {
     if (!id) return;
     await supabase.from('products').delete().eq('id', id);
     setDishDeleteModal(null);
+    setSelectedMenuDishIds(prev => prev.filter(x => x !== id));
     fetchProducts();
     triggerNetworkAlert('success', dishName ? `Deleted dish "${dishName}" from menu.` : 'Dish deleted from menu.');
+  };
+
+  const toggleSelectMenuDish = (dishId) => {
+    setSelectedMenuDishIds(prev =>
+      prev.includes(dishId) ? prev.filter(id => id !== dishId) : [...prev, dishId]
+    );
+  };
+
+  const toggleSelectAllVisibleDishes = (visibleDishes = []) => {
+    const ids = visibleDishes.map(d => d.id);
+    if (ids.length === 0) return;
+    const allSelected = ids.every(id => selectedMenuDishIds.includes(id));
+    if (allSelected) {
+      setSelectedMenuDishIds(prev => prev.filter(id => !ids.includes(id)));
+    } else {
+      setSelectedMenuDishIds(prev => Array.from(new Set([...prev, ...ids])));
+    }
+  };
+
+  const deleteSelectedProducts = async (dishList = []) => {
+    const ids = (dishList || []).map(d => d.id).filter(Boolean);
+    setBulkDishDeleteModal(null);
+    if (ids.length === 0) return;
+    try {
+      const { error } = await supabase.from('products').delete().in('id', ids);
+      if (error) throw error;
+      const idSet = new Set(ids);
+      setSelectedMenuDishIds(prev => prev.filter(id => !idSet.has(id)));
+      fetchProducts();
+      triggerNetworkAlert('success', `Deleted ${ids.length} dish(es) from menu.`);
+    } catch (err) {
+      console.error('Bulk dish delete error:', err);
+      triggerNetworkAlert('error', 'Failed to delete selected dishes: ' + (err.message || 'Unknown error'));
+    }
   };
 
   const mergeDiscoveredDepartments = async (incomingDepts = []) => {
@@ -5030,21 +5442,6 @@ export default function AdminPanel({ onLogout }) {
     } catch (err) {
       console.error('Excel menu import error:', err);
       triggerNetworkAlert('error', 'Failed to parse Excel file: ' + (err.message || 'Invalid format'));
-    }
-  };
-
-  const handleLoadDemo50Dishes = async () => {
-    try {
-      const { error } = await supabase
-        .from('products')
-        .upsert(DEMO_50_DISHES, { onConflict: 'serial_number' });
-      if (error) throw error;
-      await mergeDiscoveredDepartments(DEMO_DEPARTMENTS);
-      fetchProducts();
-      triggerNetworkAlert('success', `Loaded ${DEMO_50_DISHES.length} demo dishes (#101-#150) across 8 departments!`);
-    } catch (err) {
-      console.error('Failed to load 50 demo dishes:', err);
-      triggerNetworkAlert('error', 'Could not load 50 demo dishes: ' + (err.message || 'Error'));
     }
   };
 
@@ -5635,233 +6032,477 @@ export default function AdminPanel({ onLogout }) {
     return true;
   });
 
-  // Keyboard Navigation inside Admin Panel
-  useEffect(() => {
-    const handleAdminKeys = (e) => {
-      // Cancel Confirm Modal keyboard shortcuts
-      if (cancelConfirmOrder) {
-        if (e.key === 'Escape') { e.preventDefault(); setCancelConfirmOrder(null); return; }
-        if (e.key === 'Enter') { e.preventDefault(); executeCancelOrder(cancelConfirmOrder); return; }
-        return; // block all other keys while confirm is open
-      }
+  // 100% Petpooja-Style Keyboard Navigation inside Admin Panel
+  const adminKeysHandlerRef = useRef(null);
+  adminKeysHandlerRef.current = (e) => {
+    const isInput = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName || '');
+    const keyLower = String(e.key || '').toLowerCase();
 
-      // Bulk Cancel Confirm Modal keyboard shortcuts
-      if (bulkCancelConfirmList) {
-        if (e.key === 'Escape') { e.preventDefault(); setBulkCancelConfirmList(null); return; }
-        if (e.key === 'Enter') { e.preventDefault(); executeBulkCancelOrders(bulkCancelConfirmList); return; }
-        return; // block all other keys while confirm is open
-      }
+    if (portionPickerState?.product) return;
 
-      // Direct Checkout Modal keyboard shortcuts
-      if (directCheckoutOrder) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          submitDirectCheckout();
-          return;
-        }
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          setDirectCheckoutOrder(null);
-          setPaymentMethod('Cash');
-          setSplitCashAmount('');
-          setSplitOnlineAmount('');
-          return;
-        }
-      }
+    if (cancelledKotChoiceModal) {
+      if (e.key === 'Escape') { e.preventDefault(); setCancelledKotChoiceModal(null); return; }
+      if (e.key === 'Enter' || keyLower === 'k') { e.preventDefault(); resolveCancelledKotChoice(true); return; }
+      if (keyLower === 'j') { e.preventDefault(); resolveCancelledKotChoice(false); return; }
+      return;
+    }
 
-      // Ctrl + Enter when clicked on Table or Parcel (or in ordering workspace / selected table/parcel)
-      if (e.ctrlKey && e.key === 'Enter') {
+    if (cancelConfirmOrder) {
+      if (e.key === 'Escape') { e.preventDefault(); setCancelConfirmOrder(null); return; }
+      if (e.key === 'Enter') { e.preventDefault(); executeCancelOrder(cancelConfirmOrder, cancelReason, true); return; }
+      if ((!isInput || e.altKey) && keyLower === 'k') { e.preventDefault(); executeCancelOrder(cancelConfirmOrder, cancelReason, true); return; }
+      if ((!isInput || e.altKey) && keyLower === 'j') { e.preventDefault(); executeCancelOrder(cancelConfirmOrder, cancelReason, false); return; }
+      return;
+    }
+
+    if (bulkCancelConfirmList) {
+      if (e.key === 'Escape') { e.preventDefault(); setBulkCancelConfirmList(null); return; }
+      if (e.key === 'Enter') { e.preventDefault(); executeBulkCancelOrders(bulkCancelConfirmList, cancelReason, true); return; }
+      if ((!isInput || e.altKey) && keyLower === 'k') { e.preventDefault(); executeBulkCancelOrders(bulkCancelConfirmList, cancelReason, true); return; }
+      if ((!isInput || e.altKey) && keyLower === 'j') { e.preventDefault(); executeBulkCancelOrders(bulkCancelConfirmList, cancelReason, false); return; }
+      return;
+    }
+
+    if (bulkDishDeleteModal && bulkDishDeleteModal.length > 0) {
+      if (e.key === 'Escape') { e.preventDefault(); setBulkDishDeleteModal(null); return; }
+      if (e.key === 'Enter') { e.preventDefault(); deleteSelectedProducts(bulkDishDeleteModal); return; }
+      return;
+    }
+
+    if (dishDeleteModal) {
+      if (e.key === 'Escape') { e.preventDefault(); setDishDeleteModal(null); return; }
+      if (e.key === 'Enter') { e.preventDefault(); deleteProduct(dishDeleteModal); return; }
+      return;
+    }
+
+    if (preBilledTablePrompt?.order) {
+      if (e.key === 'Escape') { e.preventDefault(); setPreBilledTablePrompt(null); return; }
+      if (keyLower === 'e') {
         e.preventDefault();
-
-        // 1. If inside Table or Parcel Ordering Workspace Modal
-        if (activeOrderTable !== null) {
-          if (activeOrderTable === 'Parcel') {
-            handleParcelCheckoutAction();
-          } else {
-            handleTableCheckoutAction();
-          }
-          return;
-        }
-
-        // 2. If a selected ongoing order card is active
-        if (selectedOngoingOrder) {
-          if (selectedOngoingOrder.table_number === 'Parcel') {
-            handleParcelCheckoutAction();
-          } else {
-            handleTableCheckoutAction();
-          }
-          return;
-        }
-
-        // 3. If on billing/pos or parcel tab and cart has items
-        if (posCart.length > 0) {
-          if (selectedTable === 'Parcel' || isParcel(selectedSection) || activeTab === 'parcel') {
-            handleParcelCheckoutAction();
-          } else {
-            handleTableCheckoutAction();
-          }
-          return;
-        }
-      }
-
-      const isInput = ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName);
-
-      // Open Keyboard Shortcut Help Modal: Shift + ?
-      if (e.key === '?' && !isInput) {
-        e.preventDefault();
-        setShowShortcutHelp(prev => !prev);
+        openPreBilledEdit(preBilledTablePrompt.order, preBilledTablePrompt.table, preBilledTablePrompt.section);
         return;
       }
+      if (keyLower === 's' || e.key === 'Enter') {
+        e.preventDefault();
+        openPreBilledSettle(preBilledTablePrompt.order);
+        return;
+      }
+      return;
+    }
 
-      // Escape closes open modals/drawers first
+    if (directCheckoutOrder) {
       if (e.key === 'Escape') {
-        if (showShortcutHelp) {
+        e.preventDefault();
+        const keepCust = Boolean(directCheckoutOrder?.is_takeaway_combo);
+        setDirectCheckoutOrder(null);
+        resetCheckoutExtras(keepCust);
+        return;
+      }
+      if (e.key === 'F10') {
+        e.preventDefault();
+        submitDirectCheckout('Cash');
+        return;
+      }
+      if (e.ctrlKey && keyLower === 's') {
+        e.preventDefault();
+        submitDirectCheckoutSaveOnly();
+        return;
+      }
+      if ((!isInput || e.altKey) && ['1', '2', '3', '4', '5'].includes(e.key)) {
+        const modeMap = { '1': 'Cash', '2': 'UPI', '3': 'Card', '4': 'Split', '5': 'No Charge (NC)' };
+        const chosen = modeMap[e.key];
+        if (chosen) {
           e.preventDefault();
-          setShowShortcutHelp(false);
-          return;
-        }
-        if (selectedOngoingOrder) {
-          e.preventDefault();
-          setSelectedOngoingOrder(null);
-          return;
-        }
-        if (incomingOrderModal) {
-          e.preventDefault();
-          setIncomingOrderModal(null);
+          setPaymentMethod(chosen);
           return;
         }
       }
-
-      // Focus Search Bar: Ctrl + /
-      if (e.ctrlKey && e.key === '/') {
+      if (e.key === 'Enter') {
         e.preventDefault();
-        setIncomingOrderModal(null);
-        setSecurityModalTab(null);
-        posSearchInputRef.current?.focus();
+        submitDirectCheckout();
+        return;
+      }
+      return;
+    }
+
+    if (transferDishModal) {
+      if (e.key === 'Escape' && !isTransferringDish) { e.preventDefault(); setTransferDishModal(null); }
+      return;
+    }
+
+    if (categoryDeleteModal) {
+      if (e.key === 'Escape') { e.preventDefault(); setCategoryDeleteModal(null); }
+      return;
+    }
+
+    if (isDishModalOpen) {
+      if (e.key === 'Escape') { e.preventDefault(); setIsDishModalOpen(false); }
+      return;
+    }
+
+    if (isOwnerModalOpen) {
+      if (e.key === 'Escape') { e.preventDefault(); setIsOwnerModalOpen(false); setPendingTabName(null); }
+      return;
+    }
+
+    if (eyePreviewOrder || eyePreviewParcel) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setEyePreviewOrder(null);
+        setEyePreviewParcel(null);
+      }
+      return;
+    }
+
+    if (incomingOrderModal) {
+      if (e.key === 'Escape') { e.preventDefault(); setIncomingOrderModal(null); return; }
+      if (keyLower === 'y') { e.preventDefault(); approveWaiterOrder(incomingOrderModal, 'accepted'); return; }
+      if (keyLower === 'n') { e.preventDefault(); approveWaiterOrder(incomingOrderModal, 'rejected'); return; }
+      return;
+    }
+
+    if (showShortcutHelp) {
+      if (e.key === 'Escape' || e.key === 'F1' || (e.key === '?' && !isInput)) {
+        e.preventDefault();
+        setShowShortcutHelp(false);
+      }
+      return;
+    }
+
+    // Global Shortcut Help: F1 or Shift + ?
+    if (e.key === 'F1' || (e.key === '?' && !isInput)) {
+      e.preventDefault();
+      setShowShortcutHelp(prev => !prev);
+      return;
+    }
+
+    // Global Owner Lock / Unlock: Alt + L
+    if (e.altKey && keyLower === 'l') {
+      e.preventDefault();
+      if (isOwnerUnlocked) {
+        setIsOwnerUnlocked(false);
+        triggerNetworkAlert('success', 'Owner section locked.');
+      } else {
+        setPendingTabName(activeTab);
+        setIsOwnerModalOpen(true);
+      }
+      return;
+    }
+
+    // Global New Parcel shortcut: Alt + N
+    if (e.altKey && keyLower === 'n') {
+      e.preventDefault();
+      if (activeTab !== 'billing') handleTabSwitchProtected('billing');
+      openNewParcelCard();
+      return;
+    }
+
+    // Global Tab Switching: Alt + 1..9 or Alt + B/P/O/W/G/E/R/H/S
+    if (e.altKey) {
+      const tabByKey = {
+        '1': 'billing', b: 'billing',
+        '2': 'parcel', p: 'parcel',
+        '3': 'ongoing', o: 'ongoing', c: 'ongoing',
+        '4': 'kds', w: 'kds',
+        '5': 'grocery', g: 'grocery',
+        '6': 'expenses', e: 'expenses',
+        '7': 'revenue', r: 'revenue',
+        '8': 'history', h: 'history',
+        '9': 'settings', s: 'settings',
+      };
+      if (tabByKey[keyLower]) {
+        e.preventDefault();
+        handleTabSwitchProtected(tabByKey[keyLower]);
+        return;
+      }
+    }
+
+    // Focus Dish Search Bar: F2 or Ctrl + /
+    if ((e.key === 'F2' || (e.ctrlKey && e.key === '/')) && ((activeTab === 'billing' && activeOrderTable !== null) || (activeTab === 'parcel' && activeParcelId !== null))) {
+      e.preventDefault();
+      posSearchInputRef.current?.focus();
+      posSearchInputRef.current?.select();
+      return;
+    }
+
+    // Let ReportsPanel own single-key navigation when in Reports (14)
+    if (activeTab === 'revenue') return;
+
+    // Settings / Grocery Sub-Tab Switching: Alt + Arrows or [ / ] (when not typing)
+    if (activeTab === 'settings' && (!isInput || e.altKey)) {
+      const subTabs = ['menu', 'sectionRates', 'tables', 'tax', 'staff', 'branding'];
+      const curIdx = Math.max(0, subTabs.indexOf(settingsSubTab));
+      if ((e.altKey && e.key === 'ArrowRight') || (!isInput && e.key === ']')) {
+        e.preventDefault();
+        setSettingsSubTab(subTabs[(curIdx + 1) % subTabs.length]);
+        return;
+      }
+      if ((e.altKey && e.key === 'ArrowLeft') || (!isInput && e.key === '[')) {
+        e.preventDefault();
+        setSettingsSubTab(subTabs[(curIdx - 1 + subTabs.length) % subTabs.length]);
+        return;
+      }
+    }
+    if (activeTab === 'grocery' && (!isInput || e.altKey)) {
+      if ((e.altKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) || (!isInput && (e.key === '[' || e.key === ']'))) {
+        e.preventDefault();
+        setGrocerySubTab(prev => prev === 'stock' ? 'recipes' : 'stock');
+        return;
+      }
+    }
+
+    // ---------------- ORDERING WORKSPACE (TABLE / TAKEAWAY / PARCEL) ----------------
+    const inOrderingWorkspace =
+      (activeTab === 'billing' && activeOrderTable !== null) ||
+      (activeTab === 'parcel' && activeParcelId !== null);
+
+    if (inOrderingWorkspace) {
+      const isParcelOrTakeaway = activeOrderTable === 'Parcel' || activeTab === 'parcel';
+
+      // Quick Diet Filters: Alt+A (All), Alt+V (Veg), Alt+N (Non-Veg), Alt+D (Cycle)
+      if (e.altKey && ['a', 'v', 'n', 'd'].includes(keyLower)) {
+        e.preventDefault();
+        if (keyLower === 'a') setActiveFoodTypeFilter('All');
+        else if (keyLower === 'v') setActiveFoodTypeFilter(prev => prev === 'Veg' ? 'All' : 'Veg');
+        else if (keyLower === 'n') setActiveFoodTypeFilter(prev => prev === 'Non-Veg' ? 'All' : 'Non-Veg');
+        else if (keyLower === 'd') {
+          const idx = FOOD_TYPE_OPTIONS.indexOf(activeFoodTypeFilter);
+          setActiveFoodTypeFilter(FOOD_TYPE_OPTIONS[(idx + 1) % FOOD_TYPE_OPTIONS.length]);
+        }
+        setSelectedProductIndex(0);
         return;
       }
 
-      // Global Tab Switching: Alt + key (B, O, P, C, G, E, R, H, S)
-      if (e.altKey) {
-        const key = e.key.toLowerCase();
-        if (key === 'b') {
-          e.preventDefault();
-          handleTabSwitchProtected('billing');
-        } else if (key === 'o' || key === 'c') {
-          e.preventDefault();
-          handleTabSwitchProtected('ongoing');
-        } else if (key === 'p') {
-          e.preventDefault();
-          handleTabSwitchProtected('parcel');
-        } else if (key === 'g') {
-          e.preventDefault();
-          handleTabSwitchProtected('grocery');
-        } else if (key === 'e') {
-          e.preventDefault();
-          handleTabSwitchProtected('expenses');
-        } else if (key === 'r') {
-          e.preventDefault();
-          handleTabSwitchProtected('revenue');
-        } else if (key === 'h') {
-          e.preventDefault();
-          handleTabSwitchProtected('history');
-        } else if (key === 's') {
-          e.preventDefault();
-          handleTabSwitchProtected('settings');
-        }
+      // Category Cycling: PageUp/PageDown (anywhere) or [ / ] (when not typing)
+      if (e.key === 'PageDown' || e.key === 'PageUp' || (!isInput && (e.key === '[' || e.key === ']'))) {
+        e.preventDefault();
+        const cats = ['All', 'Best Sellers', ...departmentsList];
+        const curCatIdx = Math.max(0, cats.indexOf(activeDepartmentFilter));
+        const step = (e.key === 'PageDown' || e.key === ']') ? 1 : -1;
+        setActiveDepartmentFilter(cats[(curCatIdx + step + cats.length) % cats.length]);
+        setSelectedProductIndex(0);
+        return;
       }
 
-      // Ongoing Tables Controls (when drawer is open)
-      if (selectedOngoingOrder) {
-        // Print Chef KOT: Ctrl + K
-        if (e.ctrlKey && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          printOngoingKOT();
-          return;
+      // Save Table (F3 / Ctrl+S), KOT (F4 / Ctrl+K), Reprint KOT (F5), Pre-Bill (F8), Bill Out (F9 / Ctrl+Enter), Instant Cash (F10)
+      if (e.key === 'F3' || (e.ctrlKey && keyLower === 's')) {
+        e.preventDefault();
+        if (posCart.length > 0 || selectedOngoingOrder) {
+          saveOrderToTableAction(false);
         }
-        // Save Changes: Ctrl + S
-        if (e.ctrlKey && e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          saveOngoingOrderChanges();
-          return;
+        return;
+      }
+      if (e.key === 'F4' || (e.ctrlKey && keyLower === 'k')) {
+        e.preventDefault();
+        if (orderEntryMode === 'takeaway') {
+          if (posCart.length > 0) triggerKOTPrint();
+        } else if (posCart.length > 0 || selectedOngoingOrder) {
+          saveOrderToTableAction(true);
         }
+        return;
+      }
+      if (e.key === 'F5') {
+        e.preventDefault();
+        if (posCart.length > 0) triggerKOTPrint();
+        return;
+      }
+      if (e.key === 'F8' || (e.ctrlKey && keyLower === 'p')) {
+        e.preventDefault();
+        if (orderEntryMode !== 'takeaway' && activeOrderTable !== 'Parcel' && (posCart.length > 0 || selectedOngoingOrder)) {
+          handlePreBillAction();
+        }
+        return;
+      }
+      if (e.key === 'F9' || (e.ctrlKey && e.key === 'Enter')) {
+        e.preventDefault();
+        if (orderEntryMode === 'takeaway') {
+          handleTakeawayCheckoutAction();
+        } else if (isParcelOrTakeaway) {
+          handleParcelCheckoutAction();
+        } else {
+          handleTableCheckoutAction();
+        }
+        return;
+      }
+      if (e.key === 'F10') {
+        e.preventDefault();
+        if (posCart.length === 0 && !selectedOngoingOrder) return;
+        autoCashSettleRef.current = true;
+        setPaymentMethod('Cash');
+        if (orderEntryMode === 'takeaway') {
+          handleTakeawayCheckoutAction();
+        } else if (isParcelOrTakeaway) {
+          handleParcelCheckoutAction();
+        } else {
+          handleTableCheckoutAction();
+        }
+        return;
       }
 
-      // Ongoing Tab Card Selection (when on ongoing tab and no inputs are focused)
-      if (activeTab === 'ongoing' && !isInput && !selectedOngoingOrder) {
-        if (e.key >= '1' && e.key <= '9') {
-          e.preventDefault();
-          const activeOrders = ongoingOrders.filter(o => o.status === 'accepted');
-          const index = parseInt(e.key) - 1;
-          if (index < activeOrders.length) {
-            const order = activeOrders[index];
-            setSelectedOngoingOrder(order);
-            setOngoingOrderItems(order.order_items || []);
-            setOriginalOrderItems(order.order_items || []);
-          }
-        }
-      }
-
-      if (activeTab === 'billing' && !isInput) {
-        // Change Table: Ctrl + T
-        if (e.ctrlKey && e.key.toLowerCase() === 't') {
-          e.preventDefault();
-          document.getElementById('pos-table-select')?.focus();
-        }
-        // Change Section: Ctrl + S
-        if (e.ctrlKey && e.key.toLowerCase() === 's') {
-          e.preventDefault();
-          document.getElementById('pos-section-select')?.focus();
-        }
-        // Toggle Payment Method: Ctrl + P
-        if (e.ctrlKey && e.key.toLowerCase() === 'p') {
-          e.preventDefault();
-          setPaymentMethod(prev => prev === 'Cash' ? 'Online' : 'Cash');
-        }
-        // Print KOT: Ctrl + K
-        if (e.ctrlKey && e.key.toLowerCase() === 'k') {
-          e.preventDefault();
-          if (posCart.length > 0) {
-            triggerKOTPrint();
-          }
-        }
-        // Clear Cart: Ctrl + Escape
-        if (e.ctrlKey && e.key === 'Escape') {
-          e.preventDefault();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (e.ctrlKey) {
           clearPOSCart();
+          return;
         }
-        // Increment quantity of last item: '+'
-        if (e.key === '+') {
+        attemptExitOrderingWorkspace();
+        return;
+      }
+
+      // Grid Navigation & Quick Cart Edits (when not inside input/select)
+      if (!isInput) {
+        const filtered = filterPosProducts(products, activeDepartmentFilter, activeFoodTypeFilter, posSearch);
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
+          e.preventDefault();
+          const dir = e.key.replace('Arrow', '').toLowerCase();
+          setSelectedProductIndex(prev => moveDomGridCursor('data-product-idx', filtered.length, prev, dir));
+          return;
+        }
+        if ((e.key === 'Enter' || e.key === ' ') && !document.activeElement?.closest('.product-fast-card, button, select')) {
+          if (filtered.length > 0) {
+            e.preventDefault();
+            handleDishCardSelect(filtered[selectedProductIndex] || filtered[0], 'pos');
+            return;
+          }
+        }
+        if (e.key === '+' || e.key === '=') {
           e.preventDefault();
           adjustLastItemQty(1);
+          return;
         }
-        // Decrement quantity of last item: '-'
         if (e.key === '-') {
           e.preventDefault();
           adjustLastItemQty(-1);
+          return;
         }
-        // Toggle variant of last item: '/'
-        if (e.key === '/') {
+        if (e.key === '/' || e.key === '\\') {
           e.preventDefault();
           toggleLastItemVariant();
+          return;
+        }
+        if ((e.key === 'Delete' || e.key === 'Backspace') && posCart.length > 0) {
+          e.preventDefault();
+          const lastIdx = posCart.length - 1;
+          adjustPOSQty(lastIdx, -posCart[lastIdx].quantity);
+          return;
+        }
+      }
+      return;
+    }
+
+    // Legacy inline ongoing drawer if active
+    if (selectedOngoingOrder) {
+      if (e.key === 'Escape') { e.preventDefault(); setSelectedOngoingOrder(null); return; }
+      if (e.ctrlKey && keyLower === 'k') { e.preventDefault(); printOngoingKOT(); return; }
+      if (e.ctrlKey && keyLower === 's') { e.preventDefault(); saveOngoingOrderChanges(); return; }
+      return;
+    }
+
+    // ---------------- BILLING DASHBOARD KEYBOARD CONTROL ----------------
+    if (activeTab === 'billing' && activeOrderTable === null) {
+      if (e.key === 'Escape') {
+        if (isAdminMoveMode) {
+          e.preventDefault();
+          setIsAdminMoveMode(false);
+          setAdminTapSourceTable(null);
+          return;
+        }
+        if (isBatchCancelMode) {
+          e.preventDefault();
+          setIsBatchCancelMode(false);
+          clearOrderSelection();
+          return;
         }
       }
 
-      // Review Modal Shortcuts
-      if (incomingOrderModal) {
-        if (e.key.toLowerCase() === 'y') {
+      if (e.key === 'F6') {
+        e.preventDefault();
+        openTakeawayOrdering();
+        return;
+      }
+      if (e.key === 'F7') {
+        e.preventDefault();
+        openTransferDishModal();
+        return;
+      }
+      if (e.key === 'F8') {
+        e.preventDefault();
+        setIsAdminMoveMode(prev => !prev);
+        setAdminTapSourceTable(null);
+        setAdminDragOverTarget(null);
+        return;
+      }
+
+      if (!isInput && dashboardCards.length > 0) {
+        const clampedIdx = Math.max(0, Math.min(dashboardCards.length - 1, focusedDashboardIdx));
+        const focusedCard = dashboardCards[clampedIdx];
+
+        if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
           e.preventDefault();
-          approveWaiterOrder(incomingOrderModal, 'accepted');
+          const dir = e.key.replace('Arrow', '').toLowerCase();
+          setFocusedDashboardIdx(prev => moveDomGridCursor('data-dash-idx', dashboardCards.length, prev, dir));
+          return;
         }
-        if (e.key.toLowerCase() === 'n') {
+
+        if ((e.key === 'Enter' || e.key === ' ') && !document.activeElement?.closest('button, select, input')) {
           e.preventDefault();
-          approveWaiterOrder(incomingOrderModal, 'rejected');
+          if (focusedCard?.kind === 'table') {
+            openDashboardTableCard(focusedCard.table, focusedCard.section, focusedCard.activeOrder);
+          } else if (focusedCard?.kind === 'new_parcel') {
+            openNewParcelCard();
+          } else if (focusedCard?.kind === 'parcel') {
+            openExistingParcelCard(focusedCard.activeOrder);
+          }
+          return;
+        }
+
+        if ((keyLower === 'k' || e.key === 'F5') && focusedCard?.activeOrder) {
+          e.preventDefault();
+          printKOTForOrder(focusedCard.activeOrder);
+          return;
+        }
+        if ((keyLower === 'c' || e.key === 'F9') && focusedCard?.activeOrder) {
+          e.preventDefault();
+          openPreBilledSettle(focusedCard.activeOrder);
+          return;
+        }
+        if (keyLower === 'v' && focusedCard?.activeOrder) {
+          e.preventDefault();
+          setEyePreviewOrder(focusedCard.activeOrder);
+          return;
+        }
+        if (e.key === 'Delete' && focusedCard?.activeOrder) {
+          e.preventDefault();
+          setCancelConfirmOrder(focusedCard.activeOrder);
+          return;
+        }
+
+        const isDigit = /^[0-9]$/.test(e.key);
+        const isBufferLetter = tableJumpBufferRef.current.length > 0 && /^[a-zA-Z]$/.test(e.key) && !['k', 'c', 'v'].includes(keyLower);
+        if (isDigit || isBufferLetter) {
+          tableJumpBufferRef.current += e.key.toLowerCase();
+          if (tableJumpTimerRef.current) clearTimeout(tableJumpTimerRef.current);
+          tableJumpTimerRef.current = setTimeout(() => {
+            tableJumpBufferRef.current = '';
+          }, 900);
+          const q = tableJumpBufferRef.current;
+          const matchIdx = dashboardCards.findIndex(c => c.kind === 'table' && String(c.table).toLowerCase() === q);
+          const prefixIdx = matchIdx !== -1 ? matchIdx : dashboardCards.findIndex(c => c.kind === 'table' && String(c.table).toLowerCase().startsWith(q));
+          if (prefixIdx !== -1) {
+            e.preventDefault();
+            setFocusedDashboardIdx(prefixIdx);
+          }
+          return;
         }
       }
-    };
-    window.addEventListener('keydown', handleAdminKeys);
-    return () => window.removeEventListener('keydown', handleAdminKeys);
-  }, [activeTab, posCart, selectedTable, selectedSection, paymentMethod, incomingOrderModal, selectedWaiterId, selectedOngoingOrder, ongoingOrders, directCheckoutOrder, submitDirectCheckout, handleTableCheckoutAction, handleParcelCheckoutAction, activeOrderTable, showShortcutHelp, cancelConfirmOrder, executeCancelOrder, bulkCancelConfirmList, executeBulkCancelOrders]);
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e) => adminKeysHandlerRef.current?.(e);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return (
     <div className="app-container">
@@ -6106,22 +6747,27 @@ export default function AdminPanel({ onLogout }) {
                 style={{ fontSize: '0.85rem', padding: '7px 10px' }}
               />
             </div>
-            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
               <button
+                type="button"
                 className="btn btn-secondary"
-                onClick={() => { setCancelConfirmOrder(null); setCancelReason(''); }}
-                autoFocus
-                style={{ minWidth: '100px' }}
+                onClick={() => executeCancelOrder(cancelConfirmOrder, cancelReason, false)}
+                style={{ flex: 1, minWidth: '130px' }}
               >
-                No, Keep
+                Just Cancel (J)
               </button>
               <button
-                className="btn"
-                onClick={() => executeCancelOrder(cancelConfirmOrder, cancelReason)}
-                style={{ minWidth: '100px', background: 'var(--danger)', color: '#fff', border: 'none' }}
+                type="button"
+                className="btn btn-danger"
+                onClick={() => executeCancelOrder(cancelConfirmOrder, cancelReason, true)}
+                autoFocus
+                style={{ flex: 1, minWidth: '165px', fontWeight: 700 }}
               >
-                Yes, Cancel
+                <Printer size={14} /> Print Cancelled KOT (K)
               </button>
+            </div>
+            <div style={{ marginTop: '10px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+              Press <kbd className="key-badge">Esc</kbd> or ✕ to keep this order active
             </div>
           </div>
         </div>
@@ -6129,8 +6775,15 @@ export default function AdminPanel({ onLogout }) {
 
       {/* ====== MULTI-ORDER BULK CANCEL CONFIRM MODAL ====== */}
       {bulkCancelConfirmList && bulkCancelConfirmList.length > 0 && (
-        <div className="modal-backdrop" style={{ zIndex: 2000 }}>
-          <div className="modal-content" style={{ maxWidth: '450px', padding: '26px', textAlign: 'center' }}>
+        <div className="modal-backdrop" style={{ zIndex: 2000 }} onClick={() => { setBulkCancelConfirmList(null); setCancelReason(''); }}>
+          <div className="modal-content" style={{ maxWidth: '470px', padding: '26px', textAlign: 'center', position: 'relative' }} onClick={e => e.stopPropagation()}>
+            <button
+              type="button"
+              className="modal-close"
+              onClick={() => { setBulkCancelConfirmList(null); setCancelReason(''); }}
+              style={{ position: 'absolute', top: '14px', right: '14px' }}
+              aria-label="Keep orders"
+            >✕</button>
             <div style={{ width: '44px', height: '44px', borderRadius: '12px', background: 'var(--danger-light)', color: 'var(--danger)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', marginBottom: '12px' }}>
               <AlertTriangle size={22} />
             </div>
@@ -6172,22 +6825,96 @@ export default function AdminPanel({ onLogout }) {
                 style={{ fontSize: '0.85rem', padding: '7px 10px' }}
               />
             </div>
-            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
               <button
+                type="button"
                 className="btn btn-secondary"
-                onClick={() => { setBulkCancelConfirmList(null); setCancelReason(''); }}
-                autoFocus
-                style={{ minWidth: '100px' }}
+                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList, cancelReason, false)}
+                style={{ flex: 1, minWidth: '130px' }}
               >
-                No, Keep
+                Just Cancel (J)
               </button>
               <button
-                className="btn"
-                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList, cancelReason)}
-                style={{ minWidth: '130px', background: 'var(--danger)', color: '#fff', border: 'none', fontWeight: '700' }}
+                type="button"
+                className="btn btn-danger"
+                onClick={() => executeBulkCancelOrders(bulkCancelConfirmList, cancelReason, true)}
+                autoFocus
+                style={{ flex: 1, minWidth: '175px', fontWeight: 700 }}
               >
-                Yes, Cancel ({bulkCancelConfirmList.length})
+                <Printer size={14} /> Print Cancelled KOT (K)
               </button>
+            </div>
+            <div style={{ marginTop: '10px', fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+              Press <kbd className="key-badge">Esc</kbd> or ✕ to keep these orders
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ====== TAKEN-BACK DISH CANCELLATION KOT CHOICE MODAL ====== */}
+      {cancelledKotChoiceModal && (
+        <div className="modal-backdrop" style={{ zIndex: 2050 }} onClick={() => setCancelledKotChoiceModal(null)}>
+          <div className="modal-content" style={{ maxWidth: '470px', padding: '24px', position: 'relative' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ width: '36px', height: '36px', borderRadius: '10px', background: '#fef2f2', color: '#dc2626', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Printer size={18} />
+                </span>
+                <div>
+                  <h3 className="modal-title" style={{ margin: 0, fontSize: '1.04rem', color: '#b91c1c' }}>
+                    {cancelledKotChoiceModal.isEmptyCart ? 'All Dishes Taken Back — Cancel Table?' : 'Dishes Taken Back / Reduced'}
+                  </h3>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                    {cancelledKotChoiceModal.table === 'Parcel'
+                      ? `Parcel #${cancelledKotChoiceModal.token}`
+                      : `Table ${cancelledKotChoiceModal.table}${cancelledKotChoiceModal.section ? ` (${cancelledKotChoiceModal.section})` : ''} · Token #${cancelledKotChoiceModal.token}`}
+                  </div>
+                </div>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setCancelledKotChoiceModal(null)} aria-label="Keep editing">✕</button>
+            </div>
+
+            {cancelledKotChoiceModal.removedItems && cancelledKotChoiceModal.removedItems.length > 0 && (
+              <div style={{ maxHeight: '160px', overflowY: 'auto', background: '#fff8f8', border: '1px solid #fecaca', borderRadius: '8px', padding: '10px 12px', marginBottom: '12px' }}>
+                <div style={{ fontSize: '0.72rem', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', color: '#b91c1c', marginBottom: '6px' }}>
+                  Taken Back Items (Kitchen Cut KOT)
+                </div>
+                {cancelledKotChoiceModal.removedItems.map((it, idx) => (
+                  <div key={idx} className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.86rem', padding: '3px 0', borderBottom: '1px dashed #fee2e2' }}>
+                    <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>
+                      {it.product_name}{it.variant ? ` (${it.variant})` : ''}
+                    </span>
+                    <span style={{ fontWeight: 700, color: '#dc2626' }}>-{it.quantity}×</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <p style={{ margin: '0 0 16px 0', fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.45 }}>
+              Do you want to print a <strong>Cancelled KOT</strong> slip for the kitchen, or update the order without printing?
+            </p>
+
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => resolveCancelledKotChoice(false)}
+                style={{ flex: 1, minWidth: '130px' }}
+              >
+                Just Cancel (J)
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                autoFocus
+                onClick={() => resolveCancelledKotChoice(true)}
+                style={{ flex: 1, minWidth: '175px', fontWeight: 700 }}
+              >
+                <Printer size={14} /> Print Cancelled KOT (K)
+              </button>
+            </div>
+            <div style={{ marginTop: '10px', fontSize: '0.73rem', color: 'var(--text-muted)', textAlign: 'center' }}>
+              Press <kbd className="key-badge">Esc</kbd> or ✕ to continue editing items
             </div>
           </div>
         </div>
@@ -6683,10 +7410,13 @@ export default function AdminPanel({ onLogout }) {
 
                         const isTapSource = adminTapSourceTable?.table === tName && adminTapSourceTable?.section === secName;
                         const isDragTarget = adminDragOverTarget?.table === tName && adminDragOverTarget?.section === secName;
+                        const dashIdx = dashboardCards.findIndex(c => c.kind === 'table' && c.table === tName && c.section === secName);
+                        const isDashFocused = dashIdx !== -1 && focusedDashboardIdx === dashIdx;
 
                         return (
                           <div
                             key={tName}
+                            data-dash-idx={dashIdx >= 0 ? dashIdx : undefined}
                             draggable={isAdminMoveMode && isYellow}
                             onDragStart={(e) => {
                               if (!isAdminMoveMode || !isYellow) return;
@@ -6716,66 +7446,10 @@ export default function AdminPanel({ onLogout }) {
                               }
                             }}
                             onClick={() => {
-                              if (isAdminMoveMode) {
-                                if (!adminTapSourceTable) {
-                                  if (isYellow) {
-                                    setAdminTapSourceTable({ table: tName, section: secName });
-                                  } else {
-                                    triggerNetworkAlert('error', `Table ${tName} (${secName}) is free. Select an occupied (yellow) table first to move.`);
-                                  }
-                                } else if (adminTapSourceTable.table === tName && adminTapSourceTable.section === secName) {
-                                  setAdminTapSourceTable(null);
-                                } else {
-                                  initiateAdminTableMove(adminTapSourceTable.table, adminTapSourceTable.section, tName, secName);
-                                }
-                                return;
-                              }
-
-                              if (activeOrder && Boolean(activeOrder.is_prebilled)) {
-                                setPreBilledTablePrompt({ order: activeOrder, table: tName, section: secName });
-                                return;
-                              }
-
-                              setOrderEntryMode('dinein');
-                              setSelectedOngoingOrder(activeOrder || null);
-                              setOriginalOrderItems(activeOrder?.order_items || []);
-                              if (activeOrder) {
-                                const mapped = activeOrder.order_items.map(item => {
-                                  const prod = products.find(p => p.id === item.product_id) || {
-                                    id: item.product_id,
-                                    name: item.product_name,
-                                    rate_full: item.rate,
-                                    rate_half: null,
-                                    print_kot: true
-                                  };
-                                  return {
-                                    product: prod,
-                                    variant: item.variant,
-                                    quantity: item.quantity,
-                                    rate: item.rate,
-                                    subtotal: item.subtotal
-                                  };
-                                });
-                                setPosCart(mapped);
-                                const suffix = activeOrder.table_number.substring(tName.length);
-                                setTableSuffix(suffix);
-                                setSelectedWaiterId(activeOrder.waiter_id || '');
-                                setCustomerName(activeOrder.customer_name || '');
-                                setCustomerPhone(activeOrder.customer_phone || '');
-                              } else {
-                                setPosCart([]);
-                                setTableSuffix('');
-                                setSelectedWaiterId('');
-                                setCustomerName('');
-                                setCustomerPhone('');
-                              }
-                              setSelectedTable(tName);
-                              setSelectedSection(secName);
-                              setActiveOrderTable(tName);
-                              setActiveOrderSection(secName);
-                              setPosSearch('');
+                              if (dashIdx >= 0) setFocusedDashboardIdx(dashIdx);
+                              openDashboardTableCard(tName, secName, activeOrder);
                             }}
-                            className={`dashboard-table-card ${activeOrder?.is_prebilled ? 'prebilled-card' : ''}`}
+                            className={`dashboard-table-card ${activeOrder?.is_prebilled ? 'prebilled-card' : ''} ${isDashFocused ? 'keyboard-selected-table' : ''}`}
                             style={{
                               background: isTapSource
                                 ? 'var(--warning-light)'
@@ -6951,80 +7625,55 @@ export default function AdminPanel({ onLogout }) {
               </h3>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
                 {/* + Box to add new parcel */}
-                <div
-                  onClick={() => {
-                    setOrderEntryMode('parcel');
-                    setPosCart([]);
-                    setTableSuffix('');
-                    setCustomerName('');
-                    setCustomerPhone('');
-                    setSelectedTable('Parcel');
-                    setSelectedSection('Parcel');
-                    setActiveOrderTable('Parcel');
-                    setActiveOrderSection('Parcel');
-                    setActiveParcelId('new');
-                    setSelectedOngoingOrder(null);
-                    setOriginalOrderItems([]);
-                    setPosSearch('');
-                  }}
-                  className="dashboard-table-card"
-                  style={{
-                    background: 'var(--bg-panel)',
-                    border: '2px dashed var(--primary)',
-                    borderRadius: 'var(--radius-md)',
-                    padding: '16px',
-                    textAlign: 'center',
-                    cursor: 'pointer',
-                    position: 'relative',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'center',
-                    alignItems: 'center',
-                    height: '125px',
-                    transition: 'all 0.2s ease',
-                    gap: '8px'
-                  }}
-                >
-                  <Plus size={32} style={{ color: 'var(--primary)' }} />
-                  <div style={{ fontWeight: '700', fontSize: '0.95rem', color: 'var(--primary)' }}>
-                    New Parcel
-                  </div>
-                </div>
+                {(() => {
+                  const newParcelDashIdx = dashboardCards.findIndex(c => c.kind === 'new_parcel');
+                  const isNewParcelFocused = newParcelDashIdx !== -1 && focusedDashboardIdx === newParcelDashIdx;
+                  return (
+                    <div
+                      data-dash-idx={newParcelDashIdx >= 0 ? newParcelDashIdx : undefined}
+                      onClick={() => {
+                        if (newParcelDashIdx >= 0) setFocusedDashboardIdx(newParcelDashIdx);
+                        openNewParcelCard();
+                      }}
+                      className={`dashboard-table-card ${isNewParcelFocused ? 'keyboard-selected-table' : ''}`}
+                      style={{
+                        background: 'var(--bg-panel)',
+                        border: '2px dashed var(--primary)',
+                        borderRadius: 'var(--radius-md)',
+                        padding: '16px',
+                        textAlign: 'center',
+                        cursor: 'pointer',
+                        position: 'relative',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        height: '125px',
+                        transition: 'all 0.2s ease',
+                        gap: '8px'
+                      }}
+                    >
+                      <Plus size={32} style={{ color: 'var(--primary)' }} />
+                      <div style={{ fontWeight: '700', fontSize: '0.95rem', color: 'var(--primary)' }}>
+                        New Parcel
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Existing active parcels */}
                 {ongoingOrders.filter(o => o.status === 'accepted' && o.table_number === 'Parcel').map(order => {
+                  const parcelDashIdx = dashboardCards.findIndex(c => c.kind === 'parcel' && c.activeOrder?.id === order.id);
+                  const isParcelFocused = parcelDashIdx !== -1 && focusedDashboardIdx === parcelDashIdx;
                   return (
                     <div
                       key={order.id}
+                      data-dash-idx={parcelDashIdx >= 0 ? parcelDashIdx : undefined}
                       onClick={() => {
-                        setSelectedOngoingOrder(order);
-                        setOriginalOrderItems(order.order_items || []);
-                        const mapped = (order.order_items || []).map(item => {
-                          const prod = products.find(p => p.id === item.product_id) || {
-                            id: item.product_id,
-                            name: item.product_name,
-                            rate_full: item.rate,
-                            rate_half: null,
-                            print_kot: true
-                          };
-                          return {
-                            product: prod,
-                            variant: item.variant,
-                            quantity: item.quantity,
-                            rate: item.rate,
-                            subtotal: item.subtotal
-                          };
-                        });
-                        setPosCart(mapped);
-                        setTableSuffix('');
-                        setSelectedTable('Parcel');
-                        setSelectedSection('Parcel');
-                        setActiveOrderTable('Parcel');
-                        setActiveOrderSection('Parcel');
-                        setActiveParcelId(order.id);
-                        setPosSearch('');
+                        if (parcelDashIdx >= 0) setFocusedDashboardIdx(parcelDashIdx);
+                        openExistingParcelCard(order);
                       }}
-                      className="dashboard-table-card"
+                      className={`dashboard-table-card ${isParcelFocused ? 'keyboard-selected-table' : ''}`}
                       style={{
                         background: '#f0fdfa',
                         border: selectedOrderIds.includes(order.id) ? '1.5px dashed var(--danger)' : '1.5px dashed var(--accent)',
@@ -7166,12 +7815,7 @@ export default function AdminPanel({ onLogout }) {
                 <button
                   type="button"
                   className="btn btn-dark btn-sm"
-                  onClick={() => {
-                    clearPOSCart();
-                    setActiveOrderTable(null);
-                    setSelectedOngoingOrder(null);
-                    setPosSearch('');
-                  }}
+                  onClick={attemptExitOrderingWorkspace}
                 >
                   <ArrowLeft size={14} /> Back to Tables
                 </button>
@@ -7186,12 +7830,7 @@ export default function AdminPanel({ onLogout }) {
               <button
                 type="button"
                 className="modal-close"
-                onClick={() => {
-                  clearPOSCart();
-                  setActiveOrderTable(null);
-                  setSelectedOngoingOrder(null);
-                  setPosSearch('');
-                }}
+                onClick={attemptExitOrderingWorkspace}
               >✕</button>
             </div>
             <div className="pos-fullpage-body">
@@ -7236,6 +7875,7 @@ export default function AdminPanel({ onLogout }) {
                             key={p.id}
                             product={p}
                             sectionName={activePricingSection}
+                            cardIndex={pIdx}
                             isSelected={pIdx === selectedProductIndex}
                             isClicked={clickedFeedback?.id === p.id}
                             inCartQty={inCartQtyMap.get(p.id) || 0}
@@ -7402,10 +8042,10 @@ export default function AdminPanel({ onLogout }) {
                           </div>
                         ) : (
                         <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                          <button className="btn btn-secondary btn-sm" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
+                          <button className="btn btn-secondary btn-sm" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
                             Add Table
                           </button>
-                          <button className="btn btn-kot btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0}>
+                          <button className="btn btn-kot btn-sm" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
                             Add &amp; Print KOT
                           </button>
 
@@ -7981,11 +8621,7 @@ export default function AdminPanel({ onLogout }) {
                 <button
                   type="button"
                   className="btn btn-dark btn-sm"
-                  onClick={() => {
-                    clearPOSCart();
-                    setActiveParcelId(null);
-                    setSelectedOngoingOrder(null);
-                  }}
+                  onClick={attemptExitOrderingWorkspace}
                 >
                   <ArrowLeft size={14} /> Back to Parcels
                 </button>
@@ -7996,11 +8632,7 @@ export default function AdminPanel({ onLogout }) {
               <button
                 type="button"
                 className="modal-close"
-                onClick={() => {
-                  clearPOSCart();
-                  setActiveParcelId(null);
-                  setSelectedOngoingOrder(null);
-                }}
+                onClick={attemptExitOrderingWorkspace}
               >✕</button>
             </div>
             <div className="pos-fullpage-body">
@@ -8045,6 +8677,7 @@ export default function AdminPanel({ onLogout }) {
                       key={p.id}
                       product={p}
                       sectionName="Parcel"
+                      cardIndex={pIdx}
                       isSelected={pIdx === selectedProductIndex}
                       isClicked={clickedFeedback?.id === p.id}
                       inCartQty={inCartQtyMap.get(p.id) || 0}
@@ -8118,10 +8751,10 @@ export default function AdminPanel({ onLogout }) {
                   </div>
 
                   <div className="cart-action-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
-                    <button className="btn btn-secondary" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0}>
+                    <button className="btn btn-secondary" onClick={() => saveOrderToTableAction(false)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
                       Add Parcel
                     </button>
-                    <button className="btn btn-kot" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0}>
+                    <button className="btn btn-kot" onClick={() => saveOrderToTableAction(true)} disabled={posCart.length === 0 && !selectedOngoingOrder}>
                       Add &amp; Print KOT
                     </button>
                     {selectedOngoingOrder && (
@@ -8136,11 +8769,7 @@ export default function AdminPanel({ onLogout }) {
                     <button className="btn btn-primary" onClick={handleParcelCheckoutAction} disabled={posCart.length === 0} style={{ gridColumn: selectedOngoingOrder ? '' : 'span 2' }}>
                       Bill (Checkout)
                     </button>
-                    <button className="btn btn-dark btn-sm" onClick={() => {
-                      clearPOSCart();
-                      setActiveParcelId(null);
-                      setSelectedOngoingOrder(null);
-                    }} style={{ gridColumn: 'span 2' }}>
+                    <button className="btn btn-dark btn-sm" onClick={attemptExitOrderingWorkspace} style={{ gridColumn: 'span 2' }}>
                       <ArrowLeft size={14} /> Back to Parcels
                     </button>
                   </div>
@@ -8733,14 +9362,16 @@ export default function AdminPanel({ onLogout }) {
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={handleLoadDemo50Dishes}
-                      title="Load or restore 50 sample Indian restaurant dishes (#101-#150)"
-                    >
-                      <Star size={14} /> Load 50 Demo
-                    </button>
+                    {selectedMenuDishIds.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => setBulkDishDeleteModal(products.filter(p => selectedMenuDishIds.includes(p.id)))}
+                        title={`Delete ${selectedMenuDishIds.length} selected dish(es)`}
+                      >
+                        <Trash2 size={14} /> Delete Selected ({selectedMenuDishIds.length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="btn btn-secondary btn-sm"
@@ -8895,121 +9526,160 @@ export default function AdminPanel({ onLogout }) {
 
                   {/* Dishes Pane */}
                   <div className="menu-dishes-pane">
-                    <div className="menu-dishes-filterbar">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 220px' }}>
-                        <div className="search-input-wrapper" style={{ flex: 1, minWidth: '180px' }}>
-                          <Search className="search-input-icon" size={14} />
-                          <input
-                            type="text"
-                            className="input-field search-input"
-                            placeholder={`Search in ${menuMgrCategory}...`}
-                            value={menuMgrSearch}
-                            onChange={e => setMenuMgrSearch(e.target.value)}
-                            style={{ paddingTop: '6px', paddingBottom: '6px', fontSize: '0.84rem' }}
-                          />
-                        </div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                        <DietFilterBar value={menuMgrFoodFilter} onChange={setMenuMgrFoodFilter} />
-                      </div>
-                    </div>
-
-                    <div className="menu-dishes-list">
-                      {(() => {
-                        const visibleDishes = filterPosProducts(products, menuMgrCategory, menuMgrFoodFilter, menuMgrSearch);
-                        if (visibleDishes.length === 0) {
-                          return (
-                            <div style={{ textAlign: 'center', padding: '48px 20px', color: 'var(--text-muted)' }}>
-                              <div style={{ fontWeight: 600, fontSize: '0.95rem', color: 'var(--text-main)' }}>
-                                No dishes in {menuMgrCategory}
-                              </div>
-                              <div style={{ fontSize: '0.8rem', marginTop: '4px', marginBottom: '14px' }}>
-                                Add a dish directly to this category or clear filters.
-                              </div>
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm"
-                                onClick={() => openAddDishModal(menuMgrCategory)}
+                    {(() => {
+                      const visibleDishes = filterPosProducts(products, menuMgrCategory, menuMgrFoodFilter, menuMgrSearch);
+                      const allVisibleSelected = visibleDishes.length > 0 && visibleDishes.every(d => selectedMenuDishIds.includes(d.id));
+                      return (
+                        <>
+                          <div className="menu-dishes-filterbar">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 220px' }}>
+                              <label
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', fontWeight: 600, color: 'var(--text-main)', cursor: 'pointer', padding: '5px 8px', borderRadius: '6px', border: '1px solid var(--border)', background: '#fff', flexShrink: 0 }}
+                                title="Select or deselect all currently visible dishes for bulk deletion"
                               >
-                                <Plus size={14} /> Add Dish to {menuMgrCategory === 'All' ? 'General' : menuMgrCategory}
-                              </button>
-                            </div>
-                          );
-                        }
-                        return visibleDishes.map(p => (
-                          <div key={p.id} className="menu-dish-row">
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-                              <FoodTypeMark type={p.food_type} />
-                              <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', border: '1px solid #e2e8f0', padding: '2px 7px', borderRadius: '5px', flexShrink: 0 }}>
-                                #{p.serial_number}
-                              </span>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                                  <span>{p.name}</span>
-                                  <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#475569', background: '#f1f5f9', padding: '1px 7px', borderRadius: '999px' }}>
-                                    {p.department || 'General'}
-                                  </span>
-                                  {p.print_kot === false && (
-                                    <span style={{ fontSize: '0.68rem', fontWeight: 600, color: '#b45309', background: '#fef3c7', padding: '1px 6px', borderRadius: '999px' }}>
-                                      No KOT
-                                    </span>
-                                  )}
-                                </div>
+                                <input
+                                  type="checkbox"
+                                  checked={allVisibleSelected}
+                                  onChange={() => toggleSelectAllVisibleDishes(visibleDishes)}
+                                  style={{ width: '15px', height: '15px', accentColor: 'var(--primary)', cursor: 'pointer' }}
+                                />
+                                <span>Select ({visibleDishes.length})</span>
+                              </label>
+                              <div className="search-input-wrapper" style={{ flex: 1, minWidth: '180px' }}>
+                                <Search className="search-input-icon" size={14} />
+                                <input
+                                  type="text"
+                                  className="input-field search-input"
+                                  placeholder={`Search in ${menuMgrCategory}...`}
+                                  value={menuMgrSearch}
+                                  onChange={e => setMenuMgrSearch(e.target.value)}
+                                  style={{ paddingTop: '6px', paddingBottom: '6px', fontSize: '0.84rem' }}
+                                />
                               </div>
                             </div>
-
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
-                              <div className="tabular-nums" style={{ textAlign: 'right', minWidth: '105px' }}>
-                                <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-main)' }}>₹{p.rate_full}</div>
-                                {p.rate_half ? (
-                                  <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Half ₹{p.rate_half}</div>
-                                ) : null}
-                                {(p.custom1_label && p.custom1_rate) || (p.custom2_label && p.custom2_rate) ? (
-                                  <div style={{ fontSize: '0.68rem', color: '#475569' }}>
-                                    {[
-                                      p.custom1_label && p.custom1_rate ? `${p.custom1_label} ₹${p.custom1_rate}` : null,
-                                      p.custom2_label && p.custom2_rate ? `${p.custom2_label} ₹${p.custom2_rate}` : null,
-                                    ].filter(Boolean).join(' · ')}
-                                  </div>
-                                ) : null}
-                              </div>
-
-                              <button
-                                type="button"
-                                onClick={() => toggleProductBestSeller(p)}
-                                title={p.is_best_selling ? 'Remove from Best Sellers' : 'Pin to Best Sellers'}
-                                style={{
-                                  border: '1px solid var(--border)',
-                                  background: p.is_best_selling ? '#fff1f2' : '#ffffff',
-                                  borderRadius: '6px',
-                                  padding: '5px 7px',
-                                  cursor: 'pointer',
-                                  display: 'inline-flex',
-                                  alignItems: 'center'
-                                }}
-                              >
-                                <Star size={14} style={{ color: p.is_best_selling ? 'var(--primary)' : '#94a3b8', fill: p.is_best_selling ? 'var(--primary)' : 'none' }} />
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-xs"
-                                onClick={() => openEditDishModal(p)}
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-xs"
-                                onClick={() => setDishDeleteModal(p)}
-                                title={`Delete ${p.name}`}
-                              >
-                                <Trash2 size={12} />
-                              </button>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              {selectedMenuDishIds.length > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-xs"
+                                  onClick={() => setSelectedMenuDishIds([])}
+                                >
+                                  Clear ({selectedMenuDishIds.length})
+                                </button>
+                              )}
+                              <DietFilterBar value={menuMgrFoodFilter} onChange={setMenuMgrFoodFilter} />
                             </div>
                           </div>
-                        ));
-                      })()}
-                    </div>
+
+                          <div className="menu-dishes-list">
+                            {visibleDishes.length === 0 ? (
+                              <div style={{ textAlign: 'center', padding: '48px 20px', color: 'var(--text-muted)' }}>
+                                <div style={{ fontWeight: 600, fontSize: '0.95rem', color: 'var(--text-main)' }}>
+                                  No dishes in {menuMgrCategory}
+                                </div>
+                                <div style={{ fontSize: '0.8rem', marginTop: '4px', marginBottom: '14px' }}>
+                                  Add a dish directly to this category or clear filters.
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  onClick={() => openAddDishModal(menuMgrCategory)}
+                                >
+                                  <Plus size={14} /> Add Dish to {menuMgrCategory === 'All' ? 'General' : menuMgrCategory}
+                                </button>
+                              </div>
+                            ) : (
+                              visibleDishes.map(p => {
+                                const isDishChecked = selectedMenuDishIds.includes(p.id);
+                                return (
+                                  <div
+                                    key={p.id}
+                                    className="menu-dish-row"
+                                    style={isDishChecked ? { background: '#f0fdfa', borderColor: 'var(--primary)' } : undefined}
+                                  >
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={isDishChecked}
+                                        onChange={() => toggleSelectMenuDish(p.id)}
+                                        aria-label={`Select ${p.name}`}
+                                        style={{ width: '15px', height: '15px', accentColor: 'var(--primary)', cursor: 'pointer', flexShrink: 0 }}
+                                      />
+                                      <FoodTypeMark type={p.food_type} />
+                                      <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', border: '1px solid #e2e8f0', padding: '2px 7px', borderRadius: '5px', flexShrink: 0 }}>
+                                        {p.serial_number}
+                                      </span>
+                                      <div style={{ minWidth: 0 }}>
+                                        <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                                          <span>{p.name}</span>
+                                          <span style={{ fontSize: '0.7rem', fontWeight: 600, color: '#475569', background: '#f1f5f9', padding: '1px 7px', borderRadius: '999px' }}>
+                                            {p.department || 'General'}
+                                          </span>
+                                          {p.print_kot === false && (
+                                            <span style={{ fontSize: '0.68rem', fontWeight: 600, color: '#b45309', background: '#fef3c7', padding: '1px 6px', borderRadius: '999px' }}>
+                                              No KOT
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    </div>
+
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexShrink: 0 }}>
+                                      <div className="tabular-nums" style={{ textAlign: 'right', minWidth: '105px' }}>
+                                        <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-main)' }}>₹{p.rate_full}</div>
+                                        {p.rate_half ? (
+                                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Half ₹{p.rate_half}</div>
+                                        ) : null}
+                                        {(p.custom1_label && p.custom1_rate) || (p.custom2_label && p.custom2_rate) ? (
+                                          <div style={{ fontSize: '0.68rem', color: '#475569' }}>
+                                            {[
+                                              p.custom1_label && p.custom1_rate ? `${p.custom1_label} ₹${p.custom1_rate}` : null,
+                                              p.custom2_label && p.custom2_rate ? `${p.custom2_label} ₹${p.custom2_rate}` : null,
+                                            ].filter(Boolean).join(' · ')}
+                                          </div>
+                                        ) : null}
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleProductBestSeller(p)}
+                                        title={p.is_best_selling ? 'Remove from Best Sellers' : 'Pin to Best Sellers'}
+                                        style={{
+                                          border: '1px solid var(--border)',
+                                          background: p.is_best_selling ? '#f0fdfa' : '#ffffff',
+                                          borderRadius: '6px',
+                                          padding: '5px 7px',
+                                          cursor: 'pointer',
+                                          display: 'inline-flex',
+                                          alignItems: 'center'
+                                        }}
+                                      >
+                                        <Star size={14} style={{ color: p.is_best_selling ? 'var(--primary)' : '#94a3b8', fill: p.is_best_selling ? 'var(--primary)' : 'none' }} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-secondary btn-xs"
+                                        onClick={() => openEditDishModal(p)}
+                                      >
+                                        Edit
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn btn-danger btn-xs"
+                                        onClick={() => setDishDeleteModal(p)}
+                                        title={`Delete ${p.name}`}
+                                      >
+                                        <Trash2 size={12} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })
+                            )}
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
@@ -10807,155 +11477,92 @@ export default function AdminPanel({ onLogout }) {
       )}
 
       {showShortcutHelp && (
-        <div className="modal-backdrop" style={{ zIndex: 1080 }}>
-          <div className="modal-content" style={{ maxWidth: '750px', width: '90%' }}>
+        <div className="modal-backdrop" style={{ zIndex: 1080 }} onClick={() => setShowShortcutHelp(false)}>
+          <div className="modal-content" style={{ maxWidth: '860px', width: '92%' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header">
               <h3 className="modal-title" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Layers size={20} /> Keyboard Shortcuts Reference
+                <Layers size={20} /> Petpooja-Style Keyboard Navigation Reference
               </h3>
               <button className="modal-close" onClick={() => setShowShortcutHelp(false)}>✕</button>
             </div>
-            <div className="modal-body" style={{ padding: '20px', maxHeight: '500px', overflowY: 'auto' }}>
-              <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)', marginBottom: '16px' }}>
-                Type <kbd className="key-badge">Shift</kbd> + <kbd className="key-badge">?</kbd> to open/close this helper modal at any time (when not inside typing fields).
+            <div className="modal-body" style={{ padding: '18px 22px', maxHeight: '72vh', overflowY: 'auto' }}>
+              <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', marginTop: 0, marginBottom: '14px' }}>
+                Operate the entire POS without touching the mouse. Press <kbd className="key-badge">F1</kbd> or <kbd className="key-badge">Shift</kbd> + <kbd className="key-badge">?</kbd> anytime to open/close this guide.
               </p>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
-                {/* Navigation Column */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(340px, 1fr))', gap: '18px' }}>
                 <div>
-                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Tabs Navigation</h4>
-                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '8px', fontSize: '0.92rem' }}>1. Global &amp; Sidebar Tabs</h4>
+                  <table style={{ width: '100%', fontSize: '0.81rem', borderSpacing: '0 6px' }}>
                     <tbody>
-                      <tr>
-                        <td>Billing / POS:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">B</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Ongoing Tables:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">O</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Takeaways / Parcels:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">P</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Grocery Inventory:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">G</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Expenses:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">E</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Sales Revenue:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">R</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Order History:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">H</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>System Settings:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt</kbd> + <kbd className="key-badge">S</kbd></td>
-                      </tr>
+                      <tr><td>Keyboard Reference Guide</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F1</kbd> / <kbd className="key-badge">Shift+?</kbd></td></tr>
+                      <tr><td>Switch Primary Tabs (1–9)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+1</kbd> … <kbd className="key-badge">Alt+9</kbd></td></tr>
+                      <tr><td>Billing / Parcel / Completed</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+B</kbd> / <kbd className="key-badge">Alt+P</kbd> / <kbd className="key-badge">Alt+O</kbd></td></tr>
+                      <tr><td>Waiter &amp; KDS / Grocery / Expenses</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+W</kbd> / <kbd className="key-badge">Alt+G</kbd> / <kbd className="key-badge">Alt+E</kbd></td></tr>
+                      <tr><td>Reports / History / Settings</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+R</kbd> / <kbd className="key-badge">Alt+H</kbd> / <kbd className="key-badge">Alt+S</kbd></td></tr>
+                      <tr><td>Settings / Grocery Sub-Tabs</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+←/→</kbd> or <kbd className="key-badge">[</kbd>/<kbd className="key-badge">]</kbd></td></tr>
+                      <tr><td>Lock / Unlock Owner PIN</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+L</kbd></td></tr>
+                      <tr><td>Open New Parcel Directly</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+N</kbd></td></tr>
                     </tbody>
                   </table>
                 </div>
 
-                {/* POS Operations Column */}
                 <div>
-                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>POS & Cart Controls</h4>
-                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '8px', fontSize: '0.92rem' }}>2. Tables Dashboard Controls</h4>
+                  <table style={{ width: '100%', fontSize: '0.81rem', borderSpacing: '0 6px' }}>
                     <tbody>
-                      <tr>
-                        <td>Focus Menu Search:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">/</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Navigate Filtered Menu:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">↑</kbd> / <kbd className="key-badge">↓</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Add Selected Product:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd> (in search)</td>
-                      </tr>
-                      <tr>
-                        <td>Adjust last item quantity:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">+</kbd> / <kbd className="key-badge">-</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Toggle last item variant:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">/</kbd> (slash)</td>
-                      </tr>
-                      <tr>
-                        <td>Focus Table selector:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">T</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Focus Section selector:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">S</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Toggle Payment (Cash/Card):</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">P</kbd></td>
-                      </tr>
+                      <tr><td>Move Highlight Across Tables</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">↑ ↓ ← →</kbd></td></tr>
+                      <tr><td>Open Highlighted Table / Parcel</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd></td></tr>
+                      <tr><td>Jump by Table # (e.g. 1, 1A, 4)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">0–9</kbd> then <kbd className="key-badge">Enter</kbd></td></tr>
+                      <tr><td>Takeaway (Bill + KOT)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F6</kbd></td></tr>
+                      <tr><td>Transfer Dish Modal</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F7</kbd></td></tr>
+                      <tr><td>Toggle Move Table Mode</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F8</kbd></td></tr>
+                      <tr><td>Occupied Table: Print KOT / Bill Out</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">K</kbd> / <kbd className="key-badge">C</kbd> or <kbd className="key-badge">F9</kbd></td></tr>
+                      <tr><td>Occupied Table: Preview / Cancel</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">V</kbd> / <kbd className="key-badge">Delete</kbd></td></tr>
                     </tbody>
                   </table>
                 </div>
 
-                {/* Actions & Modals Column */}
                 <div>
-                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Checkout & KOT Actions</h4>
-                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '8px', fontSize: '0.92rem' }}>3. Ordering Screen (Petpooja Flow)</h4>
+                  <table style={{ width: '100%', fontSize: '0.81rem', borderSpacing: '0 6px' }}>
                     <tbody>
-                      <tr>
-                        <td>Print Draft KOT:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">K</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Open Checkout Window:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">Enter</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Print Bill & Close:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd> (in Checkout)</td>
-                      </tr>
-                      <tr>
-                        <td>Clear/Cancel Cart:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Ctrl</kbd> + <kbd className="key-badge">Esc</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Close Modal/Drawer:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Escape</kbd></td>
-                      </tr>
+                      <tr><td>Focus Dish Search / Serial Box</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F2</kbd> / <kbd className="key-badge">Ctrl+/</kbd></td></tr>
+                      <tr><td>Exact Serial Fast-Add / Selected Add</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd></td></tr>
+                      <tr><td>Move Highlight Across Dishes</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">↑ ↓ ← →</kbd></td></tr>
+                      <tr><td>Cycle Left Categories</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">[</kbd> / <kbd className="key-badge">]</kbd> or <kbd className="key-badge">PgUp/PgDn</kbd></td></tr>
+                      <tr><td>Diet Filter (All / Veg / Non-Veg / Cycle)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Alt+A/V/N/D</kbd></td></tr>
+                      <tr><td>Last Cart Item Qty (+1 / -1 / Remove)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">+</kbd> / <kbd className="key-badge">-</kbd> / <kbd className="key-badge">Del</kbd></td></tr>
+                      <tr><td>Cycle Portion Variant (Half/Full)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">/</kbd> or <kbd className="key-badge">\</kbd></td></tr>
+                      <tr><td>Save Table (No KOT Print)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F3</kbd> / <kbd className="key-badge">Ctrl+S</kbd></td></tr>
+                      <tr><td>Save &amp; Print KOT</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F4</kbd> / <kbd className="key-badge">Ctrl+K</kbd></td></tr>
+                      <tr><td>Reprint KOT</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F5</kbd></td></tr>
+                      <tr><td>Print Pre-Bill (Turns Red)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F8</kbd> / <kbd className="key-badge">Ctrl+P</kbd></td></tr>
+                      <tr><td>Open Checkout / Bill Out</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F9</kbd> / <kbd className="key-badge">Ctrl+Enter</kbd></td></tr>
+                      <tr><td>Instant Cash Settle &amp; Print</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F10</kbd></td></tr>
+                      <tr><td>Back to Tables (Prompts Taken-Back KOT)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Esc</kbd></td></tr>
                     </tbody>
                   </table>
                 </div>
 
-                {/* Waiter Approval Column */}
                 <div>
-                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '10px', fontSize: '0.95rem' }}>Ongoing & Waiter Requests</h4>
-                  <table style={{ width: '100%', fontSize: '0.85rem', borderSpacing: '0 8px' }}>
+                  <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '8px', fontSize: '0.92rem' }}>4. Popups, Payments &amp; Reports</h4>
+                  <table style={{ width: '100%', fontSize: '0.81rem', borderSpacing: '0 6px' }}>
                     <tbody>
-                      <tr>
-                        <td>Select ongoing order (1st-9th):</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">1</kbd> to <kbd className="key-badge">9</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Approve Waiter Order:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">Y</kbd></td>
-                      </tr>
-                      <tr>
-                        <td>Reject Waiter Order:</td>
-                        <td style={{ textAlign: 'right' }}><kbd className="key-badge">N</kbd></td>
-                      </tr>
+                      <tr><td>Portion Popup: Select Size</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F/Enter</kbd>, <kbd className="key-badge">H</kbd>, <kbd className="key-badge">1–4</kbd></td></tr>
+                      <tr><td>Pre-Billed Red Popup: Edit / Settle</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">E</kbd> / <kbd className="key-badge">S / Enter</kbd></td></tr>
+                      <tr><td>Cancel KOT Choice: Print KOT / Just Cancel</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">K / Enter</kbd> / <kbd className="key-badge">J</kbd></td></tr>
+                      <tr><td>Checkout Payment Mode (1–5 / Alt+1–5)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">1</kbd> Cash <kbd className="key-badge">2</kbd> UPI <kbd className="key-badge">3</kbd> Card <kbd className="key-badge">4</kbd> Split <kbd className="key-badge">5</kbd> NC</td></tr>
+                      <tr><td>Checkout: Print Bill / Save / Cash</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd> / <kbd className="key-badge">Ctrl+S</kbd> / <kbd className="key-badge">F10</kbd></td></tr>
+                      <tr><td>Waiter Request: Approve / Reject</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Y</kbd> / <kbd className="key-badge">N</kbd></td></tr>
+                      <tr><td>14-Report Hub: Navigate &amp; Export</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">↑↓←→</kbd>, <kbd className="key-badge">Enter</kbd>, <kbd className="key-badge">1–9</kbd>, <kbd className="key-badge">Ctrl+E</kbd></td></tr>
                     </tbody>
                   </table>
                 </div>
               </div>
             </div>
             <div className="modal-footer">
-              <button className="btn btn-secondary btn-sm" onClick={() => setShowShortcutHelp(false)}>Close Reference</button>
+              <button className="btn btn-secondary btn-sm" onClick={() => setShowShortcutHelp(false)}>Close Reference (Esc)</button>
             </div>
           </div>
         </div>
@@ -11113,58 +11720,17 @@ export default function AdminPanel({ onLogout }) {
               <button
                 type="button"
                 className="btn btn-secondary"
-                onClick={() => {
-                  const ord = preBilledTablePrompt.order;
-                  const tName = preBilledTablePrompt.table;
-                  const secName = preBilledTablePrompt.section;
-                  setPreBilledTablePrompt(null);
-                  setOrderEntryMode('dinein');
-                  setSelectedOngoingOrder(ord);
-                  setOriginalOrderItems(ord.order_items || []);
-                  const mapped = (ord.order_items || []).map(item => {
-                    const prod = products.find(p => p.id === item.product_id) || {
-                      id: item.product_id,
-                      name: item.product_name,
-                      rate_full: item.rate,
-                      rate_half: null,
-                      print_kot: true
-                    };
-                    return {
-                      product: prod,
-                      variant: item.variant,
-                      quantity: item.quantity,
-                      rate: item.rate,
-                      subtotal: item.subtotal
-                    };
-                  });
-                  setPosCart(mapped);
-                  setTableSuffix(ord.table_number.substring(tName.length));
-                  setSelectedWaiterId(ord.waiter_id || '');
-                  setCustomerName(ord.customer_name || '');
-                  setCustomerPhone(ord.customer_phone || '');
-                  setSelectedTable(tName);
-                  setSelectedSection(secName);
-                  setActiveOrderTable(tName);
-                  setActiveOrderSection(secName);
-                  setPosSearch('');
-                }}
+                onClick={() => openPreBilledEdit(preBilledTablePrompt.order, preBilledTablePrompt.table, preBilledTablePrompt.section)}
               >
-                <Edit2 size={14} /> Edit Order
+                <Edit2 size={14} /> Edit Order (E)
               </button>
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => {
-                  const ord = preBilledTablePrompt.order;
-                  setPreBilledTablePrompt(null);
-                  resetCheckoutExtras(true);
-                  setCustomerPhone(ord.customer_phone || '');
-                  setCustomerName(ord.customer_name || '');
-                  setOrderPax(ord.pax ? String(ord.pax) : '1');
-                  setDirectCheckoutOrder(ord);
-                }}
+                autoFocus
+                onClick={() => openPreBilledSettle(preBilledTablePrompt.order)}
               >
-                <CreditCard size={14} /> Settle Bill
+                <CreditCard size={14} /> Settle Bill (S)
               </button>
             </div>
           </div>
@@ -11186,7 +11752,7 @@ export default function AdminPanel({ onLogout }) {
                   {portionPickerState.product.name}
                 </h3>
                 <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', padding: '2px 7px', borderRadius: '5px' }}>
-                  #{portionPickerState.product.serial_number}
+                  {portionPickerState.product.serial_number}
                 </span>
               </div>
               <button type="button" className="modal-close" onClick={() => setPortionPickerState(null)}>✕</button>
@@ -11224,7 +11790,7 @@ export default function AdminPanel({ onLogout }) {
           <div className="modal-content" style={{ maxWidth: '520px', padding: '24px' }} onClick={e => e.stopPropagation()}>
             <div className="modal-header" style={{ marginBottom: '14px' }}>
               <h3 className="modal-title" style={{ margin: 0 }}>
-                {editingProduct ? `Edit Dish #${editingProduct.serial_number}` : 'Add New Dish'}
+                {editingProduct ? `Edit Dish ${editingProduct.serial_number}` : 'Add New Dish'}
               </h3>
               <button type="button" className="modal-close" onClick={() => setIsDishModalOpen(false)}>✕</button>
             </div>
@@ -11623,7 +12189,7 @@ export default function AdminPanel({ onLogout }) {
                 <FoodTypeMark type={dishDeleteModal.food_type} />
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontWeight: 700, fontSize: '0.92rem', color: 'var(--text-main)' }}>
-                    #{dishDeleteModal.serial_number} · {dishDeleteModal.name}
+                    {dishDeleteModal.serial_number} · {dishDeleteModal.name}
                   </div>
                   <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                     {dishDeleteModal.department || 'General'}
@@ -11653,6 +12219,64 @@ export default function AdminPanel({ onLogout }) {
                 onClick={() => deleteProduct(dishDeleteModal)}
               >
                 <Trash2 size={14} /> Yes, Delete Dish
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- MULTI-DISH BULK DELETE CONFIRMATION MODAL -------------------- */}
+      {bulkDishDeleteModal && bulkDishDeleteModal.length > 0 && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1260 }}
+          onClick={() => setBulkDishDeleteModal(null)}
+        >
+          <div className="modal-content" style={{ maxWidth: '460px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <span style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#fee2e2', color: '#dc2626', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                  <Trash2 size={17} />
+                </span>
+                <h3 className="modal-title" style={{ margin: 0, fontSize: '1.05rem', color: '#b91c1c' }}>
+                  Delete {bulkDishDeleteModal.length} Selected Dishes?
+                </h3>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setBulkDishDeleteModal(null)}>✕</button>
+            </div>
+
+            <div style={{ maxHeight: '180px', overflowY: 'auto', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+              {bulkDishDeleteModal.map(d => (
+                <div key={d.id} className="tabular-nums" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.84rem', borderBottom: '1px dashed var(--border)', paddingBottom: '4px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                    <FoodTypeMark type={d.food_type} />
+                    <span style={{ fontWeight: 700, color: 'var(--text-muted)' }}>{d.serial_number}</span>
+                    <span style={{ fontWeight: 600, color: 'var(--text-main)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.name}</span>
+                  </div>
+                  <span style={{ fontWeight: 700, flexShrink: 0 }}>₹{d.rate_full}</span>
+                </div>
+              ))}
+            </div>
+
+            <p style={{ margin: '12px 0 0 0', fontSize: '0.85rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              Confirm removing these <strong>{bulkDishDeleteModal.length}</strong> dishes permanently from your POS menu?
+            </p>
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '18px' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setBulkDishDeleteModal(null)}
+              >
+                Cancel (Esc)
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                autoFocus
+                onClick={() => deleteSelectedProducts(bulkDishDeleteModal)}
+              >
+                <Trash2 size={14} /> Yes, Delete {bulkDishDeleteModal.length} Dishes (Enter)
               </button>
             </div>
           </div>

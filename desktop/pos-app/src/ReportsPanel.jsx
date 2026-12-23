@@ -97,10 +97,68 @@ export default function ReportsPanel({
   const [groupBy, setGroupBy] = useState('day');
   const [sortBy, setSortBy] = useState('qty');
   const [onlyTaxedGst, setOnlyTaxedGst] = useState(false);
+  const [focusedHubIdx, setFocusedHubIdx] = useState(0);
 
   useEffect(() => {
     setSelectedReportId(null);
   }, [resetNonce]);
+
+  useEffect(() => {
+    const onReportKeys = (e) => {
+      const tag = document.activeElement?.tagName;
+      const isTyping = ['INPUT', 'SELECT', 'TEXTAREA'].includes(tag);
+
+      if (selectedReportId) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedReportId(null);
+          return;
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'e') {
+          e.preventDefault();
+          const def = REPORT_DEFINITIONS.find((r) => r.id === selectedReportId) || REPORT_DEFINITIONS[0];
+          const data = buildReportData({
+            reportId: def.id,
+            orders,
+            expenses,
+            products,
+            settings,
+            filters: { dateStart, dateEnd, section: sectionFilter, department: departmentFilter, orderType: orderTypeFilter, paymentMode: paymentFilter, dishQuery, groupBy, sortBy, onlyTaxedGst },
+          });
+          exportSingleReportToExcel(`${def.num}_${def.title}`, data.columns, data.rows, restaurantName);
+          return;
+        }
+        if (e.ctrlKey && e.key.toLowerCase() === 'p') {
+          e.preventDefault();
+          window.print();
+          return;
+        }
+        return;
+      }
+
+      if (isTyping) return;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFocusedHubIdx((prev) => (prev + 1) % REPORT_DEFINITIONS.length);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFocusedHubIdx((prev) => (prev - 1 + REPORT_DEFINITIONS.length) % REPORT_DEFINITIONS.length);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const target = REPORT_DEFINITIONS[focusedHubIdx];
+        if (target) setSelectedReportId(target.id);
+      } else if (e.key >= '1' && e.key <= '9' && !e.altKey && !e.ctrlKey) {
+        const idx = parseInt(e.key, 10) - 1;
+        if (REPORT_DEFINITIONS[idx]) {
+          e.preventDefault();
+          setSelectedReportId(REPORT_DEFINITIONS[idx].id);
+        }
+      }
+    };
+    window.addEventListener('keydown', onReportKeys);
+    return () => window.removeEventListener('keydown', onReportKeys);
+  }, [selectedReportId, focusedHubIdx, orders, expenses, products, settings, dateStart, dateEnd, sectionFilter, departmentFilter, orderTypeFilter, paymentFilter, dishQuery, groupBy, sortBy, onlyTaxedGst, restaurantName]);
 
   const sections = useMemo(() => {
     const raw = Array.isArray(settings.sections) ? settings.sections : ['FAM', 'COM'];
@@ -204,12 +262,14 @@ export default function ReportsPanel({
                 {groupDefs.map((def) => {
                   const IconComp = REPORT_ICONS[def.id] || BarChart2;
                   const preview = hubPreviews[def.id] || { rows: 0, kpiValue: '0' };
+                  const globalIdx = REPORT_DEFINITIONS.findIndex((r) => r.id === def.id);
+                  const isKbFocused = globalIdx === focusedHubIdx;
 
                   return (
                     <button
                       key={def.id}
                       type="button"
-                      className="report-dir-card"
+                      className={`report-dir-card ${isKbFocused ? 'keyboard-selected-card' : ''}`}
                       onClick={() => setSelectedReportId(def.id)}
                     >
                       <div className="report-dir-top">

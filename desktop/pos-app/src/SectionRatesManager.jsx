@@ -349,7 +349,7 @@ export default function SectionRatesManager({
                   <tr key={p.id}>
                     <td>
                       <div style={{ fontWeight: 700, fontSize: '0.88rem' }}>
-                        <span style={{ color: 'var(--text-muted)', marginRight: '6px' }}>#{p.serial_number}</span>
+                        <span style={{ color: 'var(--text-muted)', marginRight: '6px' }}>{p.serial_number}</span>
                         {p.name}
                       </div>
                       <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{p.department || 'General'}</div>
@@ -454,7 +454,7 @@ export default function SectionRatesManager({
               {filteredProducts.map((p) => (
                 <tr key={p.id}>
                   <td style={{ position: 'sticky', left: 0, background: '#fff', zIndex: 1, minWidth: '175px' }}>
-                    <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>#{p.serial_number} {p.name}</div>
+                    <div style={{ fontWeight: 700, fontSize: '0.84rem' }}>{p.serial_number} · {p.name}</div>
                     <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{p.department || 'General'}</div>
                   </td>
                   <td className="tabular-nums" style={{ fontSize: '0.8rem', fontWeight: 600, whiteSpace: 'nowrap' }}>

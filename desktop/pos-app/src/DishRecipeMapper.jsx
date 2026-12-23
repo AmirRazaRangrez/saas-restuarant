@@ -144,7 +144,7 @@ export default function DishRecipeMapper({
                 >
                   {products.map((p) => (
                     <option key={p.id} value={p.id}>
-                      #{p.serial_number} · {p.name}
+                      {p.serial_number} · {p.name}
                     </option>
                   ))}
                 </select>
