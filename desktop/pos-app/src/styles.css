@@ -2404,3 +2404,32 @@ input:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* Dashboard Section Single Horizontal Row Layout */
+.dashboard-section-row {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+  gap: 16px;
+  overflow-x: auto;
+  overflow-y: visible;
+  padding: 6px 6px 12px 6px;
+  scroll-behavior: smooth;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(15, 118, 110, 0.28) transparent;
+}
+
+.dashboard-section-row::-webkit-scrollbar {
+  height: 7px;
+}
+
+.dashboard-section-row::-webkit-scrollbar-thumb {
+  background: rgba(15, 118, 110, 0.28);
+  border-radius: 999px;
+}
+
+.dashboard-section-row .dashboard-table-card {
+  flex: 0 0 144px;
+  width: 144px;
+  min-width: 144px;
+}

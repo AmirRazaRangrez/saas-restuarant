@@ -4,7 +4,7 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
-import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import CustomerLookupFields from './CustomerLookupFields';
@@ -4218,13 +4218,13 @@ export default function AdminPanel({ onLogout }) {
 
   useEffect(() => {
     if (activeOrderTable !== null || activeParcelId !== null) {
-      document.querySelector(`[data-product-idx="${selectedProductIndex}"]`)?.scrollIntoView({ block: 'nearest' });
+      document.querySelector(`[data-product-idx="${selectedProductIndex}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }, [selectedProductIndex, activeOrderTable, activeParcelId]);
 
   useEffect(() => {
     if (activeTab === 'billing' && activeOrderTable === null) {
-      document.querySelector(`[data-dash-idx="${focusedDashboardIdx}"]`)?.scrollIntoView({ block: 'nearest' });
+      document.querySelector(`[data-dash-idx="${focusedDashboardIdx}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }
   }, [focusedDashboardIdx, activeTab, activeOrderTable]);
 
@@ -6440,7 +6440,7 @@ export default function AdminPanel({ onLogout }) {
         if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) {
           e.preventDefault();
           const dir = e.key.replace('Arrow', '').toLowerCase();
-          setFocusedDashboardIdx(prev => moveDomGridCursor('data-dash-idx', dashboardCards.length, prev, dir));
+          setFocusedDashboardIdx(prev => moveDashboardSectionCursor(dashboardCards, prev, dir));
           return;
         }
 
@@ -7122,8 +7122,10 @@ export default function AdminPanel({ onLogout }) {
 
               <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                 <button
+                  type="button"
                   className="btn btn-sm"
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
                     setIsBatchCancelMode(prev => !prev);
                     if (isBatchCancelMode) clearOrderSelection();
                   }}
@@ -7147,8 +7149,10 @@ export default function AdminPanel({ onLogout }) {
                 </button>
 
                 <button
+                  type="button"
                   className="btn btn-sm"
-                  onClick={() => {
+                  onClick={(e) => {
+                    e.currentTarget.blur();
                     setIsAdminMoveMode(prev => !prev);
                     setAdminTapSourceTable(null);
                     setAdminDragOverTarget(null);
@@ -7175,7 +7179,10 @@ export default function AdminPanel({ onLogout }) {
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={openTransferDishModal}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    openTransferDishModal();
+                  }}
                   style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                   title="Shift specific dishes and quantities from one running table to another"
                 >
@@ -7184,7 +7191,10 @@ export default function AdminPanel({ onLogout }) {
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  onClick={openTakeawayOrdering}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    openTakeawayOrdering();
+                  }}
                   style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
                   title="Instant Takeaway order: settles Bill and prints KOT together"
                 >
@@ -7306,7 +7316,7 @@ export default function AdminPanel({ onLogout }) {
                       No tables in this section. Go to App Settings -&gt; Tables &amp; Halls to add tables.
                     </div>
                   ) : (
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
+                    <div className="dashboard-section-row">
                       {secTables.map(tName => {
                         const activeOrder = getOngoingOrderForTable(tName, secName);
                         const isYellow = !!activeOrder;
@@ -7526,7 +7536,7 @@ export default function AdminPanel({ onLogout }) {
               <h3 style={{ borderBottom: '2px solid var(--border)', paddingBottom: '6px', marginBottom: '16px', color: 'var(--accent)', textTransform: 'uppercase', letterSpacing: '0.5px', fontSize: '1.1rem' }}>
                 PARCEL
               </h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(130px, 1fr))', gap: '16px' }}>
+              <div className="dashboard-section-row">
                 {/* + Box to add new parcel */}
                 {(() => {
                   const newParcelDashIdx = dashboardCards.findIndex(c => c.kind === 'new_parcel');
@@ -11414,7 +11424,8 @@ export default function AdminPanel({ onLogout }) {
                   <h4 style={{ color: 'var(--accent)', borderBottom: '1px solid var(--border)', paddingBottom: '6px', marginBottom: '8px', fontSize: '0.92rem' }}>2. Tables Dashboard Controls</h4>
                   <table style={{ width: '100%', fontSize: '0.81rem', borderSpacing: '0 6px' }}>
                     <tbody>
-                      <tr><td>Move Highlight Across Tables</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">↑ ↓ ← →</kbd></td></tr>
+                      <tr><td>Shift Between Sections (FAM ↔ COM ↔ PARCEL)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">↑ ↓</kbd></td></tr>
+                      <tr><td>Scroll / Wrap Across All Cards in Row</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">← →</kbd></td></tr>
                       <tr><td>Open Highlighted Table / Parcel</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">Enter</kbd></td></tr>
                       <tr><td>Jump by Table # (e.g. 1, 1A, 4)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">0–9</kbd> then <kbd className="key-badge">Enter</kbd></td></tr>
                       <tr><td>Takeaway (Bill + KOT)</td><td style={{ textAlign: 'right' }}><kbd className="key-badge">F6</kbd></td></tr>

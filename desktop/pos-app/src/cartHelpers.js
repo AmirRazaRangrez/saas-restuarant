@@ -416,3 +416,44 @@ export function buildUpiPaymentUri({ upiMobileOrId = '', upiHandle = '@ybl', pay
   return `upi://pay?${params.toString()}`;
 }
 
+/**
+ * Navigates Dashboard cards by section row (`FAM` / `COM` / `PARCEL`):
+ * - left / right wrap strictly across cards inside the active section row.
+ * - up / down jump cleanly between section rows while preserving column alignment.
+ */
+export function moveDashboardSectionCursor(cards = [], currentIdx = 0, direction = 'right') {
+  if (!Array.isArray(cards) || cards.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(cards.length - 1, Number(currentIdx) || 0));
+
+  const orderedSections = [];
+  const bySection = new Map();
+  cards.forEach((card, idx) => {
+    const secKey = String(card?.section || 'Default');
+    if (!bySection.has(secKey)) {
+      bySection.set(secKey, []);
+      orderedSections.push(secKey);
+    }
+    bySection.get(secKey).push(idx);
+  });
+
+  const curSec = String(cards[clamped]?.section || orderedSections[0]);
+  const curRow = bySection.get(curSec) || [clamped];
+  const posInRow = Math.max(0, curRow.indexOf(clamped));
+
+  if (direction === 'right') {
+    return curRow[(posInRow + 1) % curRow.length];
+  }
+  if (direction === 'left') {
+    return curRow[(posInRow - 1 + curRow.length) % curRow.length];
+  }
+
+  const secIdx = orderedSections.indexOf(curSec);
+  const nextSecIdx = direction === 'down'
+    ? Math.min(orderedSections.length - 1, secIdx + 1)
+    : Math.max(0, secIdx - 1);
+  if (nextSecIdx === secIdx) return clamped;
+
+  const targetRow = bySection.get(orderedSections[nextSecIdx]) || curRow;
+  return targetRow[Math.min(posInRow, targetRow.length - 1)];
+}
+
