@@ -297,8 +297,7 @@ h6 {
 
 /* Admin Sidebar Layout */
 .sidebar {
-  width: 200px;
-  /* Reduced width */
+  width: 214px;
   background-color: var(--bg-panel);
   border-right: 1px solid var(--border);
   display: flex;
@@ -308,6 +307,7 @@ h6 {
   top: 0;
   transition: width 0.3s ease, border-right 0.3s ease;
   z-index: 100;
+  flex-shrink: 0;
 }
 
 .sidebar.collapsed {
@@ -382,16 +382,25 @@ h6 {
 .sidebar-item {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px 16px;
+  gap: 10px;
+  padding: 11px 12px;
   color: var(--text-muted);
   text-decoration: none;
   border-radius: var(--radius-md);
   cursor: pointer;
   transition: all 0.2s ease;
   font-family: var(--font-title);
+  font-size: 0.9rem;
   font-weight: 500;
   border: 1px solid transparent;
+}
+
+.sidebar-item svg {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  flex-shrink: 0;
+  display: block;
 }
 
 .sidebar-item:hover {
@@ -409,6 +418,9 @@ h6 {
 .sidebar-item-text {
   transition: opacity 0.2s ease;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sidebar.collapsed .sidebar-item-text,
@@ -424,8 +436,8 @@ h6 {
 /* Admin Main Content Workspace */
 .admin-workspace {
   flex-grow: 1;
-  padding: 30px 30px 30px 60px;
-  /* 60px left padding to prevent toggle button overlap */
+  padding: 18px 24px 24px 52px;
+  /* 52px left padding prevents floating toggle button overlap */
   overflow-y: auto;
   height: 100vh;
 }
