@@ -7,6 +7,7 @@ import { Lock, Mail, UtensilsCrossed, ArrowRight, Shield } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { PasswordInput } from '@/components/shared/PasswordInput';
 import { PwaInstallBanner } from '@/components/shared/PwaInstallBanner';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 
 function LoginForm() {
   const router = useRouter();
@@ -179,13 +180,7 @@ function LoginForm() {
 
 export default function LoginPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen bg-[#0B1120] text-slate-300 flex items-center justify-center text-sm">
-          Loading login terminal...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="auth" />}>
       <LoginForm />
     </Suspense>
   );

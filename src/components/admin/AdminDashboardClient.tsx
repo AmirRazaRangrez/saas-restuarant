@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import { TableRowsSkeleton } from '@/components/shared/PageSkeleton';
 import {
   Building2,
   CalendarClock,
@@ -804,11 +805,7 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
               </thead>
               <tbody className="divide-y divide-slate-100 text-sm">
                 {loading ? (
-                  <tr>
-                    <td colSpan={5} className="py-14 text-center text-slate-500 text-xs">
-                      Loading restaurant accounts...
-                    </td>
-                  </tr>
+                  <TableRowsSkeleton rows={5} cols={5} />
                 ) : filteredRestaurants.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="py-14 text-center text-slate-500 text-xs">
@@ -1773,7 +1770,8 @@ export function AdminDashboardClient({ adminEmail }: { adminEmail: string }) {
                 <input
                   type={showCurrentDevPass ? 'text' : 'password'}
                   readOnly
-                  value={devPassword || 'Loading...'}
+                  value={devPassword || ''}
+                  placeholder="••••••••"
                   className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-mono font-bold text-slate-900"
                 />
                 <button

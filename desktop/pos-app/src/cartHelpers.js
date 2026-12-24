@@ -503,3 +503,31 @@ export function moveDashboardSectionCursor(cards = [], currentIdx = 0, direction
   return targetRow[Math.min(posInRow, targetRow.length - 1)];
 }
 
+/**
+ * Navigates Portion Picker choices across a 2-column grid using arrow keys.
+ */
+export function movePortionPickerCursor(currentIdx = 0, direction = 'right', count = 0, cols = 2) {
+  if (!Number.isFinite(count) || count <= 0) return 0;
+  const clamped = Math.max(0, Math.min(count - 1, Number(currentIdx) || 0));
+  const safeCols = Math.max(1, Number(cols) || 2);
+
+  if (direction === 'right') {
+    return (clamped + 1) % count;
+  }
+  if (direction === 'left') {
+    return (clamped - 1 + count) % count;
+  }
+  if (direction === 'down') {
+    if (count <= safeCols) return (clamped + 1) % count;
+    if (clamped + safeCols < count) return clamped + safeCols;
+    return clamped % safeCols;
+  }
+  if (direction === 'up') {
+    if (count <= safeCols) return (clamped - 1 + count) % count;
+    if (clamped - safeCols >= 0) return clamped - safeCols;
+    const col = clamped % safeCols;
+    return col + Math.floor((count - 1 - col) / safeCols) * safeCols;
+  }
+  return clamped;
+}
+

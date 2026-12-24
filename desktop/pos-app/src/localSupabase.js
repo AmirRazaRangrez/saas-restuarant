@@ -1,4 +1,4 @@
-import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu';
+import { DEMO_50_DISHES, DEMO_DEPARTMENTS } from './demoMenu.js';
 
 /**
  * Local Disk Database Adapter + Hybrid Plan 2 Waiter Relay Engine.
@@ -221,10 +221,13 @@ function scheduleDiskFlush() {
 function flushDiskNow() {
   if (!dbCache) return;
   try {
+    const cleanSnapshot = JSON.parse(JSON.stringify(dbCache));
     if (window.localPosDb?.writeDb) {
-      void window.localPosDb.writeDb(dbCache);
+      void Promise.resolve(window.localPosDb.writeDb(cleanSnapshot)).catch((err) => {
+        console.error('[localSupabase] Disk IPC writeDb failed:', err);
+      });
     } else {
-      localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify(dbCache));
+      localStorage.setItem(FALLBACK_STORAGE_KEY, JSON.stringify(cleanSnapshot));
     }
   } catch (err) {
     console.error('[localSupabase] Failed to persist local database:', err);

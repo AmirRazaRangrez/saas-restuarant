@@ -2,6 +2,7 @@ import { Suspense } from 'react';
 import { createClient } from '@/lib/supabase/server';
 import { requireActiveRestaurantContext } from '@/lib/auth/session';
 import { LiveOrdersClient } from '@/components/orders/LiveOrdersClient';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 import type { DiningTable, Order } from '@/types/pos';
 
 async function OrdersLoader() {
@@ -34,13 +35,7 @@ async function OrdersLoader() {
 
 export default function OrdersPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-[#f3f4f6] text-slate-600 text-sm">
-          Loading Live Orders...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="terminal" />}>
       <OrdersLoader />
     </Suspense>
   );

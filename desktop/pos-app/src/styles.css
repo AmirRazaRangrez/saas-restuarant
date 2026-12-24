@@ -2134,6 +2134,16 @@ input:focus-visible,
   box-shadow: 0 4px 12px rgba(15, 118, 110, 0.12);
 }
 
+.portion-choice-btn.active,
+.portion-choice-btn:focus-visible {
+  outline: none;
+  border-color: #0f766e;
+  border-width: 2px;
+  background: #ecfdf5;
+  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.22), 0 6px 16px rgba(15, 118, 110, 0.16);
+  transform: translateY(-1px);
+}
+
 .portion-choice-title {
   font-size: 0.96rem;
   font-weight: 700;
@@ -2457,4 +2467,15 @@ input:focus-visible,
   background: rgba(255, 255, 255, 0.18);
   border-color: rgba(255, 255, 255, 0.28);
   opacity: 0.88;
+}
+
+@keyframes skeletonWave {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  animation: skeletonWave 1.35s ease-in-out infinite;
 }

@@ -4,7 +4,7 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
-import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor, buildTableSectionMap } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor, movePortionPickerCursor, buildTableSectionMap } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import CustomerLookupFields from './CustomerLookupFields';
@@ -288,6 +288,9 @@ export default function AdminPanel({ onLogout }) {
   const tableJumpBufferRef = useRef('');
   const tableJumpTimerRef = useRef(null);
   const [portionPickerState, setPortionPickerState] = useState(null); // { product, mode: 'pos' | 'ongoing' }
+  const [focusedPortionIdx, setFocusedPortionIdx] = useState(0);
+  const focusedPortionIdxRef = useRef(0);
+  focusedPortionIdxRef.current = focusedPortionIdx;
   const [taxConfig, setTaxConfig] = useState({ gst_enabled: false, gst_rate: 5, gst_mode: 'exclusive' });
   const [paymentFees, setPaymentFees] = useState({ cash: 0, upi: 0, card: 1.8 });
   const [inventoryMode, setInventoryMode] = useState('manual'); // 'manual' | 'automatic'
@@ -437,9 +440,6 @@ export default function AdminPanel({ onLogout }) {
   const [adminMoveModalData, setAdminMoveModalData] = useState(null); // { sourceTable, destTable, sourceSection, destSection, isDestOccupied }
   const [isExecutingAdminMove, setIsExecutingAdminMove] = useState(false);
 
-  const [syncCount, setSyncCount] = useState(0);
-  // Stable ref — replaces unreliable window.isSyncingAdminQueue global
-  const isSyncingRef = useRef(false);
   // Ref for debounced refreshAll timer
   const refreshTimerRef = useRef(null);
   // Stable ref to always point to latest fetch callbacks (avoids stale closure in debouncer)
@@ -458,256 +458,6 @@ export default function AdminPanel({ onLogout }) {
     }, 350);
   };
 
-  function queueOfflineAction(action) {
-    if (isDemoMode) return; // In demo mode, changes are already saved immediately in local mockSupabase!
-    try {
-      const queue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
-      queue.push(action);
-      localStorage.setItem('chowpati_admin_sync_queue', JSON.stringify(queue));
-      setSyncCount(queue.length);
-      setTimeout(() => {
-        runAdminSyncQueue();
-      }, 500);
-    } catch (e) {
-      console.error("Failed to queue offline action:", e);
-    }
-  }
-
-  async function runAdminSyncQueue() {
-    if (isDemoMode) return; // In demo mode, live client queue is completely bypassed
-    if (isSyncingRef.current) return;
-    if (!navigator.onLine) {
-      try {
-        const q = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
-        setSyncCount(q.length);
-      } catch (e) { }
-      return;
-    }
-
-    let queue = [];
-    try {
-      queue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
-    } catch (e) {
-      console.error("Error reading sync queue:", e);
-      return;
-    }
-
-    if (queue.length === 0) {
-      setSyncCount(0);
-      return;
-    }
-
-    isSyncingRef.current = true;
-    setSyncCount(queue.length);
-
-    const localIdMap = JSON.parse(localStorage.getItem('chowpati_local_id_map') || '{}');
-    const remainingQueue = [...queue];
-
-    try {
-      while (remainingQueue.length > 0) {
-        const task = remainingQueue[0];
-        console.log("Syncing offline task:", task.type, task);
-
-        if (!navigator.onLine) {
-          throw new Error("Went offline during sync");
-        }
-
-        if (task.type === 'CREATE_ORDER') {
-          let parentId = task.order.parent_order_id;
-          if (parentId && parentId.startsWith('local_')) {
-            parentId = localIdMap[parentId] || null;
-          }
-
-          const { data: newOrder, error: orderErr } = await supabase
-            .from('orders')
-            .insert({
-              ...task.order,
-              parent_order_id: parentId
-            })
-            .select()
-            .single();
-
-          if (orderErr) throw orderErr;
-
-          localIdMap[task.localId] = newOrder.id;
-
-          const itemsToInsert = task.items.map(item => ({
-            order_id: newOrder.id,
-            product_id: item.product_id,
-            product_name: item.product_name,
-            variant: item.variant,
-            quantity: item.quantity,
-            rate: item.rate,
-            subtotal: item.subtotal
-          }));
-
-          const { error: itemsErr } = await supabase
-            .from('order_items')
-            .insert(itemsToInsert);
-
-          if (itemsErr) throw itemsErr;
-
-        } else if (task.type === 'UPDATE_ORDER') {
-          let orderId = task.orderId;
-          if (orderId && orderId.startsWith('local_')) {
-            orderId = localIdMap[orderId];
-          }
-
-          if (orderId) {
-            const { error: deleteErr } = await supabase
-              .from('order_items')
-              .delete()
-              .eq('order_id', orderId);
-
-            if (deleteErr) throw deleteErr;
-
-            const itemsToInsert = task.items.map(item => ({
-              order_id: orderId,
-              product_id: item.product_id,
-              product_name: item.product_name,
-              variant: item.variant,
-              quantity: item.quantity,
-              rate: item.rate,
-              subtotal: item.subtotal
-            }));
-
-            const { error: insertErr } = await supabase
-              .from('order_items')
-              .insert(itemsToInsert);
-
-            if (insertErr) throw insertErr;
-
-            const { error: updateErr } = await supabase
-              .from('orders')
-              .update({ total_amount: task.total_amount })
-              .eq('id', orderId);
-
-            if (updateErr) throw updateErr;
-          }
-
-        } else if (task.type === 'COMPLETE_ORDER') {
-          let orderId = task.orderId;
-          if (orderId && orderId.startsWith('local_')) {
-            orderId = localIdMap[orderId];
-          }
-
-          if (orderId) {
-            const { error: completeErr } = await supabase
-              .from('orders')
-              .update({
-                status: 'completed',
-                payment_method: task.payment_method,
-                order_date: task.order_date
-              })
-              .eq('id', orderId);
-
-            if (completeErr) throw completeErr;
-          }
-
-        } else if (task.type === 'CREATE_EXPENSE') {
-          const { data: newExpense, error: expenseErr } = await supabase
-            .from('expenses')
-            .insert(task.expense)
-            .select()
-            .single();
-
-          if (expenseErr) throw expenseErr;
-
-          localIdMap[task.localId] = newExpense.id;
-
-        } else if (task.type === 'DELETE_EXPENSE') {
-          let id = task.id;
-          if (id && id.startsWith('local_')) {
-            id = localIdMap[id];
-          }
-
-          if (id) {
-            const { error: deleteErr } = await supabase
-              .from('expenses')
-              .delete()
-              .eq('id', id);
-
-            if (deleteErr) throw deleteErr;
-          }
-
-        } else if (task.type === 'CREATE_GROCERY') {
-          const { data: newGrocery, error: groceryErr } = await supabase
-            .from('grocery_inventory')
-            .insert(task.payload)
-            .select()
-            .single();
-
-          if (groceryErr) throw groceryErr;
-
-          localIdMap[task.localId] = newGrocery.id;
-
-        } else if (task.type === 'UPDATE_GROCERY') {
-          let id = task.id;
-          if (id && id.startsWith('local_')) {
-            id = localIdMap[id];
-          }
-
-          if (id) {
-            const { error: updateErr } = await supabase
-              .from('grocery_inventory')
-              .update(task.payload)
-              .eq('id', id);
-
-            if (updateErr) throw updateErr;
-          }
-
-        } else if (task.type === 'DELETE_GROCERY') {
-          let id = task.id;
-          if (id && id.startsWith('local_')) {
-            id = localIdMap[id];
-          }
-
-          if (id) {
-            const { error: deleteErr } = await supabase
-              .from('grocery_inventory')
-              .delete()
-              .eq('id', id);
-
-            if (deleteErr) throw deleteErr;
-          }
-        } else if (task.type === 'CANCEL_ORDER') {
-          let orderId = task.orderId;
-          if (orderId && orderId.startsWith('local_')) {
-            orderId = localIdMap[orderId];
-          }
-
-          if (orderId) {
-            const { error: cancelErr } = await supabase
-              .from('orders')
-              .update({ status: 'rejected' })
-              .eq('id', orderId);
-
-            if (cancelErr) throw cancelErr;
-          }
-        }
-
-        remainingQueue.shift();
-        localStorage.setItem('chowpati_admin_sync_queue', JSON.stringify(remainingQueue));
-        localStorage.setItem('chowpati_local_id_map', JSON.stringify(localIdMap));
-        setSyncCount(remainingQueue.length);
-      }
-
-      fetchOngoingOrders();
-      fetchGrocery();
-      fetchExpenses();
-      fetchRevenueData();
-      fetchHistoryData();
-
-    } catch (error) {
-      console.error("Queue synchronization paused/failed:", error);
-    } finally {
-      isSyncingRef.current = false;
-    }
-  }
-
-  // Clock stored in a ref to avoid 1-sec re-renders of the whole AdminPanel
-  const clockRef = useRef(new Date().toLocaleTimeString());
-  const [clockTick, setClockTick] = useState(0); // increments only to update clock display
   const [netStatus, setNetStatus] = useState({ online: true, speed: '4G', downlink: 10, color: 'green' });
   const [networkAlert, setNetworkAlert] = useState(null); // { type: 'error' | 'success', message: '...' }
   const alertTimeoutRef = useRef(null);
@@ -745,11 +495,6 @@ export default function AdminPanel({ onLogout }) {
   }, [selectedOngoingOrder]);
 
   useEffect(() => {
-    const clockTimer = setInterval(() => {
-      clockRef.current = new Date().toLocaleTimeString();
-      setClockTick(t => t + 1);
-    }, 1000);
-
     const updateNetStatus = () => {
       const isOnline = navigator.onLine;
       const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
@@ -765,7 +510,6 @@ export default function AdminPanel({ onLogout }) {
 
       const prev = prevNetStatusRef.current;
       if (isOnline && !prev.online && isPlan2) {
-        triggerNetworkAlert('success', 'Internet connected — Waiter Relay synced.');
         void triggerImmediateWaiterCatalogSync();
       }
       prevNetStatusRef.current = { online: isOnline, slow: isSlow };
@@ -798,17 +542,7 @@ export default function AdminPanel({ onLogout }) {
       conn.addEventListener('change', updateNetStatus);
     }
 
-    // Run sync queue on mount
-    runAdminSyncQueue();
-
-    // Regular sync check fallback
-    const syncInterval = setInterval(() => {
-      runAdminSyncQueue();
-    }, 15000);
-
     return () => {
-      clearInterval(clockTimer);
-      clearInterval(syncInterval);
       window.removeEventListener('online', updateNetStatus);
       window.removeEventListener('offline', updateNetStatus);
       if (conn) {
@@ -962,15 +696,36 @@ export default function AdminPanel({ onLogout }) {
               });
             };
             fetchItems();
+          } else {
+            fetchOngoingOrders();
+            fetchRevenueData();
           }
         }
       )
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'orders' },
-        (payload) => {
+        () => {
           fetchPendingOrders();
           fetchOngoingOrders();
+          fetchRevenueData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'DELETE', schema: 'public', table: 'orders' },
+        () => {
+          fetchPendingOrders();
+          fetchOngoingOrders();
+          fetchRevenueData();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'expenses' },
+        () => {
+          fetchExpenses();
+          fetchRevenueData();
         }
       )
       .on(
@@ -985,7 +740,7 @@ export default function AdminPanel({ onLogout }) {
     return () => {
       supabase.removeChannel(ordersChannel);
     };
-  }, [netStatus.online, isDemoMode]);
+  }, []);
 
 
 
@@ -1071,9 +826,9 @@ export default function AdminPanel({ onLogout }) {
     return 'normal';
   };
 
-  // Helper: Format to local date string (YYYY-MM-DD)
+  // Helper: Format to local IST date string (YYYY-MM-DD)
   const getLocalDateString = () => {
-    return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
   };
 
   // Fetch functions
@@ -1946,17 +1701,6 @@ export default function AdminPanel({ onLogout }) {
       }
     });
 
-    try {
-      const syncQueue = JSON.parse(localStorage.getItem('chowpati_admin_sync_queue') || '[]');
-      syncQueue.forEach(task => {
-        if (task.type === 'CREATE_ORDER' && task.order && task.order.order_date === today && task.order.token_number && Number(task.order.token_number) > maxToken) {
-          maxToken = Number(task.order.token_number);
-        }
-      });
-    } catch (e) {
-      console.error("Error parsing sync queue for token calculation:", e);
-    }
-
     const cachedMaxToken = Number(localStorage.getItem(`max_token_${today}`) || '0');
     if (cachedMaxToken > maxToken) {
       maxToken = cachedMaxToken;
@@ -1987,140 +1731,10 @@ export default function AdminPanel({ onLogout }) {
     return nextToken;
   };
 
-  const saveOrderToTableActionOffline = async (printKOT, calculatedTotal, today, existingToken = null, printCancelledKot = false) => {
-    let finalOrder = null;
-
-    if (selectedOngoingOrder) {
-      const updatedOngoingOrders = ongoingOrders.map(o => {
-        if (o.id === selectedOngoingOrder.id) {
-          const updated = {
-            ...o,
-            total_amount: calculatedTotal,
-            order_items: posCart.map(item => ({
-              product_id: item.product.id,
-              product_name: item.product.name,
-              variant: item.variant,
-              quantity: item.quantity,
-              rate: item.rate,
-              subtotal: item.subtotal
-            }))
-          };
-          finalOrder = updated;
-          return updated;
-        }
-        return o;
-      });
-      setOngoingOrders(updatedOngoingOrders);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
-
-      queueOfflineAction({
-        type: 'UPDATE_ORDER',
-        orderId: selectedOngoingOrder.id,
-        total_amount: calculatedTotal,
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-
-      const removedItems = printCancelledKot ? getKOTRemovedDiff(posCart, originalOrderItems, products) : [];
-      if (printKOT || (printCancelledKot && removedItems.length > 0)) {
-        const newItems = printKOT ? getKOTDiff(posCart, originalOrderItems) : [];
-        await emitKotSlips({
-          addedItems: newItems,
-          removedItems,
-          token: selectedOngoingOrder.token_number,
-          table: selectedOngoingOrder.table_number,
-          section: selectedOngoingOrder.section,
-        });
-      }
-    } else {
-      const localId = 'local_' + Date.now();
-      const nextToken = existingToken || await getNextTokenNumber(today);
-      const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
-      const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
-
-      const newLocalOrder = {
-        id: localId,
-        token_number: nextToken,
-        waiter_id: selectedWaiterId || null,
-        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-        table_number: tableNum,
-        section: sectionVal,
-        payment_method: paymentMethod,
-        total_amount: calculatedTotal,
-        status: 'accepted',
-        order_date: today,
-        created_at: new Date().toISOString(),
-        order_items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      };
-
-      finalOrder = newLocalOrder;
-      const newOngoing = [newLocalOrder, ...ongoingOrders];
-      setOngoingOrders(newOngoing);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
-
-      queueOfflineAction({
-        type: 'CREATE_ORDER',
-        localId: localId,
-        order: {
-          token_number: nextToken,
-          waiter_id: selectedWaiterId || null,
-          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-          table_number: tableNum,
-          section: sectionVal,
-          payment_method: paymentMethod,
-          total_amount: calculatedTotal,
-          status: 'accepted',
-          order_date: today
-        },
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-
-      if (printKOT) {
-        const kotFilteredItems = posCart.filter(i => i.product.print_kot !== false).map(i => ({
-          product_id: i.product.id,
-          product_name: i.product.name,
-          variant: i.variant,
-          quantity: i.quantity
-        }));
-        await emitKotSlips({
-          addedItems: kotFilteredItems,
-          removedItems: [],
-          token: nextToken,
-          table: tableNum,
-          section: sectionVal,
-        });
-      }
-    }
-
-    clearPOSCart();
-    setActiveOrderTable(null);
-    setActiveParcelId(null);
-    setSelectedOngoingOrder(null);
-  };
-
   const saveOrderToTableAction = async (printKOT, kotCancelChoice = null) => {
+    const cleanKotChoice = typeof kotCancelChoice === 'string' ? kotCancelChoice : null;
     const removedKot = selectedOngoingOrder ? getKOTRemovedDiff(posCart, originalOrderItems, products) : [];
-    if (selectedOngoingOrder && kotCancelChoice === null && (removedKot.length > 0 || posCart.length === 0)) {
+    if (selectedOngoingOrder && cleanKotChoice === null && (removedKot.length > 0 || posCart.length === 0)) {
       setCancelledKotChoiceModal({
         source: 'pos_save',
         printAddedKot: printKOT,
@@ -2134,18 +1748,13 @@ export default function AdminPanel({ onLogout }) {
     }
     if (posCart.length === 0) {
       if (selectedOngoingOrder) {
-        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', kotCancelChoice === 'print');
+        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', cleanKotChoice === 'print');
       }
       return;
     }
     const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
     const today = getLocalDateString();
-    const printCancelledKot = kotCancelChoice === 'print';
-
-    if (!isAvailable()) {
-      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, null, printCancelledKot);
-      return;
-    }
+    const printCancelledKot = cleanKotChoice === 'print';
 
     let nextToken = null;
     try {
@@ -2283,7 +1892,7 @@ export default function AdminPanel({ onLogout }) {
       fetchOngoingOrders();
     } catch (err) {
       console.error(err);
-      await saveOrderToTableActionOffline(printKOT, calculatedTotal, today, nextToken, printCancelledKot);
+      triggerNetworkAlert('error', 'Error saving order: ' + err.message);
     }
   };
 
@@ -2311,212 +1920,6 @@ export default function AdminPanel({ onLogout }) {
     return true;
   };
 
-  const handleParcelCheckoutActionOffline = async (calculatedTotal, today, existingToken = null) => {
-    let savedOrder = null;
-
-    if (selectedOngoingOrder) {
-      const updatedOngoingOrders = ongoingOrders.map(o => {
-        if (o.id === selectedOngoingOrder.id) {
-          const updated = {
-            ...o,
-            total_amount: calculatedTotal,
-            order_items: posCart.map(item => ({
-              product_id: item.product.id,
-              product_name: item.product.name,
-              variant: item.variant,
-              quantity: item.quantity,
-              rate: item.rate,
-              subtotal: item.subtotal
-            }))
-          };
-          savedOrder = updated;
-          return updated;
-        }
-        return o;
-      });
-      setOngoingOrders(updatedOngoingOrders);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
-
-      queueOfflineAction({
-        type: 'UPDATE_ORDER',
-        orderId: selectedOngoingOrder.id,
-        total_amount: calculatedTotal,
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-    } else {
-      const localId = 'local_' + Date.now();
-      const nextToken = existingToken || await getNextTokenNumber(today);
-
-      const newLocalOrder = {
-        id: localId,
-        token_number: nextToken,
-        waiter_id: selectedWaiterId || null,
-        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-        table_number: 'Parcel',
-        section: 'Parcel',
-        payment_method: 'Cash',
-        total_amount: calculatedTotal,
-        status: 'accepted',
-        order_date: today,
-        created_at: new Date().toISOString(),
-        order_items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      };
-
-      savedOrder = newLocalOrder;
-      const newOngoing = [newLocalOrder, ...ongoingOrders];
-      setOngoingOrders(newOngoing);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
-
-      queueOfflineAction({
-        type: 'CREATE_ORDER',
-        localId: localId,
-        order: {
-          token_number: nextToken,
-          waiter_id: selectedWaiterId || null,
-          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-          table_number: 'Parcel',
-          section: 'Parcel',
-          payment_method: 'Cash',
-          total_amount: calculatedTotal,
-          status: 'accepted',
-          order_date: today
-        },
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-    }
-
-    setDirectCheckoutOrder(savedOrder);
-    clearPOSCart();
-    setActiveOrderTable(null);
-    setActiveParcelId(null);
-    setSelectedOngoingOrder(null);
-  };
-
-  const handleTableCheckoutActionOffline = async (calculatedTotal, today, existingToken = null) => {
-    let savedOrder = null;
-
-    if (selectedOngoingOrder) {
-      const updatedOngoingOrders = ongoingOrders.map(o => {
-        if (o.id === selectedOngoingOrder.id) {
-          const updated = {
-            ...o,
-            total_amount: calculatedTotal,
-            order_items: posCart.map(item => ({
-              product_id: item.product.id,
-              product_name: item.product.name,
-              variant: item.variant,
-              quantity: item.quantity,
-              rate: item.rate,
-              subtotal: item.subtotal
-            }))
-          };
-          savedOrder = updated;
-          return updated;
-        }
-        return o;
-      });
-      setOngoingOrders(updatedOngoingOrders);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
-
-      queueOfflineAction({
-        type: 'UPDATE_ORDER',
-        orderId: selectedOngoingOrder.id,
-        total_amount: calculatedTotal,
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-    } else {
-      const localId = 'local_' + Date.now();
-      const nextToken = existingToken || await getNextTokenNumber(today);
-      const tableNum = activeOrderTable === 'Parcel' ? 'Parcel' : (activeOrderTable + tableSuffix);
-      const sectionVal = activeOrderTable === 'Parcel' ? 'Parcel' : activeOrderSection;
-
-      const newLocalOrder = {
-        id: localId,
-        token_number: nextToken,
-        waiter_id: selectedWaiterId || null,
-        waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-        table_number: tableNum,
-        section: sectionVal,
-        payment_method: paymentMethod,
-        total_amount: calculatedTotal,
-        status: 'accepted',
-        order_date: today,
-        created_at: new Date().toISOString(),
-        order_items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      };
-
-      savedOrder = newLocalOrder;
-      const newOngoing = [newLocalOrder, ...ongoingOrders];
-      setOngoingOrders(newOngoing);
-      localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(newOngoing));
-
-      queueOfflineAction({
-        type: 'CREATE_ORDER',
-        localId: localId,
-        order: {
-          token_number: nextToken,
-          waiter_id: selectedWaiterId || null,
-          waiter_name: selectedWaiterId ? waiterList.find(w => w.id === selectedWaiterId)?.name : 'Self Service',
-          table_number: tableNum,
-          section: sectionVal,
-          payment_method: paymentMethod,
-          total_amount: calculatedTotal,
-          status: 'accepted',
-          order_date: today
-        },
-        items: posCart.map(item => ({
-          product_id: item.product.id,
-          product_name: item.product.name,
-          variant: item.variant,
-          quantity: item.quantity,
-          rate: item.rate,
-          subtotal: item.subtotal
-        }))
-      });
-    }
-
-    setDirectCheckoutOrder(savedOrder);
-    clearPOSCart();
-    setActiveOrderTable(null);
-    setActiveParcelId(null);
-    setSelectedOngoingOrder(null);
-  };
-
   const handleTableCheckoutAction = async () => {
     if (posCart.length === 0 && selectedOngoingOrder) {
       resetCheckoutExtras(true);
@@ -2531,11 +1934,6 @@ export default function AdminPanel({ onLogout }) {
 
     const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
     const today = getLocalDateString();
-
-    if (!isAvailable()) {
-      await handleTableCheckoutActionOffline(calculatedTotal, today);
-      return;
-    }
 
     let nextToken = null;
     try {
@@ -2628,7 +2026,7 @@ export default function AdminPanel({ onLogout }) {
       fetchOngoingOrders();
     } catch (err) {
       console.error(err);
-      await handleTableCheckoutActionOffline(calculatedTotal, today, nextToken);
+      triggerNetworkAlert('error', 'Checkout error: ' + err.message);
     }
   };
 
@@ -2646,11 +2044,6 @@ export default function AdminPanel({ onLogout }) {
     if (posCart.length === 0) return;
     const calculatedTotal = posCart.reduce((sum, item) => sum + item.subtotal, 0);
     const today = getLocalDateString();
-
-    if (!isAvailable()) {
-      await handleParcelCheckoutActionOffline(calculatedTotal, today);
-      return;
-    }
 
     let nextToken = null;
     try {
@@ -2742,43 +2135,8 @@ export default function AdminPanel({ onLogout }) {
       fetchOngoingOrders();
     } catch (err) {
       console.error(err);
-      await handleParcelCheckoutActionOffline(calculatedTotal, today, nextToken);
+      triggerNetworkAlert('error', 'Parcel checkout error: ' + err.message);
     }
-  };
-
-  const submitDirectCheckoutOffline = (calculatedTotal, savePaymentMethod, noPrint = false) => {
-    const today = getLocalDateString();
-
-    // Remove from ongoing view (parcel/direct orders disappear on completion)
-    const updatedOngoingOrders = ongoingOrders.filter(o => o.id !== directCheckoutOrder.id);
-    setOngoingOrders(updatedOngoingOrders);
-    localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
-
-    queueOfflineAction({
-      type: 'COMPLETE_ORDER',
-      orderId: directCheckoutOrder.id,
-      payment_method: savePaymentMethod,
-      order_date: today
-    });
-
-    void saveCustomerIfProvided(customerName, customerPhone);
-    void applyAutomaticInventoryDeduction(directCheckoutOrder.order_items || []);
-
-    if (!noPrint) {
-      const orderForPrint = {
-        ...directCheckoutOrder,
-        status: 'completed',
-        payment_method: savePaymentMethod,
-        order_date: today
-      };
-      void triggerReceiptPrint(orderForPrint, directCheckoutOrder.order_items || []);
-    }
-
-    setDirectCheckoutOrder(null);
-    resetCheckoutExtras();
-    fetchOngoingOrders();
-    fetchRevenueData();
-    fetchHistoryData();
   };
 
   // Helper: get current local time as human-readable string for "Time Completed"
@@ -2812,7 +2170,8 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const resolveCheckoutData = (rawSubtotal, isParcelOrTakeaway = false, overrideMethod = null) => {
-    const activeMethod = overrideMethod || paymentMethod;
+    const safeOverride = typeof overrideMethod === 'string' && overrideMethod.trim() ? overrideMethod.trim() : null;
+    const activeMethod = safeOverride || paymentMethod;
     const math = computeBillTotals({
       subtotal: rawSubtotal,
       containerCharge: isParcelOrTakeaway ? Number(containerCharge || 0) : 0,
@@ -3097,13 +2456,14 @@ export default function AdminPanel({ onLogout }) {
 
   const submitDirectCheckout = async (overrideMethod = null) => {
     if (!directCheckoutOrder) return;
+    const safeOverride = typeof overrideMethod === 'string' && overrideMethod.trim() ? overrideMethod.trim() : null;
     const isParcelOrTakeaway =
       directCheckoutOrder.table_number === 'Parcel' ||
       directCheckoutOrder.table_number === 'Takeaway' ||
       directCheckoutOrder.section === 'Parcel' ||
       directCheckoutOrder.section === 'Takeaway';
     const rawSubtotal = Number(directCheckoutOrder.subtotal ?? directCheckoutOrder.total_amount);
-    const resolved = resolveCheckoutData(rawSubtotal, isParcelOrTakeaway, overrideMethod);
+    const resolved = resolveCheckoutData(rawSubtotal, isParcelOrTakeaway, safeOverride);
     if (!resolved) return;
 
     const today = getLocalDateString();
@@ -3406,6 +2766,7 @@ export default function AdminPanel({ onLogout }) {
 
   const saveOngoingOrderChanges = async (kotCancelChoice = null) => {
     if (!selectedOngoingOrder) return;
+    const cleanKotChoice = typeof kotCancelChoice === 'string' ? kotCancelChoice : null;
     try {
       const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
 
@@ -3434,7 +2795,7 @@ export default function AdminPanel({ onLogout }) {
       }
       const cancelledKotItems = getKOTRemovedDiff(ongoingOrderItems, originalOrderItems, products);
 
-      if (kotCancelChoice === null && (cancelledKotItems.length > 0 || ongoingOrderItems.length === 0)) {
+      if (cleanKotChoice === null && (cancelledKotItems.length > 0 || ongoingOrderItems.length === 0)) {
         setCancelledKotChoiceModal({
           source: 'ongoing_save',
           removedItems: cancelledKotItems,
@@ -3447,7 +2808,7 @@ export default function AdminPanel({ onLogout }) {
       }
 
       if (ongoingOrderItems.length === 0) {
-        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', kotCancelChoice === 'print');
+        await executeCancelOrder(selectedOngoingOrder, 'All items taken back', cleanKotChoice === 'print');
         return;
       }
 
@@ -3504,7 +2865,7 @@ export default function AdminPanel({ onLogout }) {
       // 4. Trigger added KOT and (if requested) cancellation KOT print
       await emitKotSlips({
         addedItems: kotItemsToPrint,
-        removedItems: kotCancelChoice === 'print' ? cancelledKotItems : [],
+        removedItems: cleanKotChoice === 'print' ? cancelledKotItems : [],
         token: selectedOngoingOrder.token_number,
         table: selectedOngoingOrder.table_number,
         section: selectedOngoingOrder.section,
@@ -3584,73 +2945,6 @@ export default function AdminPanel({ onLogout }) {
     } else {
       triggerNetworkAlert('error', "No KOT items in this order!");
     }
-  };
-
-  const checkoutOngoingOrderOffline = () => {
-    if (!selectedOngoingOrder) return;
-    const calculatedTotal = ongoingOrderItems.reduce((sum, item) => sum + item.subtotal, 0);
-    const today = getLocalDateString();
-
-    const savePaymentMethod = paymentMethod === 'Split'
-      ? `Split (Cash: ${parseFloat(splitCashAmount) || 0}, Online: ${parseFloat(splitOnlineAmount) || 0})`
-      : paymentMethod;
-
-    const orderForPrint = {
-      ...selectedOngoingOrder,
-      status: 'completed',
-      total_amount: calculatedTotal,
-      payment_method: savePaymentMethod,
-      order_date: today
-    };
-
-    // Update local ongoing orders list: mark as completed
-    const updatedOngoingOrders = ongoingOrders.map(o => {
-      if (o.id === selectedOngoingOrder.id) {
-        return {
-          ...o,
-          status: 'completed',
-          total_amount: calculatedTotal,
-          payment_method: savePaymentMethod,
-          order_date: today,
-          order_items: ongoingOrderItems
-        };
-      }
-      return o;
-    });
-    setOngoingOrders(updatedOngoingOrders);
-    localStorage.setItem('chowpati_cache_ongoing_orders', JSON.stringify(updatedOngoingOrders));
-
-    // Queue: UPDATE_ORDER items then COMPLETE_ORDER
-    queueOfflineAction({
-      type: 'UPDATE_ORDER',
-      orderId: selectedOngoingOrder.id,
-      total_amount: calculatedTotal,
-      items: ongoingOrderItems.map(item => ({
-        product_id: item.product_id,
-        product_name: item.product_name,
-        variant: item.variant,
-        quantity: item.quantity,
-        rate: item.rate,
-        subtotal: item.subtotal
-      }))
-    });
-    queueOfflineAction({
-      type: 'COMPLETE_ORDER',
-      orderId: selectedOngoingOrder.id,
-      payment_method: savePaymentMethod,
-      order_date: today
-    });
-
-    // Print bill
-    triggerReceiptPrint(orderForPrint, ongoingOrderItems);
-    triggerNetworkAlert('success', "Table checked out! (Offline — will sync when reconnected)");
-
-    setDirectCheckoutOrder(null);
-    resetCheckoutExtras();
-    setSelectedOngoingOrder(null);
-    fetchOngoingOrders();
-    fetchRevenueData();
-    fetchHistoryData();
   };
 
   const checkoutOngoingOrder = async () => {
@@ -4088,6 +3382,7 @@ export default function AdminPanel({ onLogout }) {
     const cached = localStorage.getItem(`chowpati_cache_revenue_${today}`);
     if (cached) {
       const revData = JSON.parse(cached);
+      setAllReportOrders(revData.orders || []);
       setRevenueOrders(revData.orders || []);
       setRevenueExpenses(revData.expenses || []);
     }
@@ -4529,6 +3824,7 @@ export default function AdminPanel({ onLogout }) {
     const sec = mode === 'ongoing' ? (selectedOngoingOrder?.section || activePricingSection) : activePricingSection;
     const portions = getDishPortions(product, sec);
     if (portions.length > 1) {
+      setFocusedPortionIdx(0);
       setPortionPickerState({ product, mode, sectionName: sec });
       return;
     }
@@ -4561,12 +3857,27 @@ export default function AdminPanel({ onLogout }) {
 
   useEffect(() => {
     if (!portionPickerState?.product) return;
+    setFocusedPortionIdx(0);
+    focusedPortionIdxRef.current = 0;
     const portions = getDishPortions(portionPickerState.product, portionPickerState.sectionName || '');
+    const mode = portionPickerState.mode;
     const onPortionKey = (e) => {
       const key = e.key.toLowerCase();
-      if (key === 'enter' || key === 'f') {
+      if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) {
         e.preventDefault();
-        confirmPortionRef.current(portions[0]?.key || 'Full');
+        e.stopPropagation();
+        const dir = key.replace('arrow', '');
+        const nextIdx = movePortionPickerCursor(focusedPortionIdxRef.current, dir, portions.length, 2);
+        focusedPortionIdxRef.current = nextIdx;
+        setFocusedPortionIdx(nextIdx);
+      } else if (key === 'enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const picked = portions[focusedPortionIdxRef.current]?.key || portions[0]?.key || 'Full';
+        confirmPortionRef.current(picked);
+      } else if (key === 'f' && portions.some(p => p.key === 'Full')) {
+        e.preventDefault();
+        confirmPortionRef.current('Full');
       } else if (key === 'h' && portions.some(p => p.key === 'Half')) {
         e.preventDefault();
         confirmPortionRef.current('Half');
@@ -4578,7 +3889,11 @@ export default function AdminPanel({ onLogout }) {
         }
       } else if (key === 'escape') {
         e.preventDefault();
+        e.stopPropagation();
         setPortionPickerState(null);
+        if (mode === 'pos') {
+          setTimeout(() => posSearchInputRef.current?.focus(), 20);
+        }
       }
     };
     window.addEventListener('keydown', onPortionKey);
@@ -5527,35 +4842,6 @@ export default function AdminPanel({ onLogout }) {
   // Deleted updatePassword
 
   // Grocery Inventory CRUD handlers
-  const saveGroceryOffline = (payload) => {
-    let updatedList = [];
-    if (editingGrocery) {
-      updatedList = groceryItems.map(g => g.id === editingGrocery.id ? { ...g, ...payload } : g);
-      queueOfflineAction({
-        type: 'UPDATE_GROCERY',
-        id: editingGrocery.id,
-        payload
-      });
-    } else {
-      const localId = 'local_grocery_' + Date.now();
-      const newLocal = { id: localId, ...payload, created_at: new Date().toISOString() };
-      updatedList = [newLocal, ...groceryItems];
-      queueOfflineAction({
-        type: 'CREATE_GROCERY',
-        localId,
-        payload
-      });
-    }
-
-    setGroceryItems(updatedList);
-    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
-
-    setGroceryForm({ item_name: '', unit: 'kg', current_stock: '', threshold_red: '', threshold_yellow: '', grocery_group: 'Grocery' });
-    setEditingGrocery(null);
-    setShowGroceryModal(false);
-    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
-  };
-
   const saveGrocery = async (e) => {
     e.preventDefault();
     if (!groceryForm.item_name || !groceryForm.current_stock) return;
@@ -5568,11 +4854,6 @@ export default function AdminPanel({ onLogout }) {
       threshold_yellow: parseFloat(groceryForm.threshold_yellow || 0),
       grocery_group: groceryForm.grocery_group || 'Grocery'
     };
-
-    if (!isAvailable()) {
-      saveGroceryOffline(payload);
-      return;
-    }
 
     try {
       if (editingGrocery) {
@@ -5587,23 +4868,8 @@ export default function AdminPanel({ onLogout }) {
       fetchGrocery();
     } catch (err) {
       console.error(err);
-      saveGroceryOffline(payload);
+      triggerNetworkAlert('error', 'Failed saving grocery item: ' + err.message);
     }
-  };
-
-  const handleAddNewStockOffline = (item, newStock) => {
-    const updatedList = groceryItems.map(g => g.id === item.id ? { ...g, current_stock: newStock } : g);
-    setGroceryItems(updatedList);
-    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
-
-    queueOfflineAction({
-      type: 'UPDATE_GROCERY',
-      id: item.id,
-      payload: { current_stock: newStock }
-    });
-
-    setAddedStockInputs(prev => ({ ...prev, [item.id]: '' }));
-    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
   };
 
   const handleAddNewStock = async (item, mode = 'add') => {
@@ -5613,11 +4879,6 @@ export default function AdminPanel({ onLogout }) {
     const newStock = Math.round((Number(item.current_stock) + signedDelta) * 1000) / 1000;
     if (newStock < 0) {
       triggerNetworkAlert('error', "Stock level cannot be reduced below zero!");
-      return;
-    }
-
-    if (!isAvailable()) {
-      handleAddNewStockOffline(item, newStock);
       return;
     }
 
@@ -5633,34 +4894,17 @@ export default function AdminPanel({ onLogout }) {
       fetchGrocery();
     } catch (err) {
       console.error("Error updating stock:", err);
-      handleAddNewStockOffline(item, newStock);
+      triggerNetworkAlert('error', 'Failed updating stock: ' + err.message);
     }
-  };
-
-  const deleteGroceryOffline = (id) => {
-    const updatedList = groceryItems.filter(g => g.id !== id);
-    setGroceryItems(updatedList);
-    localStorage.setItem('chowpati_cache_grocery', JSON.stringify(updatedList));
-
-    queueOfflineAction({
-      type: 'DELETE_GROCERY',
-      id
-    });
-    // Do NOT call fetchGrocery() here — it would reload from cache and overwrite the local state we just set
   };
 
   const deleteGrocery = async (id) => {
-    if (!isAvailable()) {
-      deleteGroceryOffline(id);
-      return;
-    }
-
     try {
       await supabase.from('grocery_inventory').delete().eq('id', id);
       fetchGrocery();
     } catch (err) {
       console.error(err);
-      deleteGroceryOffline(id);
+      triggerNetworkAlert('error', 'Failed deleting grocery item: ' + err.message);
     }
   };
 
@@ -5766,31 +5010,6 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const saveExpenseOffline = (expenseData) => {
-    const localId = 'local_expense_' + Date.now();
-    const newLocalExpense = {
-      id: localId,
-      ...expenseData,
-      created_at: new Date().toISOString()
-    };
-
-    // Update local state immediately — do NOT call fetchExpenses() or it will reload cache overwriting the local change
-    const newExpensesList = [newLocalExpense, ...expenses];
-    setExpenses(newExpensesList);
-    localStorage.setItem('chowpati_cache_expenses', JSON.stringify(newExpensesList));
-
-    queueOfflineAction({
-      type: 'CREATE_EXPENSE',
-      localId: localId,
-      expense: expenseData
-    });
-
-    setExpenseForm({ expense_name: '', amount: '', payment_type: 'Cash' });
-    // Update revenue dashboard with this offline expense applied to local state
-    fetchRevenueData();
-    fetchHistoryData();
-  };
-
   const handleSaveTaxAndFees = async (e) => {
     e.preventDefault();
     await supabase.from('settings').update({
@@ -5871,27 +5090,7 @@ export default function AdminPanel({ onLogout }) {
     }
   };
 
-  const deleteExpenseOffline = (id) => {
-    // Update local state immediately — do NOT call fetchExpenses() or it reloads cache overwriting the deletion
-    const newExpensesList = expenses.filter(e => e.id !== id);
-    setExpenses(newExpensesList);
-    localStorage.setItem('chowpati_cache_expenses', JSON.stringify(newExpensesList));
-
-    queueOfflineAction({
-      type: 'DELETE_EXPENSE',
-      id: id
-    });
-
-    fetchRevenueData();
-    fetchHistoryData();
-  };
-
   const deleteExpense = async (id) => {
-    if (!isAvailable()) {
-      deleteExpenseOffline(id);
-      return;
-    }
-
     try {
       await supabase.from('expenses').delete().eq('id', id);
       fetchExpenses();
@@ -5899,7 +5098,7 @@ export default function AdminPanel({ onLogout }) {
       fetchHistoryData();
     } catch (err) {
       console.error(err);
-      deleteExpenseOffline(id);
+      triggerNetworkAlert('error', 'Failed deleting expense: ' + err.message);
     }
   };
 
@@ -10635,7 +9834,7 @@ export default function AdminPanel({ onLogout }) {
                 {/* Visual Action Buttons */}
                 <div style={{ marginTop: '16px', borderTop: '1px solid var(--border)', paddingTop: '12px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <div style={{ display: 'flex', gap: '8px' }}>
-                    <button className="btn btn-kot btn-sm" style={{ flex: 1 }} onClick={saveOngoingOrderChanges}>
+                    <button className="btn btn-kot btn-sm" style={{ flex: 1 }} onClick={() => saveOngoingOrderChanges(null)}>
                       Save &amp; Print KOT
                     </button>
                     <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={checkoutOngoingOrder}>
@@ -10796,7 +9995,7 @@ export default function AdminPanel({ onLogout }) {
               </button>
               <button
                 className="btn btn-primary btn-sm"
-                onClick={submitDirectCheckout}
+                onClick={() => submitDirectCheckout()}
                 style={{ flex: 1 }}
               >
                 <Printer size={14} /> {directCheckoutOrder.is_takeaway_combo ? 'Settle (Bill + KOT)' : 'Print & Check Out'}
@@ -11352,6 +10551,7 @@ export default function AdminPanel({ onLogout }) {
           if (pendingTabName === 'history') {
             fetchHistoryData();
           } else if (pendingTabName === 'revenue') {
+            setReportsOpenNonce(n => n + 1);
             fetchRevenueData();
           } else if (pendingTabName === 'expenses') {
             fetchExpenses();
@@ -11678,13 +10878,498 @@ export default function AdminPanel({ onLogout }) {
                 <button
                   key={por.key}
                   type="button"
-                  className="portion-choice-btn"
+                  className={`portion-choice-btn${focusedPortionIdx === idx ? ' active' : ''}`}
+                  onMouseEnter={() => setFocusedPortionIdx(idx)}
                   onClick={() => confirmPortionSelection(por.key)}
                 >
                   <span className="portion-choice-title">{por.label}</span>
                   <span className="portion-choice-price">₹{por.rate}</span>
                   <span className="portion-choice-hint">
-                    Press {por.key === 'Full' ? 'F / Enter' : por.key === 'Half' ? 'H' : idx + 1}
+                    {focusedPortionIdx === idx
+                      ? 'Press Enter to Add'
+                      : `Arrows / ${por.key === 'Full' ? 'F' : por.key === 'Half' ? 'H' : idx + 1}`}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- ADD / EDIT DISH MODAL (SETTINGS) -------------------- */}
+      {isDishModalOpen && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1200 }}
+          onClick={() => setIsDishModalOpen(false)}
+        >
+          <div className="modal-content" style={{ maxWidth: '520px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '14px' }}>
+              <h3 className="modal-title" style={{ margin: 0 }}>
+                {editingProduct ? `Edit Dish ${editingProduct.serial_number}` : 'Add New Dish'}
+              </h3>
+              <button type="button" className="modal-close" onClick={() => setIsDishModalOpen(false)}>✕</button>
+            </div>
+
+            <form onSubmit={saveProduct} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 120px', gap: '10px' }}>
+                <div>
+                  <label className="form-label">Dish Name</label>
+                  <input
+                    type="text"
+                    className="input-field"
+                    value={productForm.name}
+                    onChange={e => setProductForm({ ...productForm, name: e.target.value })}
+                    required
+                    autoFocus
+                    placeholder="e.g. Paneer Tikka Masala"
+                  />
+                </div>
+                <div>
+                  <label className="form-label">Serial #</label>
+                  <input
+                    type="text"
+                    className="input-field tabular-nums"
+                    value={productForm.serial_number}
+                    onChange={e => setProductForm({ ...productForm, serial_number: e.target.value })}
+                    required
+                    placeholder="151"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                  <label className="form-label" style={{ margin: 0 }}>Category</label>
+                  <button
+                    type="button"
+                    onClick={() => setShowModalQuickDept(v => !v)}
+                    style={{ border: 'none', background: 'transparent', color: 'var(--primary)', fontSize: '0.76rem', fontWeight: 700, cursor: 'pointer', padding: 0 }}
+                  >
+                    {showModalQuickDept ? 'Cancel' : '+ New Category'}
+                  </button>
+                </div>
+                {showModalQuickDept ? (
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="e.g. South Indian, Fast Food"
+                      value={modalQuickDeptInput}
+                      onChange={e => setModalQuickDeptInput(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-dark btn-sm"
+                      onClick={() => {
+                        const created = addDepartment(modalQuickDeptInput);
+                        if (created) {
+                          setProductForm(prev => ({ ...prev, department: created }));
+                          setModalQuickDeptInput('');
+                          setShowModalQuickDept(false);
+                        }
+                      }}
+                    >
+                      Create
+                    </button>
+                  </div>
+                ) : (
+                  <select
+                    className="input-field"
+                    value={productForm.department || 'General'}
+                    onChange={e => setProductForm({ ...productForm, department: e.target.value })}
+                  >
+                    {departmentsList.map(d => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <div>
+                <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Dietary Food Type</label>
+                <div className="diet-filter-bar" style={{ display: 'inline-flex' }}>
+                  {['Veg', 'Non-Veg', 'Egg'].map(opt => {
+                    const cls = opt === 'Veg' ? 'diet-pill-veg' : opt === 'Non-Veg' ? 'diet-pill-nonveg' : 'diet-pill-egg';
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={`diet-filter-pill ${cls} ${productForm.food_type === opt ? 'active' : ''}`}
+                        onClick={() => setProductForm({ ...productForm, food_type: opt })}
+                      >
+                        <FoodTypeMark type={opt} />
+                        <span>{opt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="form-label" style={{ marginBottom: '6px', display: 'block' }}>Portion &amp; Pricing</label>
+                <div style={{ display: 'flex', gap: '16px', marginBottom: '8px' }}>
+                  <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.86rem' }}>
+                    <input
+                      type="radio"
+                      name="modalPricingMode"
+                      checked={pricingMode === 'single'}
+                      onChange={() => {
+                        setPricingMode('single');
+                        setProductForm(prev => ({ ...prev, rate_half: '' }));
+                      }}
+                      style={{ marginRight: '6px' }}
+                    />
+                    Single Price
+                  </label>
+                  <label style={{ display: 'flex', alignItems: 'center', cursor: 'pointer', fontSize: '0.86rem' }}>
+                    <input
+                      type="radio"
+                      name="modalPricingMode"
+                      checked={pricingMode === 'double'}
+                      onChange={() => setPricingMode('double')}
+                      style={{ marginRight: '6px' }}
+                    />
+                    Half &amp; Full Plate
+                  </label>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: pricingMode === 'double' ? '1fr 1fr' : '1fr', gap: '10px' }}>
+                  <div>
+                    <label className="form-label">{pricingMode === 'single' ? 'Rate (₹)' : 'Full Plate Rate (₹)'}</label>
+                    <input
+                      type="number"
+                      className="input-field"
+                      value={productForm.rate_full}
+                      onChange={e => setProductForm({ ...productForm, rate_full: e.target.value })}
+                      required
+                      placeholder="e.g. 240"
+                    />
+                  </div>
+                  {pricingMode === 'double' && (
+                    <div>
+                      <label className="form-label">Half Plate Rate (₹)</label>
+                      <input
+                        type="number"
+                        className="input-field"
+                        value={productForm.rate_half}
+                        onChange={e => setProductForm({ ...productForm, rate_half: e.target.value })}
+                        required
+                        placeholder="e.g. 140"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {/* Optional 2 Custom Key/Value Portions (Goal 7) */}
+                <div style={{ marginTop: '10px', padding: '10px', borderRadius: '8px', background: '#f8fafc', border: '1px dashed var(--border)' }}>
+                  <div style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', marginBottom: '6px' }}>
+                    Optional Extra Portion Sizes (Up to 2 · Key &amp; Rate)
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: '8px', marginBottom: '6px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Option 1 Name (e.g. Family / Quarter)"
+                      value={productForm.custom1_label || ''}
+                      onChange={e => setProductForm({ ...productForm, custom1_label: e.target.value })}
+                      style={{ padding: '6px 8px', fontSize: '0.82rem' }}
+                    />
+                    <input
+                      type="number"
+                      min="1"
+                      className="input-field"
+                      placeholder="₹ Rate"
+                      value={productForm.custom1_rate || ''}
+                      onChange={e => setProductForm({ ...productForm, custom1_rate: e.target.value })}
+                      style={{ padding: '6px 8px', fontSize: '0.82rem' }}
+                    />
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: '8px' }}>
+                    <input
+                      type="text"
+                      className="input-field"
+                      placeholder="Option 2 Name (e.g. Jumbo / Medium)"
+                      value={productForm.custom2_label || ''}
+                      onChange={e => setProductForm({ ...productForm, custom2_label: e.target.value })}
+                      style={{ padding: '6px 8px', fontSize: '0.82rem' }}
+                    />
+                    <input
+                      type="number"
+                      min="1"
+                      className="input-field"
+                      placeholder="₹ Rate"
+                      value={productForm.custom2_rate || ''}
+                      onChange={e => setProductForm({ ...productForm, custom2_rate: e.target.value })}
+                      style={{ padding: '6px 8px', fontSize: '0.82rem' }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+                {/* Optional Section Rate Overrides inside Dish Modal */}
+                <div style={{ marginTop: '10px', padding: '10px', borderRadius: '8px', background: '#f0fdfa', border: '1px dashed #99f6e4' }}>
+                  <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#0f766e', marginBottom: '6px' }}>
+                    Optional Section Rate Overrides (Leave blank to use Base Rate)
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '140px', overflowY: 'auto' }}>
+                    {Array.from(new Set([...getSectionsList(), 'Parcel', 'Takeaway'])).map(sec => {
+                      const ov = productForm.section_rates?.[sec] || {};
+                      const updateSecField = (field, val) => {
+                        const num = val === '' ? '' : Number(val);
+                        setProductForm(prev => {
+                          const nextRates = { ...(prev.section_rates || {}) };
+                          const secObj = { ...(nextRates[sec] || {}) };
+                          if (num === '' || !Number.isFinite(num) || num <= 0) delete secObj[field];
+                          else secObj[field] = num;
+                          if (Object.keys(secObj).length === 0) delete nextRates[sec];
+                          else nextRates[sec] = secObj;
+                          return { ...prev, section_rates: nextRates };
+                        });
+                      };
+                      return (
+                        <div key={sec} style={{ display: 'grid', gridTemplateColumns: '95px 1fr 1fr', gap: '6px', alignItems: 'center' }}>
+                          <span style={{ fontSize: '0.76rem', fontWeight: 700, color: '#134e4a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sec}</span>
+                          <input
+                            type="number"
+                            min="1"
+                            className="input-field tabular-nums"
+                            placeholder={`Full ₹${productForm.rate_full || '-'}`}
+                            value={ov.rate_full ?? ''}
+                            onChange={e => updateSecField('rate_full', e.target.value)}
+                            style={{ padding: '4px 6px', fontSize: '0.76rem', margin: 0 }}
+                          />
+                          {pricingMode === 'double' ? (
+                            <input
+                              type="number"
+                              min="1"
+                              className="input-field tabular-nums"
+                              placeholder={`Half ₹${productForm.rate_half || '-'}`}
+                              value={ov.rate_half ?? ''}
+                              onChange={e => updateSecField('rate_half', e.target.value)}
+                              style={{ padding: '4px 6px', fontSize: '0.76rem', margin: 0 }}
+                            />
+                          ) : <div />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+              <div style={{ display: 'flex', gap: '20px', paddingTop: '4px' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '0.86rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={productForm.is_best_selling}
+                    onChange={e => setProductForm({ ...productForm, is_best_selling: e.target.checked })}
+                  />
+                  Pin to Best Sellers
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '0.86rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={productForm.print_kot !== false}
+                    onChange={e => setProductForm({ ...productForm, print_kot: e.target.checked })}
+                  />
+                  Print Kitchen KOT
+                </label>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px', paddingTop: '12px', borderTop: '1px solid var(--border)' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setIsDishModalOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary">
+                  {editingProduct ? 'Save Dish Changes' : 'Add Dish to Menu'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- DELETE CATEGORY POP-UP & CONFIRMATION POP-UP -------------------- */}
+      {categoryDeleteModal && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1250 }}
+          onClick={() => setCategoryDeleteModal(null)}
+        >
+          <div className="modal-content" style={{ maxWidth: '410px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            {categoryDeleteModal.step === 1 ? (
+              <>
+                <div className="modal-header" style={{ marginBottom: '12px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <span style={{ width: '34px', height: '34px', borderRadius: '8px', background: '#fee2e2', color: '#dc2626', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>
+                      <Trash2 size={17} />
+                    </span>
+                    <h3 className="modal-title" style={{ margin: 0, fontSize: '1.05rem' }}>
+                      Delete Category
+                    </h3>
+                  </div>
+                  <button type="button" className="modal-close" onClick={() => setCategoryDeleteModal(null)}>✕</button>
+                </div>
+
+                <div style={{ fontSize: '0.9rem', color: 'var(--text-main)', lineHeight: 1.5 }}>
+                  Selected category: <strong>&ldquo;{categoryDeleteModal.name}&rdquo;</strong>
+                </div>
+                <div style={{ marginTop: '10px', padding: '10px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  {categoryDeleteModal.count > 0
+              <ArrowRight size={20} style={{ color: 'var(--text-muted)' }} />
+
+              <div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>To Table</div>
+                <div style={{ fontWeight: '700', fontSize: '1.15rem', color: '#16a34a', marginTop: '2px' }}>
+                  Table {adminMoveModalData.destTable}
+                </div>
+                <span style={{ fontSize: '0.75rem', background: adminMoveModalData.isDestOccupied ? '#fef08a' : '#dcfce7', color: adminMoveModalData.isDestOccupied ? '#854d0e' : '#166534', padding: '2px 6px', borderRadius: '4px', fontWeight: '600' }}>
+                  {adminMoveModalData.destSection} {adminMoveModalData.isDestOccupied ? '(Merge)' : '(Free)'}
+                </span>
+              </div>
+            </div>
+
+            {adminMoveModalData.isDestOccupied && (
+              <div style={{ fontSize: '0.8rem', background: '#fef3c7', color: '#92400e', padding: '8px 12px', borderRadius: '8px', marginBottom: '12px', textAlign: 'left' }}>
+                <strong>Note:</strong> Table {adminMoveModalData.destTable} ({adminMoveModalData.destSection}) is currently occupied. Moving will add/merge the order items into Table {adminMoveModalData.destTable}.
+              </div>
+            )}
+
+            {adminMoveModalData.sourceSection !== adminMoveModalData.destSection && (
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 12px', borderRadius: '8px', background: '#f8fafc', border: '1px solid var(--border)', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-main)', marginBottom: '14px', textAlign: 'left', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(adminMoveModalData.repriceToDestSection)}
+                  onChange={(e) => setAdminMoveModalData(prev => ({ ...prev, repriceToDestSection: e.target.checked }))}
+                />
+                <span>Recalculate bill items from {adminMoveModalData.sourceSection} to {adminMoveModalData.destSection} section rates</span>
+              </label>
+            )}
+
+            <div style={{ display: 'flex', gap: '12px', justifyContent: 'center' }}>
+              <button
+                className="btn btn-secondary"
+                style={{ flex: 1, padding: '10px 16px' }}
+                onClick={() => setAdminMoveModalData(null)}
+                disabled={isExecutingAdminMove}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                style={{ flex: 1 }}
+                onClick={confirmAdminMoveTable}
+                disabled={isExecutingAdminMove}
+              >
+                {isExecutingAdminMove ? 'Moving...' : 'Move Table'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- PRE-BILLED RED TABLE ACTION MODAL -------------------- */}
+      {preBilledTablePrompt?.order && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1200 }}
+          onClick={() => setPreBilledTablePrompt(null)}
+        >
+          <div className="modal-content" style={{ maxWidth: '410px', padding: '24px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '12px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '0.72rem', fontWeight: 800, background: '#dc2626', color: '#fff', padding: '3px 8px', borderRadius: '6px' }}>
+                  PRE-BILLED
+                </span>
+                <h3 className="modal-title" style={{ margin: 0 }}>
+                  Table {preBilledTablePrompt.table} ({preBilledTablePrompt.section})
+                </h3>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setPreBilledTablePrompt(null)}>✕</button>
+            </div>
+
+            <div style={{ background: '#fff1f2', border: '1px solid #fecaca', borderRadius: '10px', padding: '12px 14px', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <div style={{ fontWeight: 700, fontSize: '0.9rem', color: '#991b1b' }}>
+                  Token #{preBilledTablePrompt.order.token_number}
+                </div>
+                {preBilledTablePrompt.order.customer_name && (
+                  <div style={{ fontSize: '0.78rem', color: '#7f1d1d', marginTop: '2px' }}>
+                    Guest: {preBilledTablePrompt.order.customer_name} {preBilledTablePrompt.order.customer_phone ? `(${preBilledTablePrompt.order.customer_phone})` : ''}
+                  </div>
+                )}
+              </div>
+              <div className="tabular-nums" style={{ fontSize: '1.25rem', fontWeight: 800, color: '#b91c1c' }}>
+                ₹{preBilledTablePrompt.order.total_amount}
+              </div>
+            </div>
+
+            <p style={{ margin: '0 0 16px 0', fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+              A Pre-Bill has been printed for this table. Choose whether to edit items or proceed to settle payment:
+            </p>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => openPreBilledEdit(preBilledTablePrompt.order, preBilledTablePrompt.table, preBilledTablePrompt.section)}
+              >
+                <Edit2 size={14} /> Edit Order (E)
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                autoFocus
+                onClick={() => openPreBilledSettle(preBilledTablePrompt.order)}
+              >
+                <CreditCard size={14} /> Settle Bill (S)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* -------------------- PORTION SELECTOR POPUP (DYNAMIC ALL PORTIONS) -------------------- */}
+      {portionPickerState?.product && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 1200 }}
+          onClick={() => setPortionPickerState(null)}
+        >
+          <div className="modal-content portion-modal-card" onClick={e => e.stopPropagation()}>
+            <div className="modal-header" style={{ marginBottom: '6px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <FoodTypeMark type={portionPickerState.product.food_type} />
+                <h3 className="modal-title" style={{ margin: 0, fontSize: '1.08rem' }}>
+                  {portionPickerState.product.name}
+                </h3>
+                <span className="tabular-nums" style={{ fontSize: '0.74rem', fontWeight: 700, color: 'var(--text-muted)', background: '#f1f5f9', padding: '2px 7px', borderRadius: '5px' }}>
+                  {portionPickerState.product.serial_number}
+                </span>
+              </div>
+              <button type="button" className="modal-close" onClick={() => setPortionPickerState(null)}>✕</button>
+            </div>
+            <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+              Select portion size to add to order{portionPickerState.sectionName ? ` (${portionPickerState.sectionName} Rate)` : ''}:
+            </div>
+            <div className="portion-choice-grid" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+              {getDishPortions(portionPickerState.product, portionPickerState.sectionName || '').map((por, idx) => (
+                <button
+                  key={por.key}
+                  type="button"
+                  className={`portion-choice-btn${focusedPortionIdx === idx ? ' active' : ''}`}
+                  onMouseEnter={() => setFocusedPortionIdx(idx)}
+                  onClick={() => confirmPortionSelection(por.key)}
+                >
+                  <span className="portion-choice-title">{por.label}</span>
+                  <span className="portion-choice-price">₹{por.rate}</span>
+                  <span className="portion-choice-hint">
+                    {focusedPortionIdx === idx
+                      ? 'Press Enter to Add'
+                      : `Arrows / ${por.key === 'Full' ? 'F' : por.key === 'Half' ? 'H' : idx + 1}`}
                   </span>
                 </button>
               ))}

@@ -101,6 +101,12 @@ export default function ReportsPanel({
 
   useEffect(() => {
     setSelectedReportId(null);
+    if (activePresetDays !== null) {
+      const end = getTodayIst();
+      const startMs = Date.now() + 330 * 60 * 1000 - activePresetDays * 86400000;
+      setDateStart(new Date(startMs).toISOString().slice(0, 10));
+      setDateEnd(end);
+    }
   }, [resetNonce]);
 
   useEffect(() => {

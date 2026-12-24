@@ -2,6 +2,7 @@ import { Suspense } from 'react';
 import { createClient } from '@/lib/supabase/server';
 import { requireActiveRestaurantContext } from '@/lib/auth/session';
 import { MenuManagerClient } from '@/components/menu/MenuManagerClient';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 import type {
   DiningArea,
   DiningTable,
@@ -64,13 +65,7 @@ async function MenuLoader() {
 
 export default function MenuPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-[#f3f4f6] text-slate-600 text-sm">
-          Loading Menu & Floor Setup...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="terminal" />}>
       <MenuLoader />
     </Suspense>
   );

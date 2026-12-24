@@ -5,6 +5,7 @@ import {
   verifyWaiterSessionToken,
 } from '@/lib/saas/waiter-session';
 import { WaiterPanelClient } from '@/components/waiter/WaiterPanelClient';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 
 async function WaiterRelayLoader({
   searchParams,
@@ -30,24 +31,7 @@ export default function WaiterPage({
   searchParams: Promise<{ code?: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div
-          style={{
-            minHeight: '100vh',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            background: '#faf9f6',
-            color: '#64748b',
-            fontSize: '0.95rem',
-            fontWeight: 600,
-          }}
-        >
-          Loading Dominal Waiter Panel...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="waiter" />}>
       <WaiterRelayLoader searchParams={searchParams} />
     </Suspense>
   );

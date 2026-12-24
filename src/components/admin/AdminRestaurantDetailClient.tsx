@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 import {
   ArrowLeft,
   Building2,
@@ -421,11 +422,7 @@ export function AdminRestaurantDetailClient({
   }
 
   if (loading && !restaurant) {
-    return (
-      <div className="min-h-screen bg-[#F5F6FA] flex items-center justify-center text-sm text-slate-500">
-        Loading restaurant account...
-      </div>
-    );
+    return <PageSkeleton variant="admin" />;
   }
 
   if (!restaurant) {

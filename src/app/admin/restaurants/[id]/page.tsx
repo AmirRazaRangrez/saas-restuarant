@@ -2,6 +2,7 @@ import { Suspense } from 'react';
 import { redirect } from 'next/navigation';
 import { requireAuthenticatedContext } from '@/lib/auth/session';
 import { AdminRestaurantDetailClient } from '@/components/admin/AdminRestaurantDetailClient';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 
 async function RestaurantDetailGate({ params }: { params: Promise<{ id: string }> }) {
   const session = await requireAuthenticatedContext();
@@ -28,13 +29,7 @@ export default function AdminRestaurantDetailPage({
   params: Promise<{ id: string }>;
 }) {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-[#F5F6FA] text-slate-600 text-sm">
-          Loading Restaurant Details...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="admin" />}>
       <RestaurantDetailGate params={params} />
     </Suspense>
   );

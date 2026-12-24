@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server';
 import { requireActiveRestaurantContext } from '@/lib/auth/session';
 import { PlanUpgradeGate } from '@/components/shared/PlanUpgradeGate';
 import { KdsBoardClient } from '@/components/kds/KdsBoardClient';
+import { PageSkeleton } from '@/components/shared/PageSkeleton';
 import type { KitchenStation, Kot, KotItem } from '@/types/pos';
 
 async function KdsLoader() {
@@ -63,13 +64,7 @@ async function KdsLoader() {
 
 export default function KdsPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen flex items-center justify-center bg-[#0f172a] text-slate-300 text-sm">
-          Loading Kitchen Display System...
-        </div>
-      }
-    >
+    <Suspense fallback={<PageSkeleton variant="dark" />}>
       <KdsLoader />
     </Suspense>
   );
