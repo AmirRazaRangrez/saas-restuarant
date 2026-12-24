@@ -531,3 +531,77 @@ export function movePortionPickerCursor(currentIdx = 0, direction = 'right', cou
   return clamped;
 }
 
+const escapeTableRegex = (val) => String(val || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Returns all active ongoing orders belonging to `baseTableName` in `sectionName`
+ * (matching exact table e.g. "1" as well as split tables e.g. "1A", "1B", ..., "1Z"),
+ * sorted cleanly so base table precedes A, B, C...
+ */
+export function getOrdersForBaseTable(ongoingOrders = [], baseTableName, sectionName = '') {
+  const cleanBase = String(baseTableName || '').trim();
+  if (!cleanBase || !Array.isArray(ongoingOrders)) return [];
+  const regex = new RegExp(`^${escapeTableRegex(cleanBase)}[A-Z]?$`);
+  return ongoingOrders
+    .filter((o) => {
+      if (!o || o.status !== 'accepted') return false;
+      if (sectionName && o.section !== sectionName) return false;
+      return regex.test(String(o.table_number || ''));
+    })
+    .sort((a, b) => String(a.table_number || '').localeCompare(String(b.table_number || ''), undefined, { numeric: true }));
+}
+
+/**
+ * Computes the split-table plan when clicking the Split button on an occupied table card:
+ * - If only base table ("1") is occupied and "1A" is free: renames "1" -> "1A" and creates "1B".
+ * - If split tables ("1A", "1B", ...) already exist: keeps existing labels intact and creates the next letter ("1C", ...).
+ */
+export function computeSplitTablePlan(baseTableName, sectionName, ongoingOrders = []) {
+  const cleanBase = String(baseTableName || '').trim();
+  const activeOrders = getOrdersForBaseTable(ongoingOrders, cleanBase, sectionName);
+  const usedLetters = new Set();
+  let baseOrder = null;
+
+  activeOrders.forEach((o) => {
+    const tbl = String(o.table_number || '');
+    const suffix = tbl.slice(cleanBase.length);
+    if (!suffix) {
+      baseOrder = o;
+    } else if (/^[A-Z]$/.test(suffix)) {
+      usedLetters.add(suffix);
+    }
+  });
+
+  let renameOrderId = null;
+  let renameToTableNumber = null;
+  if (baseOrder && !usedLetters.has('A')) {
+    renameOrderId = baseOrder.id;
+    renameToTableNumber = `${cleanBase}A`;
+    usedLetters.add('A');
+  }
+
+  let nextSuffix = 'B';
+  if (usedLetters.size === 0) {
+    nextSuffix = 'A';
+  } else {
+    let maxCode = 64; // before 'A' (65)
+    usedLetters.forEach((ch) => {
+      const code = ch.charCodeAt(0);
+      if (code > maxCode) maxCode = code;
+    });
+    if (maxCode < 90) {
+      nextSuffix = String.fromCharCode(maxCode + 1);
+    } else {
+      const fallbackCode = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i)).find((ch) => !usedLetters.has(ch));
+      nextSuffix = fallbackCode || 'A';
+    }
+  }
+
+  return {
+    renameOrderId,
+    renameToTableNumber,
+    nextSuffix,
+    newTableNumber: `${cleanBase}${nextSuffix}`,
+  };
+}
+

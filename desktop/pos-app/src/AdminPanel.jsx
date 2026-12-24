@@ -4,7 +4,7 @@ import { getPosContext, clearSettledRelayOnServer, refreshDbFromRestore, trigger
 import { downloadSampleMenuExcel, exportMenuToExcel, parseMenuExcelBuffer } from './excelMenu';
 import { DEMO_DEPARTMENTS } from './demoMenu';
 import QRCode from 'qrcode';
-import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor, movePortionPickerCursor, buildTableSectionMap } from './cartHelpers';
+import { switchPosCartVariant, switchOngoingVariant, transferDishesBetweenOrders, getDishPortions, getPortionRate, getKOTRemovedDiff, sortPrintItemsByPriority, computeAutomaticStockDeductions, buildUpiPaymentUri, repriceItemsForSection, moveDashboardSectionCursor, movePortionPickerCursor, buildTableSectionMap, getOrdersForBaseTable, computeSplitTablePlan } from './cartHelpers';
 import ReportsPanel from './ReportsPanel';
 import CheckoutControls from './CheckoutControls';
 import CustomerLookupFields from './CustomerLookupFields';
@@ -22,6 +22,15 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import PasswordModal, { hasSqlInjectionRisk } from './PasswordModal';
+
+const SplitTableIcon = ({ size = 14 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d="M12 21v-6.2c0-2.1-.9-3.9-2.8-5.1L6.6 7.5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M12 14.8c0-2.1.9-3.9 2.8-5.1l2.6-2.2" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M3.8 8.3 6.5 4.2l3.4 3.1" fill="currentColor" />
+    <path d="M14.1 7.3 17.5 4.2l2.7 4.1" fill="currentColor" />
+  </svg>
+);
 
 const matchSearchQuery = (product, query) => {
   if (!query) return true;
@@ -1420,26 +1429,65 @@ export default function AdminPanel({ onLogout }) {
   };
 
   const getOngoingOrderForTable = (tName, sectionName) => {
-    return ongoingOrders.find(o => {
-      if (o.status !== 'accepted' || o.section !== sectionName) return false;
-      const regex = new RegExp('^' + tName + '[A-D]?$');
-      return regex.test(o.table_number);
-    });
+    return getOrdersForBaseTable(ongoingOrders, tName, sectionName)[0];
   };
 
-  const initiateAdminTableMove = (srcTable, srcSection, destTable, destSection) => {
-    if (!srcTable || !destTable || (srcTable === destTable && srcSection === destSection)) return;
+  const handleSplitTableCard = async (baseTableName, secName, clickedOrder = null, e = null) => {
+    if (e) e.stopPropagation();
+    const cleanBase = String(baseTableName || '').trim();
+    if (!cleanBase) return;
+    const plan = computeSplitTablePlan(cleanBase, secName, ongoingOrders);
+
+    if (plan.renameOrderId && plan.renameToTableNumber) {
+      const { error } = await supabase
+        .from('orders')
+        .update({ table_number: plan.renameToTableNumber })
+        .eq('id', plan.renameOrderId);
+      if (error) {
+        triggerNetworkAlert('error', 'Failed to split table: ' + error.message);
+        return;
+      }
+      setOngoingOrders(prev => prev.map(o => (
+        o.id === plan.renameOrderId ? { ...o, table_number: plan.renameToTableNumber } : o
+      )));
+      fetchOngoingOrders();
+    }
+
+    setOrderEntryMode('dinein');
+    setSelectedOngoingOrder(null);
+    setOriginalOrderItems([]);
+    setPosCart([]);
+    setTableSuffix(plan.nextSuffix);
+    setSelectedWaiterId('');
+    setCustomerName('');
+    setCustomerPhone('');
+    setSelectedTable(cleanBase);
+    setSelectedSection(secName);
+    setActiveOrderTable(cleanBase);
+    setActiveOrderSection(secName);
+    setPosSearch('');
+    triggerNetworkAlert(
+      'success',
+      plan.renameToTableNumber
+        ? `Table ${cleanBase} split into ${plan.renameToTableNumber} & ${plan.newTableNumber} (Separate Bills).`
+        : `Opening new split bill on Table ${plan.newTableNumber}.`
+    );
+  };
+
+  const initiateAdminTableMove = (srcTable, srcSection, destTable, destSection, explicitSrcOrder = null, explicitDestOrder = null) => {
+    if (!srcTable || !destTable || (srcTable === destTable && srcSection === destSection && explicitSrcOrder?.id === explicitDestOrder?.id)) return;
     
-    const srcActiveOrder = getOngoingOrderForTable(srcTable, srcSection);
+    const srcActiveOrder = explicitSrcOrder || getOngoingOrderForTable(srcTable, srcSection);
     if (!srcActiveOrder) {
       triggerNetworkAlert('error', `No active ongoing order found on Table ${srcTable} (${srcSection})`);
       return;
     }
 
-    const destActiveOrder = getOngoingOrderForTable(destTable, destSection);
+    const destActiveOrder = explicitDestOrder !== undefined ? explicitDestOrder : getOngoingOrderForTable(destTable, destSection);
 
     setAdminMoveModalData({
-      sourceTable: srcTable,
+      sourceTable: srcActiveOrder.table_number || srcTable,
+      baseSourceTable: srcTable,
       sourceSection: srcSection,
       destTable: destTable,
       destSection: destSection,
@@ -1453,22 +1501,10 @@ export default function AdminPanel({ onLogout }) {
     if (!adminMoveModalData) return;
     setIsExecutingAdminMove(true);
     try {
-      const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-      const { sourceTable, sourceSection, destTable, destSection, repriceToDestSection } = adminMoveModalData;
-
-      const { data: activeOrders, error: fetchErr } = await supabase
-        .from('orders')
-        .select('id, table_number, section')
-        .eq('order_date', today)
-        .eq('section', sourceSection)
-        .in('status', ['accepted', 'pending']);
-
-      if (fetchErr) throw fetchErr;
-
-      const matchingOrders = (activeOrders || []).filter(o => {
-        const cleanTable = o.table_number ? o.table_number.replace(/[A-D]$/, '') : '';
-        return o.table_number === sourceTable || cleanTable === sourceTable;
-      });
+      const { sourceTable, sourceSection, destTable, destSection, repriceToDestSection, sourceOrder } = adminMoveModalData;
+      const matchingOrders = sourceOrder?.id
+        ? [sourceOrder]
+        : getOrdersForBaseTable(ongoingOrders, sourceTable, sourceSection);
 
       if (matchingOrders.length === 0) {
         triggerNetworkAlert('error', `No active ongoing order found on Table ${sourceTable}`);
@@ -1537,17 +1573,27 @@ export default function AdminPanel({ onLogout }) {
     const list = [];
     getSectionsList().forEach(secName => {
       tables
-        .filter(t => map[t] === secName)
+        .filter(t => String(map[String(t)]) === secName)
         .forEach(tName => {
-          const existing = getOngoingOrderForTable(tName, secName);
-          if (existing?.id === sourceOrder.id) return;
-          if (tName === sourceOrder.table_number && secName === sourceOrder.section) return;
-          list.push({
-            key: `${secName}::${tName}`,
-            section: secName,
-            table: tName,
-            existingOrder: existing || null,
-          });
+          const activeList = getOrdersForBaseTable(ongoingOrders, tName, secName);
+          if (activeList.length === 0) {
+            list.push({
+              key: `${secName}::${tName}::`,
+              section: secName,
+              table: String(tName),
+              existingOrder: null,
+            });
+          } else {
+            activeList.forEach(ord => {
+              if (ord.id === sourceOrder.id) return;
+              list.push({
+                key: `${secName}::${ord.table_number}::${ord.id}`,
+                section: secName,
+                table: String(ord.table_number),
+                existingOrder: ord,
+              });
+            });
+          }
         });
     });
     return list;
@@ -1583,13 +1629,15 @@ export default function AdminPanel({ onLogout }) {
       return;
     }
 
-    const [destSection, destTable] = String(overrideDestKey || transferDishModal.destKey || '').split('::');
+    const [destSection, destTable, destOrderIdRaw] = String(overrideDestKey || transferDishModal.destKey || '').split('::');
     if (!destSection || !destTable) {
       triggerNetworkAlert('error', 'Please select a destination table.');
       return;
     }
 
-    const destOrder = getOngoingOrderForTable(destTable, destSection);
+    const destOrder = destOrderIdRaw
+      ? ongoingOrders.find(o => String(o.id) === String(destOrderIdRaw))
+      : ongoingOrders.find(o => o.status === 'accepted' && o.section === destSection && o.table_number === destTable);
     const shouldReprice = Boolean(transferDishModal.repriceToDestSection) && sourceOrder.section !== destSection;
     const {
       movedItems,
@@ -3550,8 +3598,20 @@ export default function AdminPanel({ onLogout }) {
         .filter(t => map[String(t)] === secName)
         .forEach(tName => {
           const cleanTable = String(tName);
-          const activeOrder = getOngoingOrderForTable(cleanTable, secName) || null;
-          cards.push({ kind: 'table', table: cleanTable, section: secName, activeOrder });
+          const matchingOrders = getOrdersForBaseTable(ongoingOrders, cleanTable, secName);
+          if (matchingOrders.length === 0) {
+            cards.push({ kind: 'table', table: cleanTable, displayTable: cleanTable, section: secName, activeOrder: null });
+          } else {
+            matchingOrders.forEach(ord => {
+              cards.push({
+                kind: 'table',
+                table: cleanTable,
+                displayTable: String(ord.table_number || cleanTable),
+                section: secName,
+                activeOrder: ord,
+              });
+            });
+          }
         });
     });
     cards.push({ kind: 'new_parcel', table: 'Parcel', section: 'Parcel', activeOrder: null });
@@ -3618,14 +3678,21 @@ export default function AdminPanel({ onLogout }) {
     if (isAdminMoveMode) {
       if (!adminTapSourceTable) {
         if (isYellow) {
-          setAdminTapSourceTable({ table: tName, section: secName });
+          setAdminTapSourceTable({ table: tName, displayTable: activeOrder?.table_number || tName, section: secName, order: activeOrder });
         } else {
           triggerNetworkAlert('error', `Table ${tName} (${secName}) is free. Select an occupied table first to move.`);
         }
-      } else if (adminTapSourceTable.table === tName && adminTapSourceTable.section === secName) {
+      } else if (adminTapSourceTable.order?.id === activeOrder?.id && (!activeOrder || (adminTapSourceTable.table === tName && adminTapSourceTable.section === secName))) {
         setAdminTapSourceTable(null);
       } else {
-        initiateAdminTableMove(adminTapSourceTable.table, adminTapSourceTable.section, tName, secName);
+        initiateAdminTableMove(
+          adminTapSourceTable.table,
+          adminTapSourceTable.section,
+          activeOrder?.table_number || tName,
+          secName,
+          adminTapSourceTable.order,
+          activeOrder || null
+        );
       }
       return;
     }
@@ -5645,9 +5712,14 @@ export default function AdminPanel({ onLogout }) {
           openPreBilledSettle(focusedCard.activeOrder);
           return;
         }
-        if (keyLower === 'v' && focusedCard?.activeOrder) {
+        if ((keyLower === 'v') && focusedCard?.activeOrder) {
           e.preventDefault();
           setEyePreviewOrder(focusedCard.activeOrder);
+          return;
+        }
+        if (keyLower === 's' && tableJumpBufferRef.current === '' && focusedCard?.activeOrder) {
+          e.preventDefault();
+          void handleSplitTableCard(focusedCard.table, focusedCard.section, focusedCard.activeOrder);
           return;
         }
         if (e.key === 'Delete' && focusedCard?.activeOrder) {
@@ -5665,8 +5737,8 @@ export default function AdminPanel({ onLogout }) {
             tableJumpBufferRef.current = '';
           }, 900);
           const q = tableJumpBufferRef.current;
-          const matchIdx = dashboardCards.findIndex(c => c.kind === 'table' && String(c.table).toLowerCase() === q);
-          const prefixIdx = matchIdx !== -1 ? matchIdx : dashboardCards.findIndex(c => c.kind === 'table' && String(c.table).toLowerCase().startsWith(q));
+          const matchIdx = dashboardCards.findIndex(c => c.kind === 'table' && String(c.displayTable || c.table).toLowerCase() === q);
+          const prefixIdx = matchIdx !== -1 ? matchIdx : dashboardCards.findIndex(c => c.kind === 'table' && String(c.displayTable || c.table).toLowerCase().startsWith(q));
           if (prefixIdx !== -1) {
             e.preventDefault();
             setFocusedDashboardIdx(prefixIdx);
@@ -6494,118 +6566,135 @@ export default function AdminPanel({ onLogout }) {
                     </div>
                   ) : (
                     <div className="dashboard-section-row">
-                      {secTables.map(tName => {
-                        const activeOrder = getOngoingOrderForTable(tName, secName);
-                        const isYellow = !!activeOrder;
+                      {dashboardCards
+                        .filter(card => card.kind === 'table' && card.section === secName)
+                        .map(card => {
+                          const tName = card.table;
+                          const displayTbl = card.displayTable || tName;
+                          const activeOrder = card.activeOrder;
+                          const isYellow = !!activeOrder;
 
-                        const isTapSource = adminTapSourceTable?.table === tName && adminTapSourceTable?.section === secName;
-                        const isDragTarget = adminDragOverTarget?.table === tName && adminDragOverTarget?.section === secName;
-                        const dashIdx = dashboardCards.findIndex(c => c.kind === 'table' && String(c.table) === String(tName) && c.section === secName);
-                        const isDashFocused = dashIdx !== -1 && focusedDashboardIdx === dashIdx;
+                          const isTapSource = adminTapSourceTable?.order?.id === activeOrder?.id && (!activeOrder || (adminTapSourceTable?.table === tName && adminTapSourceTable?.section === secName));
+                          const isDragTarget = adminDragOverTarget?.table === displayTbl && adminDragOverTarget?.section === secName;
+                          const dashIdx = dashboardCards.indexOf(card);
+                          const isDashFocused = dashIdx !== -1 && focusedDashboardIdx === dashIdx;
 
-                        return (
-                          <div
-                            key={tName}
-                            data-dash-idx={dashIdx >= 0 ? dashIdx : undefined}
-                            draggable={isAdminMoveMode && isYellow}
-                            onDragStart={(e) => {
-                              if (!isAdminMoveMode || !isYellow) return;
-                              e.dataTransfer.setData('text/plain', JSON.stringify({ table: tName, section: secName }));
-                              setAdminDraggedTable({ table: tName, section: secName });
-                            }}
-                            onDragOver={(e) => {
-                              if (!isAdminMoveMode) return;
-                              e.preventDefault();
-                              if (adminDraggedTable && (adminDraggedTable.table !== tName || adminDraggedTable.section !== secName)) {
-                                setAdminDragOverTarget({ table: tName, section: secName });
-                              }
-                            }}
-                            onDragLeave={() => setAdminDragOverTarget(null)}
-                            onDrop={(e) => {
-                              if (!isAdminMoveMode) return;
-                              e.preventDefault();
-                              setAdminDragOverTarget(null);
-                              const raw = e.dataTransfer.getData('text/plain');
-                              if (raw) {
-                                try {
-                                  const src = JSON.parse(raw);
-                                  initiateAdminTableMove(src.table, src.section, tName, secName);
-                                } catch (err) {}
-                              } else if (adminDraggedTable) {
-                                initiateAdminTableMove(adminDraggedTable.table, adminDraggedTable.section, tName, secName);
-                              }
-                            }}
-                            onClick={() => {
-                              if (dashIdx >= 0) setFocusedDashboardIdx(dashIdx);
-                              openDashboardTableCard(tName, secName, activeOrder);
-                            }}
-                            className={`dashboard-table-card ${activeOrder?.is_prebilled ? 'prebilled-card' : ''} ${isDashFocused ? 'keyboard-selected-table' : ''}`}
-                            style={{
-                              background: isTapSource
-                                ? 'var(--warning-light)'
-                                : isDragTarget
-                                  ? 'var(--accent-light)'
-                                  : activeOrder?.is_prebilled
-                                    ? '#fff1f2'
-                                    : (isYellow ? '#f0fdfa' : '#ffffff'),
-                              border: selectedOrderIds.includes(activeOrder?.id)
-                                ? '1.5px dashed var(--danger)'
-                                : isTapSource
-                                  ? '1.5px dashed var(--warning)'
-                                  : activeOrder?.is_prebilled
-                                    ? '1.5px dashed #dc2626'
-                                    : (isDragTarget || isYellow)
-                                      ? '1.5px dashed var(--accent)'
-                                      : (isAdminMoveMode ? '1.5px dashed #cbd5e1' : '1.5px dashed #94a3b8'),
-                              borderRadius: 'var(--radius-md)',
-                              padding: '12px',
-                              textAlign: 'center',
-                              cursor: isAdminMoveMode ? (isYellow ? 'grab' : (adminTapSourceTable ? 'pointer' : 'default')) : 'pointer',
-                              position: 'relative',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              justifyContent: 'space-between',
-                              minHeight: '128px',
-                              boxShadow: selectedOrderIds.includes(activeOrder?.id) || activeOrder?.is_prebilled
-                                ? '0 0 0 2px rgba(220, 38, 38, 0.14)'
-                                : 'none',
-                              transition: 'border-color 0.15s ease, background-color 0.15s ease'
-                            }}
-                          >
-                            {activeOrder && (isBatchCancelMode || selectedOrderIds.includes(activeOrder.id)) && (
-                              <div
-                                style={{
-                                  position: 'absolute',
-                                  top: '6px',
-                                  right: '6px',
-                                  zIndex: 10,
-                                  background: 'rgba(255,255,255,0.95)',
-                                  borderRadius: '4px',
-                                  padding: '2px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
-                                }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleSelectOrder(activeOrder.id, e);
-                                }}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={selectedOrderIds.includes(activeOrder.id)}
-                                  onChange={(e) => toggleSelectOrder(activeOrder.id, e)}
-                                  onClick={(e) => e.stopPropagation()}
-                                  style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--danger)' }}
-                                />
-                              </div>
-                            )}
+                          return (
+                            <div
+                              key={`${secName}::${displayTbl}::${activeOrder?.id || 'free'}`}
+                              data-dash-idx={dashIdx >= 0 ? dashIdx : undefined}
+                              draggable={isAdminMoveMode && isYellow}
+                              onDragStart={(e) => {
+                                if (!isAdminMoveMode || !isYellow) return;
+                                e.dataTransfer.setData('text/plain', JSON.stringify({ table: tName, displayTable: displayTbl, section: secName, orderId: activeOrder?.id }));
+                                setAdminDraggedTable({ table: tName, displayTable: displayTbl, section: secName, order: activeOrder });
+                              }}
+                              onDragOver={(e) => {
+                                if (!isAdminMoveMode) return;
+                                e.preventDefault();
+                                if (adminDraggedTable && (adminDraggedTable.order?.id !== activeOrder?.id || adminDraggedTable.table !== tName || adminDraggedTable.section !== secName)) {
+                                  setAdminDragOverTarget({ table: displayTbl, section: secName });
+                                }
+                              }}
+                              onDragLeave={() => setAdminDragOverTarget(null)}
+                              onDrop={(e) => {
+                                if (!isAdminMoveMode) return;
+                                e.preventDefault();
+                                setAdminDragOverTarget(null);
+                                const raw = e.dataTransfer.getData('text/plain');
+                                if (raw) {
+                                  try {
+                                    const src = JSON.parse(raw);
+                                    const srcOrd = src.orderId ? ongoingOrders.find(o => o.id === src.orderId) : null;
+                                    initiateAdminTableMove(src.table, src.section, activeOrder?.table_number || tName, secName, srcOrd, activeOrder || null);
+                                  } catch (err) {}
+                                } else if (adminDraggedTable) {
+                                  initiateAdminTableMove(adminDraggedTable.table, adminDraggedTable.section, activeOrder?.table_number || tName, secName, adminDraggedTable.order, activeOrder || null);
+                                }
+                              }}
+                              onClick={() => {
+                                if (dashIdx >= 0) setFocusedDashboardIdx(dashIdx);
+                                openDashboardTableCard(tName, secName, activeOrder);
+                              }}
+                              className={`dashboard-table-card ${activeOrder?.is_prebilled ? 'prebilled-card' : ''} ${isDashFocused ? 'keyboard-selected-table' : ''}`}
+                              style={{
+                                background: isTapSource
+                                  ? 'var(--warning-light)'
+                                  : isDragTarget
+                                    ? 'var(--accent-light)'
+                                    : activeOrder?.is_prebilled
+                                      ? '#fff1f2'
+                                      : (isYellow ? '#f0fdfa' : '#ffffff'),
+                                border: selectedOrderIds.includes(activeOrder?.id)
+                                  ? '1.5px dashed var(--danger)'
+                                  : isTapSource
+                                    ? '1.5px dashed var(--warning)'
+                                    : activeOrder?.is_prebilled
+                                      ? '1.5px dashed #dc2626'
+                                      : (isDragTarget || isYellow)
+                                        ? '1.5px dashed var(--accent)'
+                                        : (isAdminMoveMode ? '1.5px dashed #cbd5e1' : '1.5px dashed #94a3b8'),
+                                borderRadius: 'var(--radius-md)',
+                                padding: '12px',
+                                textAlign: 'center',
+                                cursor: isAdminMoveMode ? (isYellow ? 'grab' : (adminTapSourceTable ? 'pointer' : 'default')) : 'pointer',
+                                position: 'relative',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                justifyContent: 'space-between',
+                                minHeight: '128px',
+                                boxShadow: selectedOrderIds.includes(activeOrder?.id) || activeOrder?.is_prebilled
+                                  ? '0 0 0 2px rgba(220, 38, 38, 0.14)'
+                                  : 'none',
+                                transition: 'border-color 0.15s ease, background-color 0.15s ease'
+                              }}
+                            >
+                              {activeOrder && (isBatchCancelMode || selectedOrderIds.includes(activeOrder.id)) && (
+                                <div
+                                  style={{
+                                    position: 'absolute',
+                                    top: '6px',
+                                    right: '6px',
+                                    zIndex: 10,
+                                    background: 'rgba(255,255,255,0.95)',
+                                    borderRadius: '4px',
+                                    padding: '2px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    boxShadow: '0 1px 4px rgba(0,0,0,0.15)'
+                                  }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleSelectOrder(activeOrder.id, e);
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedOrderIds.includes(activeOrder.id)}
+                                    onChange={(e) => toggleSelectOrder(activeOrder.id, e)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: 'var(--danger)' }}
+                                  />
+                                </div>
+                              )}
 
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                              <span style={{ fontWeight: '700', fontSize: '1.1rem', color: activeOrder?.is_prebilled ? '#991b1b' : 'var(--text-main)' }}>
-                                {tName}
-                              </span>
+                              {activeOrder && !isBatchCancelMode && !selectedOrderIds.includes(activeOrder.id) && (
+                                <button
+                                  type="button"
+                                  className="table-split-btn"
+                                  title="Split Table (New Guest Bill)"
+                                  aria-label={`Split Table ${displayTbl}`}
+                                  onClick={(e) => handleSplitTableCard(tName, secName, activeOrder, e)}
+                                >
+                                  <SplitTableIcon size={14} />
+                                </button>
+                              )}
+
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '5px', flexWrap: 'wrap', padding: isYellow ? '0 22px' : '0' }}>
+                                <span style={{ fontWeight: '700', fontSize: '1.1rem', color: activeOrder?.is_prebilled ? '#991b1b' : 'var(--text-main)' }}>
+                                  {displayTbl}
+                                </span>
                               {activeOrder?.is_prebilled && (
                                 <span style={{ fontSize: '0.6rem', fontWeight: 800, background: '#dc2626', color: '#fff', padding: '1px 5px', borderRadius: '4px', letterSpacing: '0.03em' }}>
                                   PRE-BILLED
@@ -7045,10 +7134,9 @@ export default function AdminPanel({ onLogout }) {
                               style={{ padding: '6px 10px', fontSize: '0.9rem' }}
                             >
                               <option value="">None</option>
-                              <option value="A">A</option>
-                              <option value="B">B</option>
-                              <option value="C">C</option>
-                              <option value="D">D</option>
+                              {['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', ...(tableSuffix && !['', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'].includes(tableSuffix) ? [tableSuffix] : [])].map(sOpt => (
+                                <option key={sOpt} value={sOpt}>{sOpt}</option>
+                              ))}
                             </select>
                           </div>
                         )}

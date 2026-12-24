@@ -2144,6 +2144,34 @@ input:focus-visible,
   transform: translateY(-1px);
 }
 
+.table-split-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 8;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.92);
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: all 0.14s ease;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.table-split-btn:hover {
+  background: #ecfdf5;
+  border-color: #0f766e;
+  color: #0f766e;
+  transform: scale(1.06);
+  box-shadow: 0 2px 6px rgba(15, 118, 110, 0.18);
+}
+
 .portion-choice-title {
   font-size: 0.96rem;
   font-weight: 700;
